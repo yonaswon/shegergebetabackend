@@ -1,3 +1,5 @@
+const { amountAtPrice } = require("./units");
+
 function batchesOf(s, itemId) {
   return (s.batches || [])
     .filter((b) => b.itemId === itemId && b.remaining > 0)
@@ -8,12 +10,20 @@ function valueOf(qty, unitCost) {
   return Math.round((qty * unitCost) / 1000);
 }
 
+// Fractions of a pack can cost less than a cent per base unit. Carry the
+// actual remaining cents and give the final issue the rounding remainder.
+function remainingValue(batch) {
+  return batch.remainingValue ??
+    (batch.remaining === batch.qty && batch.net != null
+      ? batch.net : valueOf(batch.remaining, batch.unitCost));
+}
+
 function refreshItem(s, item) {
   const open = batchesOf(s, item.id);
   item.cost = open[0]?.unitCost ?? item.buyingPrice ?? 0;
   item.nextCost = open[1]?.unitCost ?? null;
   item.batchRemain = open[0]?.remaining || 0;
-  item.batchValue = open.reduce((n, b) => n + valueOf(b.remaining, b.unitCost), 0);
+  item.batchValue = open.reduce((n, b) => n + remainingValue(b), 0);
 }
 
 function refreshAll(s) {
@@ -34,6 +44,7 @@ function receive(s, item, qty, net, source, date) {
     remaining: qty,
     unitCost,
     net: Number(net) || 0,
+    remainingValue: Number(net) || 0,
     source: source || "Receive",
     date: date || "",
   };
@@ -50,7 +61,9 @@ function consume(s, item, qty) {
   for (const batch of batchesOf(s, item.id)) {
     if (!left) break;
     const take = Math.min(left, batch.remaining);
-    const layerValue = valueOf(take, batch.unitCost);
+    const available = remainingValue(batch);
+    const layerValue = amountAtPrice(take, available, batch.remaining);
+    batch.remainingValue = available - layerValue;
     batch.remaining -= take;
     left -= take;
     value += layerValue;
@@ -78,7 +91,7 @@ function estimate(s, item, qty) {
   for (const batch of batchesOf(s, item.id)) {
     if (!left) break;
     const take = Math.min(left, batch.remaining);
-    value += valueOf(take, batch.unitCost);
+    value += amountAtPrice(take, remainingValue(batch), batch.remaining);
     left -= take;
   }
   if (left > 0) value += valueOf(left, item.buyingPrice || item.cost || 0);
@@ -90,7 +103,10 @@ function restore(s, item, layers, source, date) {
     const batch = layer.batchId
       ? (s.batches || []).find((b) => b.id === layer.batchId && b.itemId === item.id)
       : null;
-    if (batch) batch.remaining += layer.qty;
+    if (batch) {
+      batch.remainingValue = remainingValue(batch) + (layer.value ?? valueOf(layer.qty, batch.unitCost));
+      batch.remaining += layer.qty;
+    }
     else
       receive(
         s,
@@ -115,6 +131,8 @@ function reverseBatch(s, item, batchId, qty) {
   const batch = (s.batches || []).find((b) => b.id === batchId && b.itemId === item.id);
   if (!batch) throw Error("Purchase batch is missing");
   if (batch.remaining < qty) throw Error("Stock moved after receiving. Use a supplier return.");
+  const value = remainingValue(batch);
+  batch.remainingValue = value - amountAtPrice(qty, value, batch.remaining);
   batch.remaining -= qty;
   refreshItem(s, item);
 }

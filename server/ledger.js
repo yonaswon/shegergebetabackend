@@ -1153,14 +1153,30 @@ function create(file) {
           entry: journal(memo, [...lines, [account, -total]]),
         };
       };
-      const destItem = (source, split) => {
-        if (split.item) return find(s.stock, split.item);
-        const store = String(split.store || source.store);
-        const found = s.stock.find(
-          (x) => x.name === source.name && x.store === store && x.unit === source.unit,
-        );
-        check(found, "Add " + source.name + " at " + store + " before receiving there");
-        return found;
+      // A material can be stocked at a new location as part of the posting.
+      // Only copy catalog fields. Quantities, thresholds and FIFO layers are local.
+      const destItem = (source, {item, store}) => {
+        let found = item ? find(s.stock, item) : null;
+        const location = store ?? found?.store;
+        check(inventory.locations.includes(location), "Choose a valid inventory location");
+        writable(location);
+        if (found) check(found.store === location, "Destination location changed");
+        else found = s.stock.find(x => x.name === source.name && x.store === location);
+        if (found) {
+          check(found.name === source.name && found.unit === source.unit,
+            "Choose matching item and unit at another location");
+          return found;
+        }
+        const rate = units.buyingRate(source);
+        return add(s.stock, {
+          store: location, name: source.name, unit: source.unit, q: 0,
+          aliases: [...(source.aliases || [])], packs: structuredClone(source.packs || []),
+          packTree: source.packTree, defaultPack: source.defaultPack,
+          allowDecimal: source.allowDecimal, buyingUnit: rate.unit,
+          buyingPriceExact: rate.priceCents, buyingPriceFactor: rate.factor,
+          buyingPrice: source.buyingPrice ?? source.cost ?? 0,
+          cost: source.buyingPrice ?? source.cost ?? 0,
+        });
       };
       const receivePurchaseLines = (input, ref, supplier, serverPriced = false) => {
         let allocations = [],
@@ -1209,15 +1225,18 @@ function create(file) {
           const prepared = [];
           for (const split of splits) {
             const dest = destItem(source, split);
-            check(dest.name === source.name, "Split destinations must be the same material");
-            const conv = baseQty(dest, split);
+            // A single location can take the original line in its source pack,
+            // even when that location uses different pack IDs.
+            const wholeLine = splits.length === 1 && split.qty == null;
+            const conv = wholeLine ? line : baseQty(dest, split);
+            check(dest.allowDecimal !== false || conv.q % 1000 === 0, "Enter a whole number for " + dest.name);
             check(
               !allocations.some((l) => l.itemId === dest.id) &&
                 !prepared.some((p) => p.dest.id === dest.id),
               "Combine repeated material and location",
             );
             splitBase += conv.q;
-            prepared.push({ dest, conv, split });
+            prepared.push({ dest, conv, split: wholeLine ? row : split });
           }
           check(splitBase === line.q, "Location quantities must equal the purchase quantity");
           let assigned = 0, received = 0;
@@ -2904,14 +2923,13 @@ function create(file) {
         }
         case "transfer": {
           need("stock");
-          let a = find(s.stock, c.from),
-            b = find(s.stock, c.to),
-            q = qtyFor(a, c.qty);
-          writable(a.store); writable(b.store);
-          check(
-            a.id !== b.id && a.name === b.name && a.unit === b.unit,
-            "Choose matching item and unit at another location",
-          );
+          const a = find(s.stock, c.from);
+          writable(a.store);
+          const b = destItem(a, { item: c.to, store: c.toStore });
+          check(a.store !== b.store, "Choose matching item and unit at another location");
+          const {q} = baseQty(a, { qty: c.qty, pack: c.pack });
+          check(b.allowDecimal !== false || q % 1000 === 0, "Enter a whole number for " + b.name);
+          check(q <= a.q, "Insufficient " + a.name + " at " + a.store);
           if (c.id) {
             let r = find(s.requests, c.id);
             check(r.state === "Requested" && r.item === b.id && r.qty === q);
@@ -2921,6 +2939,7 @@ function create(file) {
           const transferValue = moved.value;
           movement(a.id, -q, "To " + b.store,c.key,b.store);
           movement(b.id, q, "From " + a.store,c.key,a.store);
+          detail = a.name + " · " + q / 1000 + " " + a.unit + " · " + a.store + " → " + b.store;
           if (transferValue && stockAccount(a.store) !== stockAccount(b.store))
             journal("Stock transfer · " + a.name + " · " + a.store + " → " + b.store, [
               [stockAccount(b.store), transferValue],
