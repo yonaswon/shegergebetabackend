@@ -1,0 +1,9 @@
+data/
+*.key
+*.sqlite*
+*.db
+.env*
+*.pem
+.tools/
+*.log
+__pycache__/

@@ -1,0 +1,310 @@
+/* Direct ESC/POS receipt builder for thermal receipt printers.
+   Default layout: EPSON TM-T20II, 80 mm paper = 48 columns at Font A (32 at 58 mm).
+   Every text line is wrapped to the column width so amounts never clip. */
+const INIT = [0x1b, 0x40];
+const ALIGN = { left: [0x1b, 0x61, 0], center: [0x1b, 0x61, 1], right: [0x1b, 0x61, 2] };
+const BOLD_ON = [0x1b, 0x45, 1], BOLD_OFF = [0x1b, 0x45, 0];
+const DOUBLE_HEIGHT = [0x1d, 0x21, 0x01], NORMAL_SIZE = [0x1d, 0x21, 0x00];
+const FEED = (n) => [0x1b, 0x64, Math.max(0, Math.min(255, n | 0))];
+const CUT_PARTIAL = [0x1d, 0x56, 0x42, 0x03]; // feed 3 lines and partial cut (ignored by cutterless models)
+const UNICODE_MAP = {
+  "×": "x", "·": "-", "•": "-", "—": "-", "–": "-", "−": "-", "’": "'", "‘": "'",
+  "“": '"', "”": '"', "…": "...", "→": "->", "✓": "OK", "é": "e", "è": "e", "á": "a",
+};
+
+function sanitize(value) {
+  return String(value ?? "")
+    .replace(/[×·•—–−’‘“”…→✓éèá]/g, (c) => UNICODE_MAP[c] || c)
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^\x20-\x7e]/g, "?");
+}
+function wrap(text, width) {
+  const clean = sanitize(text).replace(/\s+/g, " ").trim();
+  if (!clean) return [""];
+  if (width < 1) return [clean];
+  const out = [];
+  let current = "";
+  for (const word of clean.split(" ")) {
+    if (word.length > width) {
+      if (current) { out.push(current); current = ""; }
+      for (let i = 0; i < word.length; i += width) out.push(word.slice(i, i + width));
+      continue;
+    }
+    if (!current) current = word;
+    else if (current.length + 1 + word.length <= width) current += " " + word;
+    else { out.push(current); current = word; }
+  }
+  if (current) out.push(current);
+  return out;
+}
+function money(cents) {
+  const n = Math.round(Number(cents) || 0);
+  const sign = n < 0 ? "-" : "";
+  return sign + (Math.abs(n) / 100).toFixed(2);
+}
+function normalizeTemplate(raw = {}) {
+  const t = raw || {};
+  const cols = t.columns || {};
+  const pickup = t.pickup || {};
+  const paper = t.paper === "58" ? "58" : "80";
+  return {
+    paper,
+    columns: paper === "58" ? 32 : 48,
+    header: t.header ?? "Sheger Gebeta",
+    title: t.title || "",
+    address: t.address || "",
+    phone: t.phone || "",
+    taxId: t.taxId || "",
+    align: t.align === "left" ? "left" : "center",
+    dividerChar: String(t.dividerChar || "-").slice(0, 1) || "-",
+    voucher: t.voucher !== false,
+    voucherLabel: t.voucherLabel || "Sales voucher",
+    prefix: t.prefix ?? "SV",
+    codeDigits: Math.max(3, Math.min(8, Number(t.codeDigits) || 3)),
+    showDate: t.showDate !== false,
+    showTerminal: t.showTerminal !== false,
+    showWaiter: t.showWaiter !== false,
+    showCustomer: t.showCustomer !== false,
+    showTable: t.showTable !== false,
+    showInvoice: t.showInvoice !== false,
+    showOrderCode: t.showOrderCode !== false,
+    columnsQty: t.columns ? cols.qty !== false : true,
+    columnsPrice: t.columns ? !!cols.price : !!t.showPrice,
+    columnsAmount: t.columns ? cols.amount !== false : true,
+    showSubtotal: t.showSubtotal !== false,
+    showDiscount: t.showDiscount !== false,
+    showMeal: t.showMeal !== false,
+    showTax: t.showTax !== false,
+    taxLabel: t.taxLabel || "VAT included",
+    showNote: !!t.showNote,
+    showPaymentSummary: !!t.showPaymentSummary,
+    showCopyMark: t.showCopyMark !== false,
+    copyLabel: t.copyLabel || "COPY",
+    footer: t.footer ?? "Thank you",
+    footer2: t.footer2 || "",
+    bottomFeedLines: Math.max(0, Math.min(12, Number(t.bottomFeedLines) || 0)),
+    pickup: {
+      enabled: t.pickup ? pickup.enabled !== false : t.pickupEnabled !== false,
+      title: pickup.title || t.pickupTitle || "Pickup slip",
+      showItems: t.pickup ? pickup.showItems !== false : t.pickupShowItems !== false,
+      showTotal: t.pickup ? pickup.showTotal === true : t.pickupShowTotal === true,
+      footer: pickup.footer || t.pickupFooter || "Present this slip when collecting your order.",
+    },
+  };
+}
+function moneyText(cents) { return money(cents); }
+
+/** Build a plain-text line description; printer.js turns this into ESC/POS bytes. */
+function layoutReceipt(sale, rawTemplate, opts = {}) {
+  const t = normalizeTemplate(rawTemplate);
+  const paperOverride = String(opts.paper || "");
+  const paper = paperOverride === "58" ? "58" : paperOverride === "80" ? "80" : t.paper;
+  const W = paper === "58" ? 32 : 48;
+  const lines = [];
+  const add = (text, style = {}) => {
+    for (const row of wrap(text, W)) lines.push({ text: row, ...style });
+  };
+  const blank = () => lines.push({ text: "" });
+  const align = (text, where, style = {}) => {
+    const clean = sanitize(text).slice(0, W);
+    const pad = where === "center" ? Math.max(0, Math.floor((W - clean.length) / 2)) : 0;
+    lines.push({ text: " ".repeat(pad) + clean, ...style });
+  };
+  const divider = (style = {}) => lines.push({ text: t.dividerChar.repeat(W), ...style });
+  const twoCol = (left, right, style = {}) => {
+    const l = sanitize(left), r = sanitize(right);
+    const room = W - r.length - 1;
+    if (room < 8) {
+      for (const row of wrap(l, W)) lines.push({ text: row, ...style });
+      lines.push({ text: r.padStart(W), ...style });
+      return;
+    }
+    const chunks = wrap(l, room);
+    lines.push({ text: chunks[0].padEnd(room) + " " + r, ...style });
+    for (const extra of chunks.slice(1))
+      lines.push({ text: "  " + extra, ...style });
+  };
+  const head = (title) => {
+    align(t.header, "center", { bold: true, doubleHeight: true });
+    if (title) add(title, { align: "center", bold: true });
+    for (const value of [t.address, t.phone, t.taxId].filter(Boolean))
+      add(value, { align: "center" });
+  };
+  const copyMark = () => {
+    if (opts.copy && t.showCopyMark) {
+      add("*** " + t.copyLabel + " ***", { align: "center", bold: true, doubleHeight: true });
+    }
+  };
+  const codeDigits = t.codeDigits;
+  const code = String(sale.code ?? "").padStart(codeDigits, "0");
+  const voucherNo = `${t.prefix}-${sale.terminal}-${sale.date}-${Number(sale.series || 0)}-${code}`;
+  const total = sale.total ?? (sale.lines || []).reduce((n, l) => n + (l.amount ?? Math.round((l.price || 0) * (l.n || 0))), 0);
+  const due = Math.max(0, (sale.due || 0) - (sale.refundedAmount || 0));
+
+  copyMark();
+  head(t.title);
+  divider();
+  if (t.voucher) add(t.voucherLabel + " " + voucherNo);
+  if (t.showOrderCode) align("Order " + code, "center", { bold: true, doubleHeight: true });
+  const meta = [];
+  if (t.showDate) meta.push(["Date", sale.date]);
+  if (t.showTerminal) meta.push(["Counter", sale.terminal]);
+  if (t.showWaiter && sale.name&&!sale.mealInfo) meta.push([sale.tender === "delivery" ? "Delivery" : "Waiter", sale.deliveryApp || sale.name]);
+  if (t.showInvoice && sale.invoice) meta.push(["Document", sale.invoice]);
+  if (t.showCustomer && sale.customerName) meta.push(["Customer", sale.customerName]);
+  if (t.showTable && sale.table) meta.push([sale.service || "Service", sale.table]);
+  for (const [label, value] of meta) {
+    const prefix = label + ": ";
+    const chunks = wrap(value, Math.max(8, W - prefix.length));
+    lines.push({ text: (prefix + chunks[0]).slice(0, W) });
+    for (const extra of chunks.slice(1)) lines.push({ text: "  " + extra });
+  }
+  divider();
+  const mealReceipt = !!sale.mealInfo;
+  for (const l of sale.lines || []) {
+    const qty = String(l.n ?? 1) + (l.unit === "kg" ? "kg" : "");
+    const name = l.name ?? "";
+    const amount = l.amount ?? Math.round((l.price || 0) * (l.n || 0));
+    let left = (t.columnsQty ? qty + " x " : "") + name;
+    if (!mealReceipt && t.columnsAmount) twoCol(left, money(amount));
+    else for (const row of wrap(left, W)) lines.push({ text: row });
+    if (!mealReceipt && t.columnsPrice && l.price !== undefined)
+      lines.push({ text: ("@ " + money(l.price) + (l.unit === "kg" ? "/kg" : "")).padStart(W) });
+    if (t.showNote && l.note)
+      for (const row of wrap("* " + l.note, W - 2)) lines.push({ text: "  " + row });
+  }
+  divider();
+  if (!mealReceipt && t.showSubtotal) twoCol("Subtotal", money(total));
+  if(sale.special){
+    twoCol("Special "+sale.special.status,money(sale.special.amount))
+    twoCol("Paid at order",money(sale.special.paid))
+  }
+  if (!mealReceipt && t.showDiscount && sale.discount&&!sale.special) twoCol("Discount", "- " + money(sale.discount));
+  if (!mealReceipt && t.showTax) twoCol(t.taxLabel, money(sale.tax || 0));
+  if (sale.refundedAmount) twoCol("Refunded", money(sale.refundedAmount));
+  divider();
+  const totalLine = "TOTAL ETB " + money(due);
+  if (sanitize(totalLine).length <= W)
+    lines.push({ text: sanitize(totalLine).padStart(W), bold: true, doubleHeight: true });
+  else {
+    lines.push({ text: "TOTAL".padStart(W), bold: true });
+    lines.push({ text: ("ETB " + money(due)).padStart(W), bold: true, doubleHeight: true });
+  }
+  if (t.showPaymentSummary && (sale.cash || sale.bank || sale.tip)) {
+    const parts = [];
+    if (sale.cash) parts.push("Cash " + money(sale.cash));
+    if (sale.bank) parts.push("Bank " + money(sale.bank));
+    if (sale.tip) parts.push("Tip " + money(sale.tip));
+    for (const row of wrap(parts.join(" | "), W)) lines.push({ text: row, align: "center" });
+  }
+  if (t.footer) add(t.footer, { align: "center" });
+  if (t.footer2) add(t.footer2, { align: "center" });
+  return { lines, width: W, paper, template: t };
+}
+function layoutPickup(sale, rawTemplate, opts = {}) {
+  const t = normalizeTemplate(rawTemplate);
+  const paperOverride = String(opts.paper || "");
+  const paper = paperOverride === "58" ? "58" : paperOverride === "80" ? "80" : t.paper;
+  const W = paper === "58" ? 32 : 48;
+  const lines = [];
+  const add = (text, style = {}) => { for (const row of wrap(text, W)) lines.push({ text: row, ...style }); };
+  const align = (text, where, style = {}) => {
+    const clean = sanitize(text).slice(0, W);
+    const pad = where === "center" ? Math.max(0, Math.floor((W - clean.length) / 2)) : 0;
+    lines.push({ text: " ".repeat(pad) + clean, ...style });
+  };
+  const divider = () => lines.push({ text: t.dividerChar.repeat(W) });
+  const code = String(sale.code ?? "").padStart(t.codeDigits, "0");
+  if (opts.copy && t.showCopyMark)
+    align("*** " + t.copyLabel + " ***", "center", { bold: true, doubleHeight: true });
+  align(t.header, "center", { bold: true, doubleHeight: true });
+  align(t.pickup.title, "center", { bold: true });
+  divider();
+  align("ORDER " + code, "center", { bold: true, doubleHeight: true });
+  const meta = [];
+  if (t.showDate) meta.push("Date: " + sale.date);
+  if (t.showTerminal) meta.push("Counter: " + sale.terminal);
+  if (!sale.mealInfo && t.showWaiter && sale.name) meta.push("Waiter: " + sale.name);
+  if (t.showCustomer && sale.customerName) meta.push("Customer: " + sale.customerName);
+  if (t.showTable && sale.table) meta.push((sale.service || "Service") + ": " + sale.table);
+  for (const item of meta) add(item);
+  divider();
+  if (t.pickup.showItems) {
+    for (const l of sale.lines || []) {
+      const qty = String(l.n ?? 1) + (l.unit === "kg" ? "kg" : "");
+      const left = (t.columnsQty ? qty + " x " : "") + (l.name ?? "");
+      const chunks = wrap(left, W);
+      for (const chunk of chunks) lines.push({ text: chunk });
+      if (t.showNote && l.note) for (const row of wrap("* " + l.note, W - 2)) lines.push({ text: "  " + row });
+    }
+    divider();
+  }
+  if (t.pickup.showTotal) {
+    const totalLine = "TOTAL ETB " + money(Math.max(0, (sale.due || 0) - (sale.refundedAmount || 0)));
+    if (sanitize(totalLine).length <= W) lines.push({ text: sanitize(totalLine).padStart(W), bold: true, doubleHeight: true });
+    else align(totalLine, "right", { bold: true });
+  }
+  if (t.pickup.footer) add(t.pickup.footer, { align: "center" });
+  return { lines, width: W, paper, template: t };
+}
+function encodeLines(lines, cut = true, feedLines = 4) {
+  const chunks = [];
+  const push = (arr) => { chunks.push(Buffer.from(arr)); };
+  push(INIT);
+  for (const line of lines) {
+    push(ALIGN[line.align || "left"] || ALIGN.left);
+    push(line.bold ? BOLD_ON : BOLD_OFF);
+    push(line.doubleHeight ? DOUBLE_HEIGHT : NORMAL_SIZE);
+    push(Buffer.from(sanitize(line.text) + "\n", "latin1"));
+  }
+  push(NORMAL_SIZE);
+  push(BOLD_OFF);
+  push(ALIGN.left);
+  if (feedLines > 0) push(FEED(feedLines));
+  if (cut) push(CUT_PARTIAL);
+  return Buffer.concat(chunks);
+}
+/** Build complete ESC/POS byte stream for a sale (sale slip, then optional Butcher pickup slip). */
+function build(sale, rawTemplate, opts = {}) {
+  const t = normalizeTemplate(rawTemplate);
+  const paper = ["58", "80"].includes(String(opts.paper || "")) ? String(opts.paper) : t.paper;
+  const cut = opts.cut !== false;
+  const feed = Math.max(0, Math.min(12, Number(opts.feedLines ?? 4) + t.bottomFeedLines));
+  const parts = [];
+  const saleLayout = layoutReceipt(sale, t, { ...opts, paper });
+  parts.push(encodeLines(saleLayout.lines, cut, feed));
+  let pickupPrinted = false;
+  if (opts.pickup && sale.terminal === "Butcher" && t.pickup.enabled) {
+    const pickup = layoutPickup(sale, t, { ...opts, paper });
+    parts.push(encodeLines(pickup.lines, cut, feed));
+    pickupPrinted = true;
+  }
+  return { bytes: Buffer.concat(parts), pickupPrinted, paper, width: paper === "58" ? 32 : 48 };
+}
+function buildTest(printerName, paper, opts = {}) {
+  const width = String(paper) === "58" ? 32 : 48;
+  const t = {
+    paper: String(paper) === "58" ? "58" : "80", dividerChar: "-",
+    pickup: { enabled: false },
+  };
+  const lines = [];
+  const add = (s, style = {}) => { for (const row of wrap(s, width)) lines.push({ text: row, ...style }); };
+  const center = (s, style = {}) => add(s, { ...style, align: "center" });
+  center("Sheger Gebeta", { bold: true, doubleHeight: true });
+  center("Printer test");
+  lines.push({ text: "-".repeat(width) });
+  add("Printer: " + (printerName || "system default"));
+  add("Paper: " + (width === 32 ? "58 mm / 32 columns" : "80 mm / 48 columns"));
+  add("Mode: direct ESC/POS (RAW)");
+  add("Time: " + new Date().toISOString());
+  lines.push({ text: "-".repeat(width) });
+  center("If this line is complete and not clipped,", {});
+  center("the receipt width is configured correctly.");
+  add("TOTAL ETB 1234.56", { align: "right", bold: true, doubleHeight: true });
+  lines.push({ text: "-".repeat(width) });
+  center("Test print OK");
+  const bytes = encodeLines(lines, opts.cut !== false, Math.max(1, Number(opts.feedLines ?? 4)));
+  return { bytes, paper: String(paper) === "58" ? "58" : "80", width };
+}
+module.exports = { build, buildTest, layoutReceipt, layoutPickup, normalizeTemplate, wrap, sanitize, money, encodeLines };

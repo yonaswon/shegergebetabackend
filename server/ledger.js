@@ -1,0 +1,4572 @@
+const collections=require("./collections");
+const menu = require("./menu");
+const inventory = require("./inventory");
+const units = require("./units");
+const fifo = require("./fifo");
+const delivery = require("./delivery");
+const attendance = require("./attendance");
+const { DatabaseSync } = require("node:sqlite");
+const {
+  randomBytes,
+  scryptSync,
+  timingSafeEqual,
+  createCipheriv,
+  createDecipheriv,
+} = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+function backupDir(file) {
+  return path.join(path.dirname(path.resolve(file)), "backups");
+}
+function writeEncryptedBackup(file, state, passphrase) {
+  const dir = backupDir(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const salt = randomBytes(16), iv = randomBytes(12);
+  const key = scryptSync(String(passphrase), salt, 32);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const data = Buffer.concat([
+    cipher.update(JSON.stringify(state), "utf8"),
+    cipher.final(),
+  ]);
+  const tag = cipher.getAuthTag();
+  const payload = Buffer.concat([Buffer.from("SGB1"), salt, iv, tag, data]);
+  const stamp = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
+  let fileName = "backup-" + stamp + ".sgbackup", n = 1;
+  while (fs.existsSync(path.join(dir, fileName)))
+    fileName = "backup-" + stamp + "-" + ++n + ".sgbackup";
+  fs.writeFileSync(path.join(dir, fileName), payload);
+  return {
+    fileName,
+    createdAt: new Date().toISOString(),
+    version: state.version,
+    bytes: payload.length,
+    sha256: require("node:crypto").createHash("sha256").update(payload).digest("hex"),
+  };
+}
+function readEncryptedBackup(file, fileName, passphrase) {
+  const safe = path.basename(String(fileName || ""));
+  if (!/^backup-[A-Za-z0-9-]+\.sgbackup$/.test(safe))
+    throw Error("Choose a valid backup file");
+  const full = path.join(backupDir(file), safe);
+  if (!fs.existsSync(full)) throw Error("Backup file not found");
+  const payload = fs.readFileSync(full);
+  if (payload.length < 48 || payload.subarray(0, 4).toString() !== "SGB1")
+    throw Error("Not a Sheger Gebeta backup file");
+  const salt = payload.subarray(4, 20), iv = payload.subarray(20, 32), tag = payload.subarray(32, 48);
+  const key = scryptSync(String(passphrase || ""), salt, 32);
+  try {
+    const decipher = createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    const plain = Buffer.concat([decipher.update(payload.subarray(48)), decipher.final()]);
+    return JSON.parse(plain.toString("utf8"));
+  } catch {
+    throw Error("Wrong backup passphrase or corrupted backup file");
+  }
+}
+const accounts = {
+  1000: "Safe",
+  1010: "Main drawer",
+  1020: "Butcher drawer",
+  1030: "Waiter cash",
+  1040: "Bank",
+  1050: "Bank clearing",
+  1060: "Customer settlement",
+  1070: "Receivables",
+  1080: "Store inventory",
+  1081: "Bar inventory",
+  1082: "Kitchen inventory",
+  1083: "Butcher inventory",
+  1090: "Input VAT",
+  1100: "Staff loans",
+  1200: "Equipment",
+  1210: "Accumulated depreciation",
+  2000: "Supplier payables",
+  2010: "Output VAT",
+  2020: "Tips payable",
+  2030: "Payroll payable",
+  2040: "PAYE payable",
+  2050: "Pension payable",
+  3000: "Opening equity",
+  4000: "Food sales",
+  4010: "Beverage sales",
+  4020: "Penalty deductions",
+  4030: "Attendance deductions",
+  5000: "Cost of sales",
+  5010: "Waste",
+  5020: "Wages",
+  5030: "Employer pension",
+  5040: "Staff meals",
+  5050: "Operating expenses",
+  5060: "Stock variance",
+  5070: "Depreciation expense",
+};
+const roles = {
+  Admin: ["*"],
+  "Finance & Accounting": [
+    "overview",
+    "sales",
+    "funds",
+    "bank",
+    "purchases",
+    "ledger",
+    "journal",
+    "reports",
+    "close",
+    "payroll",
+    "pay",
+  ],
+  "Main cashier": ["pos", "sales", "bank", "refund"],
+  "Butcher cashier": ["pos", "sales", "bank", "refund", "stock"],
+  Bar: ["tickets", "request"],
+  Chef: ["tickets"],
+  "F&B": ["stock", "purchases", "tickets", "request", "close"],
+  Stock: ["stock", "request"],
+  Purchaser: ["purchases"],
+  HR: ["employees", "payroll"],
+  Auditor: ["overview", "sales", "ledger", "reports", "audit"],
+  Waiter: [],
+};
+// Every sidebar page is a view. Every state-changing command is an action.
+// A role receives an explicit list of each, so "can open the page" never
+// silently implies "can do everything on the page".
+const VIEW_DEFS = [
+  ["overview", "Overview"],
+  ["pos", "Point of sale"],
+  ["sales", "Sales & collections"],
+  ["funds", "Waiter funds"],
+  ["bank", "Bank proofs"],
+  ["tickets", "Station tickets"],
+  ["refund", "Returns & refunds"],
+  ["close", "Daily close"],
+  ["products", "Products"],
+  ["categories", "Categories"],
+  ["stock", "Stock & transfers"],
+  ["units", "Units"],
+  ["delivery", "Delivery apps"],
+  ["request", "Stock requests"],
+  ["purchases", "Purchases & assets"],
+  ["orders", "Purchase orders"],
+  ["suppliers", "Suppliers"],
+  ["ledger", "General ledger"],
+  ["journal", "Journal entries"],
+  ["reports", "Financial statements"],
+  ["taxes", "Tax report"],
+  ["cashflow", "Cash flow"],
+  ["ptcosts", "PT costs"],
+  ["assets", "Fixed assets"],
+  ["bankrec", "Bank reconciliation"],
+  ["budgets", "Budgets"],
+  ["periods", "Accounting periods"],
+  ["aging", "AR / AP aging"],
+  ["customers", "Customers"],
+  ["employees", "Employees"],
+  ["leaves", "Leave"],
+  ["penalties", "Penalties"],
+  ["attendance", "Attendance"],
+  ["payroll", "Payroll"],
+  ["users", "Roles & users"],
+  ["audit", "Audit history"],
+  ["settings", "Settings"],
+];
+const operations=require('./operations');
+const pt=require('./pt');
+const auditBoard=require('./audit');
+const ACTION_DEFS = {
+  ...operations.defs,
+  ptDeposit: "Deposit PT funds (Admin)",
+  ptCost: "Record PT cost",
+  ptReverse: "Reverse PT cost or deposit",
+  ptCategory: "Manage PT categories",
+  reviewSpecial:"Review special discount",sale: "Create sale",
+  correctMeal:"Review staff meal reversals",assignMeals:"Assign employee allowances (HR)",mealPlan:"Manage employee allowance plans",
+  discount: "Apply order discount",
+  paymentPolicy:"Payment settings", registerTable:"Manage tables", rotateTableKey:"Reset table QR code", menuSettings:"Edit menu website and QR poster", correctPayment:"Reverse payment",
+  settle: "Classify customer payment",
+  cancelSale: "Cancel sale before preparation",
+  return: "Receive bar return",
+  refund: "Pay refund",
+  resetCode: "Reset pickup series",
+  ticket: "Advance station ticket",
+  fund: "Issue or return waiter cash",
+  replace: "Pay waiter replacement",
+  tip: "Pay tips",
+  countCash: "Count drawer or safe",
+  cashMove: "Transfer cash",
+  fetchProof: "Verify bank transfer",
+  purchase: "Receive inventory purchase",
+  purchasePriceOverride: "Override purchase price",
+  asset: "Register equipment purchase",
+  purchaseDoc: "Attach purchase document",
+  cancelPurchase: "Reverse supplier bill",
+  payBill: "Pay supplier bill",
+  order: "Create purchase order",
+  approveOrder: "Approve purchase order",
+  receiveOrder: "Receive against purchase order",
+  cancelOrder: "Cancel purchase order",
+  depreciate: "Post monthly depreciation",
+  supplierReturn: "Return goods to supplier",
+  customer: "Create or edit customer",
+  supplier: "Create or edit supplier",
+  stock: "Register material",
+  materialUpdate: "Update material",
+  pack: "Define pack unit",
+  unitCatalog: "Configure units",
+  materialPrice: "Edit material buying price",
+  deliveryApp: "Configure delivery apps",
+  deliverySettle: "Settle delivery app balances",
+  waste: "Record waste",
+  count: "Adjust stock count",
+  transfer: "Transfer stock",
+  request: "Request stock",
+  product: "Create or edit product",
+  category: "Create or edit category",
+  mergeCategory: "Merge categories",
+  receiptSettings: "Edit receipt design",
+  person: "Create or edit employee",
+  employeeDoc: "Add employee document",
+  punch: "Record attendance",
+  attendanceShift: "Manage shifts and holidays",
+  attendanceGroup: "Manage attendance groups",
+  attendanceAssign: "Assign shifts to employees or groups",
+  attendanceHoliday: "Manage attendance holidays",
+  attendanceMap: "Map device users to employees",
+  attendancePolicy: "Edit attendance rules and penalties",
+  attendanceCorrection: "Add attendance punch corrections",
+  attendanceRecalculate: "Recalculate attendance",
+  attendanceCollector: "Choose the attendance computer",
+  leave: "Request employee leave",
+  reviewLeave: "Approve or reject leave",
+  penalty: "Record employee penalty",
+  approvePenalty: "Approve employee penalty",
+  payroll: "Calculate payroll",
+  release: "Post payroll",
+  loan: "Issue staff loan",
+  repay: "Record loan repayment",
+  draft: "Draft journal entry",
+  post: "Post journal entry",
+  reject: "Reject journal entry",
+  reverse: "Reverse journal entry",
+  account: "Add account",
+  importReport: "Import invoice summary",
+  mapArticle: "Map invoice article",
+  extractReceipt: "Read supplier receipt with AI",
+  backup: "Create encrypted backup",
+  restoreBackup: "Restore encrypted backup",
+  bankAccount: "Add or edit bank account",
+  bankLine: "Add bank statement line",
+  deleteBankLine: "Delete unmatched bank line",
+  reconcileBank: "Match or unmatch bank statement",
+  depositBank: "Record bank deposit from clearing",
+  budget: "Create or edit budget",
+  approveBudget: "Approve budget",
+  closePeriod: "Close accounting period",
+  reopenPeriod: "Reopen accounting period",
+  close: "Close business day",
+  reopen: "Reopen business day",
+  configureProof: "Configure PayProof",
+  disableProof: "Disable PayProof",
+  configureGemini: "Configure receipt reader",
+  disableGemini: "Disable receipt reader",
+  user: "Create or edit user",
+  role: "Edit role permissions",
+  settings: "Edit company settings",
+  proof: "Simulated proof (training only)",
+};
+const VIEW_KEYS = VIEW_DEFS.map((x) => x[0]);
+const ACTION_KEYS = Object.keys(ACTION_DEFS);
+const ADMIN_ONLY = new Set(["reviewSpecial","mealPlan","paymentPolicy","registerTable","rotateTableKey","menuSettings","correctPayment",
+  "ptDeposit","ptCategory",
+  "reopen",
+  "reopenPeriod",
+  "unitCatalog",
+  "deliveryApp",
+  "receiptSettings",
+  "configureProof",
+  "disableProof",
+  "configureGemini",
+  "disableGemini",
+  "attendancePolicy",
+  "attendanceCollector",
+  "backup",
+  "restoreBackup",
+  "user",
+  "role",
+  "settings",
+  "proof",
+]);
+const LEGACY_ACTIONS = {
+  pos: ["sale", "resetCode"],
+  bank: ["settle", "fetchProof"],
+  refund: ["cancelSale", "refund"],
+  pay: [
+    "replace",
+    "tip",
+    "cashMove",
+    "payBill",
+    "cancelPurchase",
+    "loan",
+    "repay",
+    "release",
+  ],
+  funds: ["fund"],
+  close: ["countCash", "close", "importReport", "mapArticle"],
+  purchases: ["purchase", "asset", "purchaseDoc"],
+  stock: ["stock", "materialUpdate", "pack", "transfer", "count", "waste"],
+  request: ["request"],
+  employees: ["person", "punch"],
+  payroll: ["payroll"],
+  journal: ["draft", "post", "reject", "reverse", "account"],
+  tickets: ["ticket", "return"],
+};
+const ACCESS_SCHEMA = 7;
+const ACCESS_EXTENSIONS_V6 = {
+  "Finance & Accounting": { views: ["ptcosts"], actions: ["ptCost", "ptReverse"] },
+  Auditor: { views: ["ptcosts"], actions: [] },
+};
+const ACCESS_EXTENSIONS_V5 = {
+  "Finance & Accounting": {
+    views: ["delivery"],
+    actions: ["deliverySettle"],
+  },
+  Purchaser: { views: [], actions: ["materialPrice"] },
+  "F&B": { views: ["units"], actions: ["materialPrice"] },
+  Stock: { views: ["units"], actions: [] },
+  Auditor: { views: ["delivery"], actions: [] },
+};
+const ACCESS_EXTENSIONS_V7 = {
+  HR: {
+    views: ["attendance"],
+    actions: [
+      "attendanceMapping",
+      "attendanceSchedule",
+      "attendanceHoliday",
+      "attendanceCorrection",
+      "attendanceRecalculate",
+    ],
+  },
+};
+// New capabilities added after earlier releases. Each extension table is
+// applied once when an existing company database upgrades, so later Admin
+// edits and revocations are never overwritten.
+const ACCESS_EXTENSIONS_V2 = {
+  "Finance & Accounting": {
+    views: ["customers", "suppliers", "orders", "taxes", "assets"],
+    actions: [
+      "discount",
+      "customer",
+      "supplier",
+      "order",
+      "approveOrder",
+      "receiveOrder",
+      "cancelOrder",
+      "depreciate",
+    ],
+  },
+  "Main cashier": { views: [], actions: ["discount"] },
+  "Butcher cashier": { views: [], actions: ["discount"] },
+  "F&B": {
+    views: ["orders", "suppliers"],
+    actions: ["supplier", "order", "receiveOrder"],
+  },
+  Stock: {
+    views: ["orders", "suppliers"],
+    actions: ["receiveOrder"],
+  },
+  Purchaser: {
+    views: ["orders", "suppliers", "customers"],
+    actions: ["supplier", "customer", "order", "cancelOrder"],
+  },
+  Auditor: {
+    views: ["taxes", "assets", "suppliers", "customers", "orders"],
+    actions: [],
+  },
+};
+const ACCESS_EXTENSIONS_V3 = {
+  "Finance & Accounting": {
+    views: ["bankrec", "budgets", "periods", "aging", "leaves", "penalties"],
+    actions: [
+      "approvePenalty",
+      "reviewLeave",
+      "bankAccount",
+      "bankLine",
+      "deleteBankLine",
+      "reconcileBank",
+      "depositBank",
+      "budget",
+      "approveBudget",
+      "closePeriod",
+      "supplierReturn",
+      "extractReceipt",
+    ],
+  },
+  HR: {
+    views: ["leaves", "penalties"],
+    actions: ["employeeDoc", "leave", "reviewLeave", "penalty"],
+  },
+  "F&B": {
+    views: [],
+    actions: ["leave", "supplierReturn", "extractReceipt"],
+  },
+  Stock: {
+    views: [],
+    actions: ["leave", "supplierReturn", "extractReceipt"],
+  },
+  Purchaser: { views: [], actions: ["leave", "extractReceipt"] },
+  Auditor: {
+    views: ["bankrec", "budgets", "periods", "aging"],
+    actions: [],
+  },
+};
+function extendAccess(role, base, table) {
+  const extra = table[role];
+  if (!extra) return base;
+  return {
+    views: [...new Set([...base.views, ...extra.views])],
+    actions: [...new Set([...base.actions, ...extra.actions])],
+  };
+}
+function legacyAccess(modules = [], denied = []) {
+  const views = [...new Set(VIEW_KEYS.filter((v) => modules.includes(v)))];
+  const actions = new Set();
+  for (const m of modules) for (const a of LEGACY_ACTIONS[m] || []) actions.add(a);
+  for (const d of denied) actions.delete(d);
+  return {
+    views,
+    actions: [...actions].filter((a) => ACTION_KEYS.includes(a) && !ADMIN_ONLY.has(a)),
+  };
+}
+function defaultAccess(role) {
+  let access = legacyAccess(roles[role] || []);
+  access = extendAccess(role, access, ACCESS_EXTENSIONS_V2);
+  access = extendAccess(role, access, ACCESS_EXTENSIONS_V3);
+  access=extendAccess(role,access,operations.extensions);
+  access = extendAccess(role, access, ACCESS_EXTENSIONS_V5);
+  access = extendAccess(role, access, ACCESS_EXTENSIONS_V6);
+  access = extendAccess(role, access, ACCESS_EXTENSIONS_V7);
+  return access;
+}
+const nonPosViews = () => VIEW_KEYS.filter((v) => v !== "pos");
+function normalizeAccess(s) {
+  s.access ||= {};
+  s.roles ||= {};
+  const from = s.accessSchema || 1;
+  for (const role of Object.keys(s.roles)) {
+    if (role === "Admin") {
+      s.access[role] = { views: nonPosViews(), actions: [...ACTION_KEYS] };
+      continue;
+    }
+    let cur = s.access[role];
+    if (!cur || !Array.isArray(cur.views) || !Array.isArray(cur.actions)) {
+      cur = defaultAccess(role);
+    } else {
+      if (from < 2) cur = extendAccess(role, cur, ACCESS_EXTENSIONS_V2);
+      if (from < 3) cur = extendAccess(role, cur, ACCESS_EXTENSIONS_V3);
+      if (from < 4) cur = extendAccess(role, cur, operations.extensions);
+      if (from < 5) cur = extendAccess(role, cur, ACCESS_EXTENSIONS_V5);
+      if (from < 6) cur = extendAccess(role, cur, ACCESS_EXTENSIONS_V6);
+      if (!s.attendanceAccessMigrated) cur = extendAccess(role, cur, ACCESS_EXTENSIONS_V7);
+    }
+    // POS is a cashier-only workspace; never carry it on another role.
+    if (!role.endsWith("cashier"))
+      cur = { ...cur, views: cur.views.filter((v) => v !== "pos") };
+    s.access[role] = cur;
+  }
+  s.accessSchema = ACCESS_SCHEMA;
+  s.attendanceAccessMigrated = true;
+  for (const role of Object.keys(s.access))
+    if (!Object.hasOwn(s.roles, role)) delete s.access[role];
+  return s.access;
+}
+function accessOf(s, role) {
+  const all = normalizeAccess(s);
+  if (role === "Admin")
+    return { views: nonPosViews(), actions: [...ACTION_KEYS] };
+  return all[role] || { views: [], actions: [] };
+}
+// Kept for clients that still read the old module-permission list.
+function legacyTokens(access) {
+  const tokens = new Set();
+  for (const v of access.views)
+    if (
+      [
+        "overview",
+        "pos",
+        "sales",
+        "funds",
+        "bank",
+        "tickets",
+        "refund",
+        "close",
+        "stock",
+        "request",
+        "purchases",
+        "ledger",
+        "journal",
+        "reports",
+        "employees",
+        "attendance",
+        "payroll",
+        "audit",
+      ].includes(v)
+    )
+      tokens.add(v);
+  for (const [module, actions] of Object.entries(LEGACY_ACTIONS))
+    if (actions.some((a) => access.actions.includes(a))) tokens.add(module);
+  return [...tokens];
+}
+const day = () => new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 10);
+const STOCK_ACCOUNTS = { Store: 1080, Bar: 1081, Kitchen: 1082, Butcher: 1083 };
+const stockAccount = (store) => STOCK_ACCOUNTS[store] || 1080;
+const dateLocked = (s, date) =>
+  (s.closed || []).includes(date) ||
+  (s.periods || []).some(
+    (p) => p.status === "Closed" && date >= p.start && date <= p.end,
+  );
+const eachDate = (start, end) => {
+  const out = [];
+  let t = Date.parse(start + "T00:00:00Z");
+  const last = Date.parse(end + "T00:00:00Z");
+  while (t <= last && out.length < 1000) {
+    out.push(new Date(t).toISOString().slice(0, 10));
+    t += 86400000;
+  }
+  return out;
+};
+function stockLinesByStore(rows) {
+  const totals = {};
+  for (const row of rows) {
+    const acct = stockAccount(row.store);
+    totals[acct] = (totals[acct] || 0) + row.value;
+  }
+  return Object.entries(totals)
+    .filter(([, value]) => value !== 0)
+    .map(([acct, value]) => [+acct, value]);
+}
+function check(v, msg = "Invalid value") {
+  if (!v) throw Error(msg);
+}
+function money(v, zero = false) {
+  check(
+    /^\d{1,10}(\.\d{1,2})?$/.test(String(v)),
+    "Use a positive ETB amount with up to two decimals",
+  );
+  const n = Math.round(Number(v) * 100);
+  check(zero || n > 0, "Amount must be positive");
+  return n;
+}
+function qty(v) {
+  check(
+    /^\d{1,7}(\.\d{1,3})?$/.test(String(v)) && +v > 0,
+    "Enter a positive quantity (up to 3 decimals)",
+  );
+  return Math.round(+v * 1000);
+}
+function qtyFor(item, v) {
+  if (item && item.allowDecimal === false)
+    check(
+      /^\d{1,7}$/.test(String(v)) && +v > 0,
+      "Enter a whole number for " + item.name,
+    );
+  return qty(v);
+}
+function name(v) {
+  check(
+    typeof v === "string" && v.trim() && v.length < 160,
+    "Enter a name or reason",
+  );
+  return v.trim();
+}
+const milli = (n) => Math.round(Number(n) * 1000);
+function saleReturnedMilli(s, saleId, line) {
+  let total = 0;
+  const sale = s.sales.find((x) => x.id === saleId);
+  for (const r of s.returns || []) {
+    if (r.sale !== saleId || r.state === "Cancelled") continue;
+    if (Array.isArray(r.lines)) {
+      for (const l of r.lines)
+        if (l.product === line.product) total += milli(l.n);
+    } else {
+      // Returns recorded before item-level returns existed covered the whole order.
+      for (const sl of sale?.lines || [])
+        if (sl.product === line.product) total += milli(sl.n);
+    }
+  }
+  return total;
+}
+function saleGross(sale) {
+  return (
+    sale.total ||
+    sale.lines.reduce(
+      (n, l) => n + (l.amount ?? Math.round(l.price * l.n)),
+      0,
+    )
+  );
+}
+const hash = (pw, salt) => scryptSync(pw, salt, 32);
+function credential(pw) {
+  check(
+    typeof pw === "string" && pw.length >= 4,
+    "Use at least 4 characters",
+  );
+  let salt = randomBytes(16).toString("hex");
+  return { salt, hash: hash(pw, salt).toString("hex") };
+}
+function matches(u, pw) {
+  return (
+    !!u &&
+    u.active &&
+    timingSafeEqual(Buffer.from(u.hash, "hex"), hash(String(pw), u.salt))
+  );
+}
+function create(file) {
+  const db = new DatabaseSync(file);
+  db.exec(
+    "pragma journal_mode=WAL; pragma busy_timeout=5000; create table if not exists snapshots (id integer primary key, body text); create table if not exists commands(id text primary key, actor text, version integer)",
+  );
+  db.exec("CREATE TABLE IF NOT EXISTS meal_exceptions(time TEXT, date TEXT, actor TEXT, target INTEGER, detail TEXT)");
+  const upgrading=file!==":memory:" && !!db.prepare("select 1 from snapshots where id=1 and (json_extract(body,'$.allowancePlans') is null or json_extract(body,'$.inventoryVersion') is null or json_extract(body,'$.collectionsVersion') is null or json_extract(body,'$.pt') is null or (json_extract(body,'$.ops') is null and json_extract(body,'$.opsReplica') is null))").get();
+  if (upgrading) {
+    if(db.prepare("select 1 from sqlite_master where type='table' and name='outbox'").get()&&db.prepare("select 1 from outbox limit 1").get())throw Error("Synchronize outstanding receipts before migrating allowances");
+    db.prepare("VACUUM INTO ?").run(file+".before-inventory-"+Date.now()+".sqlite");
+  }
+  function load() {
+    const state = JSON.parse(
+      db.prepare("select body from snapshots where id=1").get()?.body || "null",
+    );
+    if (state && !state.categories) {
+      state.categories = [];
+      for (const product of state.products) {
+        const label = product.category?.trim() || "Uncategorized";
+        let group = state.categories.find(
+          (g) => g.name.toLowerCase() === label.toLowerCase(),
+        );
+        if (!group) {
+          group = {
+            id: state.categories.length + 1,
+            name: label,
+            position: state.categories.length + 1,
+            scope: "Both",
+            color: ["blue", "green", "coral", "gold"][
+              state.categories.length % 4
+            ],
+            active: true,
+          };
+          state.categories.push(group);
+        }
+        product.categoryId = group.id;
+        product.category = group.name;
+      }
+    }
+    if (state) {
+      for (const k of [
+        "customers",
+        "suppliers",
+        "orders",
+        "counts",
+        "imports",
+        "loans",
+        "returns",
+        "requests",
+        "payroll",
+        "attendance",
+        "funds",
+        "proofs",
+        "purchases",
+        "audit",
+        "bankAccounts",
+        "bankLines",
+        "budgets",
+        "periods",
+        "leaves",
+        "penalties",
+        "supplierReturns",
+        "extractions",
+      ])
+        state[k] ||= [];
+      for (const purchase of state.purchases || []) purchase.documents ||= [];
+      for (const person of state.people || []) {
+        person.documents ||= [];
+        person.leaveDays ??= 0;
+        person.pensionable ??= true;
+        person.code ||= "EMP-" + String(person.id).padStart(4, "0");
+      }
+      state.mapping ||= {};
+      state.accounts ||= {};
+      for (const [code, label] of Object.entries(accounts))
+        if (!state.accounts[code]) state.accounts[code] = label;
+      normalizeAccess(state);
+      inventory.migrate(state,accessOf);
+      let tableKeysMissing = false;
+      const seenTableKeys = new Set();
+      for (const table of state.tables || []) {
+        if (!menu.validKey(table.publicKey) || seenTableKeys.has(table.publicKey)) {
+          tableKeysMissing = true;
+          break;
+        }
+        seenTableKeys.add(table.publicKey);
+      }
+      collections.init(state);operations.init(state);pt.init(state);require('./meals').init(state);
+      units.init(state);fifo.init(state);delivery.init(state);attendance.init(state);
+      // Persist migrated table QR keys immediately so two reads never return different keys.
+      if (tableKeysMissing) save(state);
+    }
+    return state;
+  }
+  function save(s) {
+    db.prepare("insert or replace into snapshots values(1,?)").run(
+      JSON.stringify(s),
+    );
+  }
+  // Store the migrated snapshot only after a successful SQLite backup.
+  if(upgrading) save(load());
+  function setup(user, pw, demo) {
+    check(!load(), "Already configured");
+    let s = {
+      inventoryVersion: 1,
+      version: 1,
+      accounts: { ...accounts },
+      roles: structuredClone(roles),
+      users: [
+        { user: name(user), ...credential(pw), active: true, role: "Admin" },
+      ],
+      settings: {
+        company: "Sheger Gebeta",
+        invoice: "VAT Invoice",
+        other: "Non-invoice",
+        vat: "15",
+        cap: 5,
+        daily: 20,
+        offlineHours: 24,
+      },
+      accessSchema: ACCESS_SCHEMA,
+      access: Object.fromEntries(
+        Object.keys(roles).map((r) => [
+          r,
+          r === "Admin"
+            ? { views: nonPosViews(), actions: [...ACTION_KEYS] }
+            : defaultAccess(r),
+        ]),
+      ),
+      people: [],
+      stock: [],
+      products: [],
+      sales: [],
+      journals: [],
+      moves: [],
+      funds: [],
+      tickets: [],
+      purchases: [],
+      proofs: [],
+      requests: [],
+      returns: [],
+      attendance: [],
+      payroll: [],
+      customers: [],
+      suppliers: [],
+      orders: [],
+      loans: [],
+      counts: [],
+      imports: [],
+      bankAccounts: [],
+      bankLines: [],
+      budgets: [],
+      periods: [],
+      leaves: [],
+      penalties: [],
+      supplierReturns: [],
+      extractions: [],
+      mapping: {},
+      closed: [],
+      audit: [],
+      demo: !!demo,
+    };
+    if (demo) {
+      s.people.push(
+        {
+          id: 1,
+          name: "Hana Bekele",
+          role: "Waiter",
+          cash: 1000000,
+          salary: 1000000,
+          meal: 15000,
+          active: true,
+        },
+        {
+          id: 2,
+          name: "Daniel Tadesse",
+          role: "Chef",
+          cash: 0,
+          salary: 1400000,
+          meal: 20000,
+          active: true,
+        },
+      );
+      s.stock = [
+        ["Beer", "Bar", "bottle", 120, 6500],
+        ["Beef", "Butcher", "kg", 40, 85000],
+        ["Onion", "Kitchen", "kg", 20, 8000],
+        ["Cooking oil", "Kitchen", "L", 10, 14000],
+        ["Beer", "Store", "bottle", 240, 6500],
+        ["Sparkling water", "Bar", "bottle", 48, 3000],
+        ["Cola", "Bar", "bottle", 48, 3500],
+        ["Water 500 ml", "Bar", "bottle", 72, 1500],
+        ["Coffee", "Bar", "g", 3000, 120],
+        ["Tea", "Bar", "g", 1200, 80],
+        ["Chicken", "Kitchen", "kg", 15, 49000],
+        ["Injera", "Kitchen", "piece", 100, 2000],
+        ["Lentils", "Kitchen", "kg", 20, 15000],
+        ["Bread", "Kitchen", "piece", 60, 1200],
+      ].map(([name, store, unit, q, cost], i) => ({
+        id: i + 1,
+        name,
+        store,
+        unit,
+        q: q * 1000,
+        cost,
+        buyingPrice: cost,
+        buyingUnit: unit,
+      }));
+      units.init(s);
+      fifo.init(s);
+      delivery.init(s);
+      s.products = [
+        ["Draft beer", "Beverages", "Main", "Bar", 120, [[1, 1000]]],
+        [
+          "Tibs",
+          "Food",
+          "Main",
+          "Kitchen",
+          500,
+          [
+            [3, 150],
+            [4, 25],
+          ],
+        ],
+        [
+          "Beef tibs",
+          "Meat",
+          "Butcher",
+          "Butcher",
+          650,
+          [
+            [2, 250],
+            [3, 40],
+            [4, 15],
+          ],
+        ],
+        ["Beef by weight", "Meat", "Butcher", "Butcher", 1400, [[2, 1000]]],
+        ["Sparkling water", "Soft drinks", "Main", "Bar", 60, [[6, 1000]]],
+        ["Cola", "Soft drinks", "Main", "Bar", 75, [[7, 1000]]],
+        ["Water 500 ml", "Soft drinks", "Main", "Bar", 40, [[8, 1000]]],
+        ["Coffee", "Hot drinks", "Main", "Bar", 55, [[9, 10000]]],
+        ["Tea", "Hot drinks", "Main", "Bar", 35, [[10, 4000]]],
+        [
+          "Chicken tibs",
+          "Food",
+          "Main",
+          "Kitchen",
+          470,
+          [
+            [11, 250],
+            [3, 50],
+            [4, 20],
+          ],
+        ],
+        [
+          "Misir wot",
+          "Food",
+          "Main",
+          "Kitchen",
+          220,
+          [
+            [13, 120],
+            [3, 60],
+            [4, 20],
+          ],
+        ],
+        ["Injera", "Sides", "Main", "Kitchen", 45, [[12, 1000]]],
+        ["Bread", "Sides", "Main", "Kitchen", 25, [[14, 1000]]],
+        [
+          "Kitfo",
+          "Meat",
+          "Butcher",
+          "Butcher",
+          550,
+          [
+            [2, 250],
+            [4, 10],
+          ],
+        ],
+        [
+          "Gored gored",
+          "Meat",
+          "Butcher",
+          "Butcher",
+          580,
+          [
+            [2, 300],
+            [3, 30],
+          ],
+        ],
+      ].map(([name, category, terminal, station, price, recipe], i) => ({
+        id: i + 1,
+        name,
+        category,
+        sku: "P-" + String(i + 1).padStart(4, "0"),
+        unit: i === 3 ? "kg" : "piece",
+        favorite: [0, 1, 3, 5, 6].includes(i),
+        terminal,
+        station,
+        price: price * 100,
+        recipe,
+        active: true,
+      }));
+      const stockByStore = {};
+      let stock = 0;
+      for (const i of s.stock) {
+        const value = Math.round((i.cost * i.q) / 1000);
+        stock += value;
+        stockByStore[i.store] = (stockByStore[i.store] || 0) + value;
+      }
+      post(s, user, day(), "Opening balances", [
+        [1000, 5000000],
+        [1030, 1000000],
+        ...stockLinesByStore(
+          Object.entries(stockByStore).map(([store, value]) => ({ store, value })),
+        ),
+        [3000, -6000000 - stock],
+      ]);
+    }
+    units.init(s);
+    fifo.init(s);
+    delivery.init(s);
+    pt.init(s);
+    attendance.init(s);
+    save(s);
+  }
+  function post(s, actor, date, memo, lines, extra = {}) {
+    lines = lines.filter((l) => l[1] !== 0);
+    check(!dateLocked(s, date), "Business day locked");
+    check(
+      lines.length > 1 &&
+        lines.every(([a, n]) => s.accounts[a] && Number.isSafeInteger(n)) &&
+        lines.reduce((v, l) => v + l[1], 0) === 0,
+      "Unbalanced or invalid journal",
+    );
+    let j = {
+      id: s.journals.length + 1,
+      date,
+      memo,
+      lines,
+      actor,
+      state: "Posted",
+      ...extra,
+    };
+    s.journals.push(j);
+    return j;
+  }
+  db.exec(
+    "create table if not exists outbox(sequence integer primary key autoincrement, event text unique, actor text, body text)",
+  );
+  db.exec(
+    "create table if not exists menu_assets(hash text primary key, mime text, bytes blob, width integer, height integer, size integer, created_at text)",
+  );
+  function queue() {
+    return db.prepare("select * from outbox order by sequence").all();
+  }
+  function run(user, c, enqueue = false, verified = null, role = null, extracted = null) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      let s = load(),
+        u = s.users.find((x) => x.user === user && x.active);
+      check(u, "Sign in again");
+      if(role){check((u.roles||[u.role]).includes(role),"Role access revoked");u={...u,role}}
+      check(
+        typeof c.key === "string" && c.key.length >= 12,
+        "Missing request ID",
+      );
+      let prev = db.prepare("select * from commands where id=?").get(c.key);
+      if (prev) {
+        check(prev.actor === user);
+        if(c.action==="employeeSale")check(s.sales.some(x=>x.eventKey===c.key&&x.mealInfo&&x.employee===+c.employee&&x.terminal===c.terminal),"Duplicate checkout identifier");
+        db.exec("COMMIT");
+        return;
+      }
+      check(
+        s.version === c.version,
+        "Another user changed the records. Refresh and review before saving.",
+      );
+      const admin = u.role === "Admin",
+        access = accessOf(s, u.role),
+        canAct = (a) => admin || access.actions.includes(a),
+        need = () => {};
+      const capability=({specialSale:'sale',matchSpecial:'settle',employeeSale:'sale',collect:"settle",declarePayment:"settle",moveVisit:"settle",closeVisit:"settle",openDay:"close",assignVisit:"settle",replenish:"replace",materialUpdate:"stock"})[c.action]||c.action;
+      check(c.action==="operations"||canAct(capability), "Permission denied: " + (ACTION_DEFS[c.action] || c.action));
+      const d = c.date || day();
+      check(
+        /^\d{4}-\d\d-\d\d$/.test(d) &&
+          new Date(d).toISOString().startsWith(d) &&
+          d <= day(),
+        "Invalid or future business date",
+      );
+      check(
+        !dateLocked(s, d) || (c.action==="operations"&&/^invoice(Upload|Map|Confirm|Exception|Approve|Reject)$/.test(c.op)) ||
+          ["reopen", "closePeriod", "reopenPeriod"].includes(c.action) ||
+          d===day()&&(["user","role","backup","restoreBackup","settings"].includes(c.action)||c.action==="operations"&&["read","late","settings","archiveMeals","archiveReceipt","archiveSubmit","archiveConfirm"].includes(c.op)),
+        "Day or accounting period is locked. Request reopening.",
+      );
+      const find = (a, id) => {
+        let r = a.find((x) => x.id === +id);
+        check(r, "Record missing");
+        return r;
+      };
+      const add = (a, fields) => {
+        let r = { id: a===s.moves?(a.at(-1)?.id||0)+1:a.length+1, date: d, actor: user, ...fields };
+        if([s.orders,s.journals,s.payroll,s.penalties,s.leaves,s.requests,s.ops?.reports,s.ops?.transfers,s.ops?.handovers,s.ops?.differences].includes(a))r.requestRole=u.role;
+        a.push(r);
+        return r;
+      };
+      const takeSupplier = (input) => {
+        const blank = {
+          tin: "",
+          phone: "",
+          email: "",
+          termsDays: 0,
+          address: "",
+          category: "",
+          notes: "",
+          active: true,
+        };
+        if (
+          input.supplierId === "unknown" ||
+          String(input.supplier || "")
+            .trim()
+            .toLowerCase() === "unknown"
+        ) {
+          let rec = s.suppliers.find((x) => x.name.toLowerCase() === "unknown");
+          if (!rec) rec = add(s.suppliers, { ...blank, name: "Unknown" });
+          check(rec.active, "Supplier is inactive");
+          return rec;
+        }
+        if (input.supplierChoice === "new" || input.newSupplier) {
+          const label = name(input.supplier || input.newSupplier);
+          const tin = String(input.tin || "").trim();
+          check(!tin || /^\d{10}$/.test(tin), "Use the ten digit supplier TIN");
+          check(
+            !s.suppliers.some((x) =>
+              tin ? x.tin === tin : x.name.trim().toLowerCase() === label.toLowerCase(),
+            ),
+            "Supplier with this TIN or name already exists",
+          );
+          return add(s.suppliers, {
+            ...blank,
+            name: label,
+            tin,
+            phone: String(input.phone || "").trim().slice(0, 40),
+          });
+        }
+        if (input.supplierId) {
+          const rec = find(s.suppliers, input.supplierId);
+          check(rec.active, "Supplier is inactive");
+          return rec;
+        }
+        const label = name(input.supplier);
+        const tin = String(input.tin || "").trim();
+        check(!tin || /^\d{10}$/.test(tin), "Use the ten digit supplier TIN");
+        let rec = s.suppliers.find((x) =>
+          tin ? x.tin === tin : x.name.trim().toLowerCase() === label.toLowerCase(),
+        );
+        if (rec) {
+          check(rec.active, "Supplier is inactive");
+          return rec;
+        }
+        return add(s.suppliers, { ...blank, name: label, tin, auto: true });
+      };
+      const journal = (m, l, opts) => post(s, user, d, m, l, opts);
+      const purchaseRef = (invoice, ref) => {
+        check(["Invoice", "Non-invoice"].includes(invoice), "Choose Invoice or Non-invoice");
+        if (invoice === "Invoice") return name(ref);
+        let n = 1;
+        const used = new Set((s.purchases || []).map((x) => x.ref));
+        while (used.has("NI-" + String(n).padStart(4, "0"))) n++;
+        return "NI-" + String(n).padStart(4, "0");
+      };
+      const lineAmount = (row) => money(row.amount ?? row.net ?? row.gross);
+      const baseQty = (i, row) => {
+        const pack = row.pack
+          ? find(i.packs || [], row.pack)
+          : { factor: 1000, label: row.unit || i.unit };
+        const q =
+          row.unit && !row.pack
+            ? (qtyFor(i, row.qty), units.toBaseMilli(s, i, row.qty, row.unit))
+            : (qtyFor(i, row.qty) * pack.factor) / 1000;
+        check(Number.isSafeInteger(q) && q > 0, "Check pack conversion precision");
+        return { q, pack };
+      };
+      const reservedPurchasePaymentAccounts = () =>
+        new Set([
+          ...Object.keys(accounts).map(Number).filter((n) => n >= 1000 && n < 2000),
+          1110,
+          1120,
+          1130,
+          1140,
+          1150,
+        ]);
+      const ensurePurchasePaymentAccount = (supplierCredit = false) => {
+        const field = supplierCredit ? "supplierCreditAccount" : "purchasePaymentAccount";
+        if (s[field]) {
+          const code = Number(s[field]);
+          check(
+            Number.isInteger(code) &&
+              /^1\d{3}$/.test(String(code)) &&
+              s.accounts[code] &&
+              !reservedPurchasePaymentAccounts().has(code),
+            "Purchase payment account is invalid",
+          );
+          return code;
+        }
+        const reserved = reservedPurchasePaymentAccounts();
+        for (let code = 1110; code <= 1999; code++) {
+          if (reserved.has(code) || s.accounts[code]) continue;
+          s.accounts[code] = supplierCredit ? "Supplier credits receivable" : "Purchase payment clearing";
+          s[field] = code;
+          return code;
+        }
+        check(false, "No unused 1xxx account is available for purchase payments");
+      };
+      const purchasePaymentAccountFor = (b) => {
+        const explicit = Number(b?.paymentAccount);
+        if (
+          Number.isInteger(explicit) &&
+          /^1\d{3}$/.test(String(explicit)) &&
+          s.accounts[explicit]
+        )
+          return explicit;
+        check(b.state !== "Paid", "Review this historical payment before reversing it");
+        return 2000;
+      };
+      const paidPurchaseJournal = (memo, lines) => {
+        const account = ensurePurchasePaymentAccount();
+        const total = lines.reduce((n, [, value]) => n + value, 0);
+        return {
+          account,
+          entry: journal(memo, [...lines, [account, -total]]),
+        };
+      };
+      const destItem = (source, split) => {
+        if (split.item) return find(s.stock, split.item);
+        const store = String(split.store || source.store);
+        const found = s.stock.find(
+          (x) => x.name === source.name && x.store === store && x.unit === source.unit,
+        );
+        check(found, "Add " + source.name + " at " + store + " before receiving there");
+        return found;
+      };
+      const receivePurchaseLines = (input, ref, supplier, serverPriced = false) => {
+        let allocations = [],
+          net = 0;
+        for (const row of input) {
+          const source = find(s.stock, row.item);
+          writable(source.store);
+          const line = baseQty(source, row);
+          let priceData = null;
+          let amount = serverPriced ? 0 : lineAmount(row);
+          if (serverPriced) {
+            let factor = row.pack
+              ? line.pack.factor
+              : units.unitFactorMilli(s, source, row.unit || source.unit);
+            let priceCents;
+            let priceSource;
+            if (row.overridePrice !== undefined && row.overridePrice !== null && row.overridePrice !== "") {
+              check(canAct("purchasePriceOverride"), "Permission denied: purchasePriceOverride");
+              priceCents = money(row.overridePrice, true);
+              priceSource = "Override";
+            } else {
+              const rate = units.buyingRate(source);
+              priceCents = rate.priceCents;
+              factor = rate.factor;
+              priceSource = rate.legacy ? "Legacy buying rate" : "Stored buying rate";
+            }
+            amount = units.amountAtPrice(line.q, priceCents, factor);
+            check(amount > 0, "Amount must be positive");
+            if (row.amount !== undefined && row.amount !== null && row.amount !== "")
+              check(money(row.amount, true) === amount, "Line amount does not match the computed purchase price");
+            priceData = {
+              originalPrice: units.buyingRate(source),
+              enteredQty: row.qty,
+              enteredUnit: line.pack.label || row.unit || source.unit,
+              priceCents,
+              priceFactor: factor,
+              priceSource,
+              overridePrice: priceSource === "Override" ? priceCents : null,
+            };
+          }
+          const splits =
+            Array.isArray(row.splits) && row.splits.length
+              ? row.splits
+              : [{ item: source.id, pack: row.pack, qty: row.qty, unit: row.unit }];
+          let splitBase = 0;
+          const prepared = [];
+          for (const split of splits) {
+            const dest = destItem(source, split);
+            check(dest.name === source.name, "Split destinations must be the same material");
+            const conv = baseQty(dest, split);
+            check(
+              !allocations.some((l) => l.itemId === dest.id) &&
+                !prepared.some((p) => p.dest.id === dest.id),
+              "Combine repeated material and location",
+            );
+            splitBase += conv.q;
+            prepared.push({ dest, conv, split });
+          }
+          check(splitBase === line.q, "Location quantities must equal the purchase quantity");
+          let assigned = 0, received = 0;
+          prepared.forEach((part, idx) => {
+            // Cumulative rounding keeps the last share nonnegative even at one cent.
+            received += part.conv.q;
+            const share = units.amountAtPrice(received, amount, line.q) - assigned;
+            assigned += share;
+            const priorCost = part.dest.cost;
+            movement(part.dest.id, part.conv.q, "Purchase " + ref, ref, supplier);
+            const batch = fifo.receive(s, part.dest, part.conv.q, share, "Purchase " + ref, d);
+            allocations.push({
+              item: part.dest.name,
+              store: part.dest.store,
+              itemId: part.dest.id,
+              move: s.moves.length,
+              priorCost,
+              batchId: batch.id,
+              qty: part.conv.q,
+              unit: part.dest.unit,
+              pack: part.conv.pack.label,
+              factor: part.conv.pack.factor,
+              received: part.split.qty,
+              net: share,
+              vat: 0,
+              ...(priceData
+                ? {
+                    originalPrice: priceData.originalPrice,
+                    enteredQty: priceData.enteredQty,
+                    enteredUnit: priceData.enteredUnit,
+                    priceCents: priceData.priceCents,
+                    priceFactor: priceData.priceFactor,
+                    priceSource: priceData.priceSource,
+                    overridePrice: priceData.overridePrice,
+                  }
+                : {}),
+            });
+            net += share;
+          });
+        }
+        return { allocations, net, vat: 0 };
+      };
+      const rights=inventory.rights(u);
+      const writable=loc=>check(rights[loc]==="write","Permission denied for inventory "+loc);
+      const movement = (id, n, reason, reference, other) => {
+        let i = find(s.stock, id);
+        if(!["sale","employeeSale","specialSale","cancelSale","return","refund"].includes(c.action))writable(i.store);
+        check(i.q + n >= 0, "Insufficient " + i.name + " at " + i.store);
+        i.q += n;
+        add(s.moves, {
+          stockId:i.id, type:inventory.typeOf(["employeeSale","specialSale"].includes(c.action)?"sale":c.action,n), time:new Date().toISOString(),
+          transaction:c.key, reference:reference??c.ref??c.id??c.key,
+          source:n<0?i.store:other, destination:n>0?i.store:other,
+          before:i.q-n,after:i.q,
+          item: i.name,
+          store: i.store,
+          unit: i.unit,
+          qty: n,
+          reason,
+        });
+      };
+      const balance = (a) =>
+        s.journals
+          .filter((j) => j.state === "Posted")
+          .flatMap((j) => j.lines)
+          .reduce((n, [id, v]) => n + (+id === +a ? v : 0), 0);
+      const authorize = () =>
+        check(admin && matches(u, c.password), "Admin password required");
+      let detail = "",
+        backupPassphrase = null;
+      const categoryFields = (input) => {
+        let label = name(input.name).replace(/\s+/g, " ");
+        check(label.length <= 40, "Keep category names under 41 characters");
+        check(
+          !s.categories.some(
+            (g) =>
+              g.id !== +input.id &&
+              g.name.normalize("NFKC").toLowerCase() ===
+                label.normalize("NFKC").toLowerCase(),
+          ),
+          "Category name already in use",
+        );
+        let scope = input.scope || "Both",
+          color = input.color || "blue",
+          position = Number(input.position || s.categories.length + 1);
+        check(
+          ["Main", "Butcher", "Both"].includes(scope) &&
+            ["blue", "green", "gold", "coral", "violet", "teal"].includes(
+              color,
+            ) &&
+            Number.isInteger(position) &&
+            position > 0,
+          "Invalid category options",
+        );
+        return {
+          name: label,
+          scope,
+          color,
+          position,
+          active: input.active !== false,
+        };
+      };
+      const cashEvent=(kind,fields)=>add(s.cashEvents,{kind,time:new Date().toISOString(),...fields});
+      operations.guard(s,c,d,day(),u);
+      if(["settle","cancelSale"].includes(c.action))check(!s.sales.find(x=>x.id===+c.id)?.grouped,"Review payment allocations first");
+      switch (c.action) {
+        case "mealPlan":case "assignMeals":
+          check((admin||u.role==="HR"&&c.action==="assignMeals")&&!enqueue&&d===day(),"Allowance administration requires online access");
+          require("./meals").configure({s,c,d,add,money,find,check,notify:operations.notify});break;
+        case "operations":
+          check(!enqueue,"Online only");
+          detail=operations.apply({s,c,d,today:day(),user,u,check,find,add,journal,balance,money,qty,qtyFor,verified,canAct});break;
+        case "ptDeposit": case "ptCost": case "ptReverse": case "ptCategory":
+          check(!enqueue,"PT entries require a connection");
+          detail=pt.apply({action:c.action,s,c,d,today:day(),user,role:u.role,admin,check,find,add,journal,balance,money,name});break;
+        case "deliveryApp": {
+          check(admin, "Permission denied");
+          const nameText = name(c.name);
+          if (c.id) {
+            const app = find(s.deliveryApps, c.id);
+            app.name = nameText;
+            app.code = String(c.code || "").trim().slice(0, 40);
+            app.notes = String(c.notes || "").trim().slice(0, 200);
+            app.active = c.active !== false;
+            detail = app.name;
+          } else {
+            check(
+              !s.deliveryApps.some((a) => a.name.toLowerCase() === nameText.toLowerCase()),
+              "Delivery app already exists",
+            );
+            const app = add(s.deliveryApps, {
+              name: nameText,
+              code: String(c.code || "").trim().slice(0, 40),
+              notes: String(c.notes || "").trim().slice(0, 200),
+              active: true,
+            });
+            detail = app.name;
+          }
+          break;
+        }
+        case "deliverySettle": {
+          check(admin || canAct("deliverySettle"), "Permission denied");
+          const app = find(s.deliveryApps, c.app);
+          const dates = Array.isArray(c.dates) ? c.dates.filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(x)) : [];
+          check(dates.length, "Select at least one business date");
+          const due = delivery.outstanding(s, app.id, dates);
+          const amount = money(c.amount);
+          check(amount <= due, "Settlement exceeds the unpaid delivery total");
+          const allocations = delivery.applySettlement(s, app, dates, amount);
+          const rec = add(s.deliverySettlements, {
+            app: app.id,
+            name: app.name,
+            dates,
+            amount,
+            ref: String(c.ref || "").trim().slice(0, 80),
+            allocations,
+          });
+          journal("Delivery settlement · " + app.name, [
+            [1040, amount],
+            [1070, -amount],
+          ]);
+          detail = app.name + " · " + rec.id;
+          break;
+        }
+        case "paymentPolicy":case "registerTable":case "rotateTableKey":case "openDay":case "collect":case "declarePayment":case "moveVisit":case "assignVisit":case "closeVisit":case "replenish":case "correctPayment":
+          detail=collections.apply({s,c,d,user,u,check,find,add,journal,balance,money,verified,canAct,dateLocked});break;
+        case "user": {
+          authorize();
+          check(Object.hasOwn(s.roles, c.role));
+          let id = name(c.user),
+            old = s.users.find((x) => x.user === id);
+          check(id !== user, "Cannot change your own access here");
+          const assigned=[...new Set([c.role,...(c.roles||[])])];
+          check(assigned.every(r=>Object.hasOwn(s.roles,r)));
+          let values = { user: id, role: c.role, roles:assigned, active: c.active !== false };
+          if(c.inventory!==undefined){
+            const grants=inventory.none();
+            for(const loc of inventory.locations){
+              const level=c.inventory[loc]??"none";
+              check(["none","read","write"].includes(level),"Invalid inventory access");
+              grants[loc]=level;
+            }
+            values.inventory={...grants,cost:c.inventory.cost===true,value:c.inventory.value===true};
+          } else if(!old) values.inventory=inventory.none();
+          if (!old || c.newPassword)
+            Object.assign(values, credential(c.newPassword));
+          if (old) Object.assign(old, values);
+          else s.users.push(values);
+          detail = id + " · " + assigned.join(", ")+(values.inventory?" · Inventory "+JSON.stringify(values.inventory):"");
+          break;
+        }
+        case "role": {
+          authorize();
+          check(c.role !== "Admin" && Object.hasOwn(s.roles, c.role));
+          normalizeAccess(s);
+          let next;
+          if (Array.isArray(c.views) || Array.isArray(c.actions)) {
+            check(
+              Array.isArray(c.views) && Array.isArray(c.actions),
+              "Choose both views and actions",
+            );
+            check(
+              c.views.every((v) => VIEW_KEYS.includes(v)),
+              "Unknown view in role",
+            );
+            check(
+              c.actions.every(
+                (a) => ACTION_KEYS.includes(a) && !ADMIN_ONLY.has(a),
+              ),
+              "That action can only be used by Admin",
+            );
+            check(
+              !c.actions.includes("sale") || c.role.endsWith("cashier"),
+              "Sales actions belong to Windows cashiers",
+            );
+            check(
+              !c.views.includes("pos") || c.role.endsWith("cashier"),
+              "POS view belongs to Windows cashiers",
+            );
+            next = {
+              views: [...new Set(c.views)],
+              actions: [...new Set(c.actions)],
+            };
+          } else {
+            check(Array.isArray(c.permissions), "Permissions required");
+            check(
+              !c.permissions.includes("pos") || c.role.endsWith("cashier"),
+              "POS permission belongs to Windows cashiers",
+            );
+            check(
+              c.permissions.every(
+                (p) => Object.values(roles).flat().includes(p) && p !== "*",
+              ),
+            );
+            check(Array.isArray(c.denied || []), "Invalid denied actions");
+            next = legacyAccess(c.permissions, c.denied || []);
+            check(
+              !next.views.includes("pos") || c.role.endsWith("cashier"),
+              "POS permission belongs to Windows cashiers",
+            );
+            s.roles[c.role] = c.permissions;
+            s.denied ||= {};
+            s.denied[c.role] = c.denied || [];
+          }
+          s.access[c.role] = next;
+          detail =
+            next.views.length + " views, " + next.actions.length + " actions";
+          break;
+        }
+        case "customer": {
+          const label = name(c.name);
+          const phone = String(c.phone || "").trim().slice(0, 40);
+          const email = String(c.email || "").trim().slice(0, 120);
+          if (email) check(/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email), "Check email address");
+          const tin = String(c.tin || "").trim();
+          check(!tin || /^\d{10}$/.test(tin), "Use the ten digit customer TIN");
+          check(
+            !s.customers.some(
+              (x) =>
+                x.id !== +c.id &&
+                x.name.trim().toLowerCase() === label.toLowerCase() &&
+                (x.phone || "") === phone,
+            ),
+            "Customer already exists",
+          );
+          const fields = {
+            name: label,
+            phone,
+            email,
+            tin,
+            address: String(c.address || "").trim().slice(0, 240),
+            creditLimit: money(c.creditLimit || 0, true),
+            notes: String(c.notes || "").trim().slice(0, 300),
+            active: c.active !== false,
+          };
+          if (c.id) {
+            const current = find(s.customers, c.id);
+            detail = JSON.stringify(current);
+            Object.assign(current, fields);
+          } else add(s.customers, fields);
+          break;
+        }
+        case "supplier": {
+          const label = name(c.name);
+          const phone = String(c.phone || "").trim().slice(0, 40);
+          const email = String(c.email || "").trim().slice(0, 120);
+          if (email) check(/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email), "Check email address");
+          const tin = String(c.tin || "").trim();
+          check(!tin || /^\d{10}$/.test(tin), "Use the ten digit supplier TIN");
+          const terms = Number(c.termsDays || 0);
+          check(Number.isInteger(terms) && terms >= 0 && terms <= 180, "Payment terms must be 0–180 days");
+          check(
+            !s.suppliers.some(
+              (x) =>
+                x.id !== +c.id &&
+                (tin
+                  ? x.tin === tin
+                  : x.name.trim().toLowerCase() === label.toLowerCase()),
+            ),
+            "Supplier with this TIN or name already exists",
+          );
+          const fields = {
+            name: label,
+            tin,
+            phone,
+            email,
+            termsDays: terms,
+            address: String(c.address || "").trim().slice(0, 240),
+            category: String(c.category || "").trim().slice(0, 80),
+            notes: String(c.notes || "").trim().slice(0, 300),
+            active: c.active !== false,
+          };
+          if (c.id) {
+            const current = find(s.suppliers, c.id);
+            detail = JSON.stringify(current);
+            Object.assign(current, fields);
+          } else add(s.suppliers, fields);
+          break;
+        }
+        case "bankAccount": {
+          const label = name(c.name), bank = name(c.bank), last4 = String(c.last4 || "").trim();
+          check(/^\d{4}$/.test(last4), "Enter the last 4 digits of the bank account");
+          check(
+            !s.bankAccounts.some((x) => x.id !== +c.id && x.name.toLowerCase() === label.toLowerCase()),
+            "Bank account name already exists",
+          );
+          const fields = { name: label, bank, last4, currency: "ETB", active: c.active !== false };
+          if (c.id) {
+            const row = find(s.bankAccounts, c.id);
+            detail = JSON.stringify(row);
+            Object.assign(row, fields);
+          } else add(s.bankAccounts, fields);
+          break;
+        }
+        case "bankLine": {
+          const acct = find(s.bankAccounts, c.accountId);
+          check(acct.active, "Bank account is inactive");
+          const txnDate = c.txnDate || d;
+          check(/^\d{4}-\d{2}-\d{2}$/.test(txnDate) && txnDate <= day(), "Check statement line date");
+          const n = money(c.amount);
+          check(["Deposit", "Withdrawal"].includes(c.direction), "Choose Deposit or Withdrawal");
+          const amount = c.direction === "Withdrawal" ? -n : n;
+          const ref = String(c.ref || "").trim().slice(0, 80);
+          const desc = name(c.description).slice(0, 160);
+          check(
+            !s.bankLines.some(
+              (x) => x.accountId === acct.id && x.txnDate === txnDate && x.amount === amount && x.ref === ref && x.description === desc,
+            ),
+            "This statement line already exists",
+          );
+          add(s.bankLines, { accountId: acct.id, accountName: acct.name, txnDate, description: desc, ref, amount, state: "Unmatched" });
+          detail = acct.name + " · ETB " + (amount / 100).toFixed(2);
+          break;
+        }
+        case "deleteBankLine": {
+          const line = find(s.bankLines, c.id);
+          check(line.state === "Unmatched", "Unmatch the statement line before deleting it");
+          s.bankLines = s.bankLines.filter((x) => x.id !== line.id);
+          detail = "Deleted statement line #" + line.id;
+          break;
+        }
+        case "reconcileBank": {
+          const line = find(s.bankLines, c.id);
+          if (c.journal === null || c.journal === undefined || c.journal === "") {
+            check(line.state === "Matched", "Statement line is not matched");
+            detail = "Unmatched statement line #" + line.id;
+            delete line.journal;
+            delete line.matchedBy;
+            delete line.matchedAt;
+            line.state = "Unmatched";
+            break;
+          }
+          const j = find(s.journals, c.journal);
+          check(j.state === "Posted", "Only posted journals can match a bank statement");
+          const effect = j.lines.reduce((sum, [a, v]) => sum + (+a === 1040 ? v : 0), 0);
+          check(effect === line.amount, "Journal bank effect does not equal the statement amount");
+          check(effect !== 0, "Journal does not move the Bank account");
+          check(
+            !s.bankLines.some((x) => x.id !== line.id && x.state === "Matched" && x.journal === j.id),
+            "That bank journal is already matched to another statement line",
+          );
+          line.state = "Matched";
+          line.journal = j.id;
+          line.matchedBy = user;
+          line.matchedAt = new Date().toISOString();
+          detail = "Line #" + line.id + " ↔ journal #" + j.id;
+          break;
+        }
+        case "depositBank": {
+          const acct = find(s.bankAccounts, c.accountId);
+          check(acct.active, "Bank account is inactive");
+          const amount = money(c.amount), ref = name(c.ref).slice(0, 100);
+          check(balance(1050) >= amount, "Bank clearing has insufficient verified collections for this deposit");
+          const j = journal("Bank deposit · " + acct.name + " · " + ref, [
+            [1040, amount],
+            [1050, -amount],
+          ]);
+          detail = "ETB " + (amount / 100).toFixed(2) + " · journal #" + j.id;
+          break;
+        }
+        case "budget": {
+          const year = Number(c.year);
+          check(Number.isInteger(year) && year >= 2000 && year <= 2200, "Choose a budget year");
+          const label = name(c.name).slice(0, 100);
+          const input = Array.isArray(c.lines) ? c.lines : [];
+          check(input.length > 0 && input.length <= 200, "Add at least one budget line");
+          const seen = new Set();
+          const lines = [];
+          for (const row of input) {
+            const code = String(row.account || "");
+            check(s.accounts[code], "Unknown budget account " + code);
+            check(+code >= 4000, "Budgets compare revenue and expense accounts (4000 and above)");
+            check(!seen.has(code), "Combine repeated budget accounts");
+            seen.add(code);
+            lines.push({ account: code, amount: money(row.amount, true) });
+          }
+          if (c.id) {
+            const b = find(s.budgets, c.id);
+            check(b.state === "Draft", "Approved budgets are read-only; create a new version");
+            check(!s.budgets.some((x) => x.id !== b.id && x.year === year && x.name.toLowerCase() === label.toLowerCase()), "Budget name already exists for this year");
+            detail = JSON.stringify(b);
+            Object.assign(b, { name: label, year, lines });
+          } else {
+            check(!s.budgets.some((x) => x.year === year && x.name.toLowerCase() === label.toLowerCase()), "Budget name already exists for this year");
+            add(s.budgets, { name: label, year, lines, state: "Draft" });
+          }
+          break;
+        }
+        case "approveBudget": {
+          const b = find(s.budgets, c.id);
+          check(b.state === "Draft", "Budget is not a draft");
+          check(b.actor !== user, "A second authorized user must approve this budget");
+          b.state = "Approved";
+          b.approvedBy = user;
+          b.approvedAt = new Date().toISOString();
+          detail = b.name + " · " + b.year;
+          break;
+        }
+        case "closePeriod": {
+          const start = c.start, end = c.end;
+          check(/^\d{4}-\d{2}-\d{2}$/.test(start || "") && /^\d{4}-\d{2}-\d{2}$/.test(end || ""), "Choose the accounting period start and end");
+          check(start <= end && end <= day(), "Check the accounting period range");
+          check(
+            (s.periods || []).every((p) => p.status !== "Closed" || end < p.start || start > p.end),
+            "Period overlaps an already closed accounting period",
+          );
+          check(
+            s.journals.every((j) => j.date < start || j.date > end || j.state !== "Draft"),
+            "Post or reject draft journals inside this period first",
+          );
+          check(
+            s.sales.every((x) => x.date < start || x.date > end || (x.state !== "Pending"&&x.special?.status!=="Pending")),
+            "Resolve pending customer payments inside this period first",
+          );
+          check(
+            s.returns.every((r) => r.date < start || r.date > end || r.state !== "Received"),
+            "Refund received returns inside this period first",
+          );
+          const label = String(c.name || "").trim().slice(0, 80) || (start.slice(0, 7) === end.slice(0, 7) ? start.slice(0, 7) : start + " to " + end);
+          const p = add(s.periods, {
+            name: label,
+            start,
+            end,
+            status: "Closed",
+            closedBy: user,
+            closedAt: new Date().toISOString(),
+            note: String(c.note || "").trim().slice(0, 300),
+          });
+          s.periods.filter((x) => x.id !== p.id && x.start === start && x.end === end && x.status === "Open").forEach((x) => (x.status = "Superseded"));
+          detail = label + " · " + start + " to " + end;
+          break;
+        }
+        case "reopenPeriod": {
+          authorize();
+          const p = find(s.periods, c.id);
+          check(p.status === "Closed", "Accounting period is not closed");
+          p.status = "Open";
+          p.reopenedBy = user;
+          p.reopenedAt = new Date().toISOString();
+          p.reopenReason = name(c.reason).slice(0, 200);
+          detail = p.name;
+          break;
+        }
+        case "settings":
+          authorize();
+          const offlineHours = Math.round(
+            Number(c.offlineHours ?? s.settings?.offlineHours ?? 24),
+          );
+          check(
+            +c.vat >= 0 &&
+              +c.vat <= 100 &&
+              c.invoice !== c.other &&
+              +c.cap > 0 &&
+              +c.daily >= +c.cap &&
+              offlineHours >= 1 &&
+              offlineHours <= 168,
+            "Check VAT, labels, return caps and offline hours",
+          );
+          s.settings = {
+            ...require("./tickets").progressSettings(s.settings,c,d),
+            company: name(c.company),
+            invoice: name(c.invoice),
+            other: name(c.other),
+            vat: String(c.vat),
+            cap: +c.cap,
+            daily: +c.daily,
+            offlineHours,
+          };
+          break;
+        case "supplierReturn": {
+          const b = find(s.purchases, c.id);
+          check(b.state !== "Reversed", "Cannot return a reversed purchase");
+          check(b.kind !== "Asset", "Equipment returns need an asset disposal workflow");
+          const allocs = b.allocations || [b];
+          check(allocs.length > 0, "Nothing left to return on this bill");
+          const reason = name(c.reason).slice(0, 160);
+          const input = Array.isArray(c.lines) ? c.lines : [];
+          check(input.length > 0, "Enter the quantities returned to the supplier");
+          const ref = "SR-" + String((s.supplierReturns?.length || 0) + 1).padStart(4, "0");
+          // Returning goods creates a claim against the supplier. No cash has
+          // been received. Historical unpaid bills still reduce payables.
+          const creditAccount = b.state === "Paid" ? ensurePurchasePaymentAccount(true) : 2000;
+          const used = new Set();
+          let rows = [], netTotal = 0, vatTotal = 0;
+          for (const row of input) {
+            const idx = +row.index;
+            check(Number.isInteger(idx) && idx >= 0 && idx < allocs.length, "Check supplier return line");
+            check(!used.has(idx), "Combine repeated return lines");
+            used.add(idx);
+            const a = allocs[idx];
+            const iReturn = find(s.stock, allocs[idx].itemId);
+            const q = qtyFor(iReturn, row.qty);
+            const prev = (s.supplierReturns || [])
+              .filter((r) => r.purchaseId === b.id && r.state === "Posted")
+              .flatMap((r) => r.lines)
+              .filter((l) => l.allocIndex === idx);
+            const prevQty = prev.reduce((n, l) => n + l.qty, 0);
+            const prevNet = prev.reduce((n, l) => n + l.net, 0);
+            const prevVat = prev.reduce((n, l) => n + l.vat, 0);
+            const remainingQty = a.qty - prevQty;
+            check(q <= remainingQty, "Return quantity exceeds the quantity still on this bill");
+            const remNet = a.net - prevNet, remVat = (a.vat || 0) - prevVat;
+            let net, vat;
+            if (q === remainingQty) {
+              net = remNet;
+              vat = remVat;
+            } else {
+              net = Math.round((a.net * (prevQty + q)) / a.qty) - prevNet;
+              vat = Math.round(((a.vat || 0) * (prevQty + q)) / a.qty) - prevVat;
+            }
+            const i = find(s.stock, a.itemId);
+            movement(i.id, -q, "Supplier return " + ref + " · " + reason,ref,b.supplier);
+            const value = fifo.consume(s, i, q).value;
+            rows.push({
+              allocIndex: idx,
+              itemId: i.id,
+              name: i.name,
+              store: i.store,
+              unit: i.unit,
+              qty: q,
+              net,
+              vat,
+              value,
+            });
+            netTotal += net;
+            vatTotal += vat;
+          }
+          const valueTotal = rows.reduce((n, r) => n + r.value, 0);
+          const ret = add(s.supplierReturns, {
+            purchaseId: b.id,
+            ref,
+            supplier: b.supplier,
+            supplierId: b.supplierId || null,
+            tin: b.tin || "",
+            lines: rows,
+            net: netTotal,
+            vat: vatTotal,
+            total: netTotal + vatTotal,
+            reason,
+            kind: "Supplier credit",
+            creditAccount,
+            state: "Posted",
+          });
+          const credit = journal("Supplier return " + ref + " · " + b.supplier, [
+            [creditAccount, netTotal + vatTotal],
+            ...stockLinesByStore(rows.map((r) => ({ store: r.store, value: -r.value }))),
+            [1090, -vatTotal],
+            [5060, valueTotal - netTotal],
+          ]);
+          ret.journal = credit.id;
+          detail = ref + " · ETB " + ((netTotal + vatTotal) / 100).toFixed(2);
+          break;
+        }
+        case "account":
+          need("journal");
+          check(
+            /^[1-5]\d{3}$/.test(c.code) && !s.accounts[c.code],
+            "Use an unused four-digit code",
+          );
+          s.accounts[c.code] = name(c.name);
+          break;
+        case "draft": {
+          need("journal");
+          const controlAccounts = [1030, 1060, 1080, 1100, 2000, 2020, 2030];
+          if (s.purchasePaymentAccount)
+            controlAccounts.push(+s.purchasePaymentAccount);
+          if (s.supplierCreditAccount)
+            controlAccounts.push(+s.supplierCreditAccount);
+          check(
+            c.lines.every((l) => !controlAccounts.includes(+l[0])),
+            "Use the source workflow for control accounts",
+          );
+          let lines = c.lines.map((l) => [
+            +l[0],
+            money(l[1] || 0, true) - money(l[2] || 0, true),
+          ]);
+          check(
+            c.lines.every((l) => !!+l[1] !== !!+l[2]),
+            "Each row needs one debit or credit",
+          );
+          if (c.id) {
+            let old = find(s.journals, c.id);
+            check(
+              old.state === "Draft" && !s.closed.includes(old.date),
+              "Only open drafts can be edited",
+            );
+            detail = JSON.stringify(old);
+            let draft = journal(name(c.memo), lines, {
+              state: "Draft",
+              manual: true,
+            });
+            s.journals.pop();
+            Object.assign(old, draft, { id: old.id });
+          } else journal(name(c.memo), lines, { state: "Draft", manual: true });
+          break;
+        }
+        case "post":
+        case "reject":
+        case "reverse": {
+          need("journal");
+          let j = find(s.journals, c.id);
+          check(
+            j.manual,
+            "Use the original workflow to correct system entries",
+          );
+          if (c.action === "reverse") {
+            check(j.state === "Posted" && !j.reversed && !j.reversal);
+            let r = journal(
+              "Reverse #" + j.id + " · " + name(c.reason),
+              j.lines.map(([a, v]) => [a, -v]),
+              { reversal: j.id },
+            );
+            j.reversed = r.id;
+          } else {
+            check(j.state === "Draft" && !s.closed.includes(j.date));
+            check(
+              j.actor !== user,
+              "A second authorized user must review this journal",
+            );
+            j.state = c.action === "post" ? "Posted" : "Rejected";
+            j.reviewedBy = user;
+            j.reason = c.reason || "";
+          }
+          break;
+        }
+        case "person": {
+          need("employees");
+          const txt = (v, fb = "", max = 120) => String(v ?? fb).trim().slice(0, max);
+          let prior = c.id ? find(s.people, c.id) : null;
+          const code =
+            txt(c.code, prior?.code || "EMP-" + String(s.people.length + 1).padStart(4, "0"), 24).toUpperCase() || "EMP-" + String(s.people.length + 1).padStart(4, "0");
+          check(
+            !s.people.some((x) => x.id !== +c.id && x.code && x.code.toUpperCase() === code.toUpperCase()),
+            "Employee code already in use",
+          );
+          const tin = txt(c.tin, prior?.tin || "", 20);
+          check(!tin || /^\d{10}$/.test(tin), "Use the ten digit employee TIN");
+          const startDate = txt(c.startDate, prior?.startDate || "", 10);
+          const contractEnd = txt(c.contractEnd, prior?.contractEnd || "", 10);
+          for (const v of [startDate, contractEnd].filter(Boolean))
+            check(/^\d{4}-\d{2}-\d{2}$/.test(v) && !Number.isNaN(Date.parse(v)), "Check contract dates");
+          check(!startDate || !contractEnd || startDate <= contractEnd, "Contract end must be after the start date");
+          const email = txt(c.email, prior?.email || "", 120);
+          if (email) check(/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email), "Check employee email");
+          const leaveDays = Number(c.leaveDays ?? prior?.leaveDays ?? 0);
+          check(Number.isInteger(leaveDays) && leaveDays >= 0 && leaveDays <= 365, "Annual leave entitlement must be 0–365 days");
+          let fields = {
+            code,
+            name: name(c.name),
+            role: name(c.role),
+            salary: money(c.salary, true),
+            meal: money(c.meal, true),
+            active: c.active !== false,
+            mealRates: {},
+            phone: txt(c.phone, prior?.phone || "", 40),
+            email,
+            tin,
+            pensionNo: txt(c.pensionNo, prior?.pensionNo || "", 40),
+            department: txt(c.department, prior?.department || "", 80),
+            startDate,
+            contractType: ["Permanent", "Contract", "Probation", "Daily"].includes(txt(c.contractType, prior?.contractType || "Permanent", 20))
+              ? txt(c.contractType, prior?.contractType || "Permanent", 20)
+              : "Permanent",
+            contractEnd,
+            bankName: txt(c.bankName, prior?.bankName || "", 80),
+            bankAccount: txt(c.bankAccount, prior?.bankAccount || "", 40),
+            address: txt(c.address, prior?.address || "", 200),
+            emergencyName: txt(c.emergencyName, prior?.emergencyName || "", 80),
+            emergencyPhone: txt(c.emergencyPhone, prior?.emergencyPhone || "", 40),
+            leaveDays,
+            pensionable:
+              c.pensionable === undefined
+                ? prior?.pensionable !== false
+                : c.pensionable === true || c.pensionable === "true" || c.pensionable === "on" || c.pensionable === "1",
+            notes: txt(c.notes, prior?.notes || "", 300),
+            documents: prior?.documents || [],
+          };
+          for (let [id, rate] of Object.entries(c.mealRates || {})) {
+            find(s.products, id);
+            check(Number.isInteger(+rate) && +rate >= 0 && +rate <= 100);
+            fields.mealRates[id] = +rate;
+          }
+          if (prior) {
+            check(
+              !prior.cash || (fields.active && fields.role === prior.role),
+              "Settle cash first",
+            );
+            detail = JSON.stringify(prior);
+            Object.assign(prior, fields);
+          } else {
+            add(s.people, { ...fields, cash: 0 });
+            s.penalties ||= [];
+            s.leaves ||= [];
+          }
+          break;
+        }
+        case "employeeDoc": {
+          const p = find(s.people, c.person);
+          const exp = String(c.expiry || "").trim();
+          if (exp) check(/^\d{4}-\d{2}-\d{2}$/.test(exp), "Check document expiry date");
+          p.documents ||= [];
+          p.documents.push({
+            id: (p.documents.at(-1)?.id || 0) + 1,
+            name: name(c.docType).slice(0, 80),
+            number: String(c.docNumber || "").trim().slice(0, 80),
+            expiry: exp,
+            verified: c.verified === true || c.verified === "true" || c.verified === "on" || c.verified === "1",
+            notes: String(c.notes || "").trim().slice(0, 200),
+            actor: user,
+            at: new Date().toISOString(),
+          });
+          detail = p.name + " · " + c.docType;
+          break;
+        }
+        case "punch": {
+          need("employees");
+          let p = find(s.people, c.id);
+          check(p.active);
+          let last = s.attendance.filter((a) => a.person === p.id).at(-1);
+          add(s.attendance, {
+            person: p.id,
+            name: p.name,
+            time: new Date().toISOString(),
+            type: last?.type === "In" ? "Out" : "In",
+          });
+          attendance.recalculate(s);
+          break;
+        }
+        case "attendanceShift":
+          detail = attendance.saveShift(s, c);
+          break;
+        case "attendanceGroup":
+          detail = attendance.saveGroup(s, c);
+          break;
+        case "attendanceAssign":
+          detail = attendance.saveAssignment(s, c);
+          break;
+        case "attendanceMap":
+          detail = attendance.saveMapping(s, c);
+          break;
+        case "attendanceHoliday":
+          detail = attendance.saveHoliday(s, c);
+          break;
+        case "attendanceCorrection":
+          detail = attendance.saveCorrection(s, c, user);
+          break;
+        case "attendanceRecalculate":
+          attendance.recalculate(s, { force: true });
+          detail = "Attendance recalculated";
+          break;
+        case "attendancePolicy":
+          authorize();
+          detail = attendance.savePolicy(s, c);
+          break;
+        case "attendanceCollector":
+          authorize();
+          if (c.op === "enable") detail = attendance.collectorEnable(s, c, user);
+          else if (c.op === "disable") detail = attendance.collectorDisable(s, c, user);
+          else check(false, "Choose enable or disable");
+          break;
+        case "leave": {
+          const p = find(s.people, c.person);
+          check(p.active, "Employee is inactive");
+          const type = String(c.type || "Annual");
+          check(["Annual", "Sick", "Unpaid", "Other"].includes(type), "Choose a leave type");
+          check(/^\d{4}-\d{2}-\d{2}$/.test(c.from || "") && /^\d{4}-\d{2}-\d{2}$/.test(c.to || ""), "Choose leave start and end dates");
+          check(c.from <= c.to, "Leave end must be on or after the start date");
+          const days = eachDate(c.from, c.to).length;
+          check(days >= 1 && days <= 60, "Leave request must be 1–60 days");
+          if (type === "Annual" && p.leaveDays > 0) {
+            const used = s.leaves
+              .filter((l) => l.person === p.id && l.type === "Annual" && !["Rejected", "Cancelled"].includes(l.state) && l.from.slice(0, 4) === c.from.slice(0, 4))
+              .reduce((a, l) => a + l.days, 0);
+            check(used + days <= p.leaveDays, "Annual leave balance exceeded (" + (p.leaveDays - used) + " days remaining)");
+          }
+          const req = add(s.leaves, {
+            person: p.id,
+            name: p.name,
+            type,
+            from: c.from,
+            to: c.to,
+            days,
+            reason: name(c.reason).slice(0, 200),
+            state: "Requested",
+          });
+          detail = p.name + " · " + type + " · " + days + "d";
+          break;
+        }
+        case "reviewLeave": {
+          const l = find(s.leaves, c.id);
+          check(l.actor!==user && l.state === "Requested", "Leave request has already been reviewed");
+          check(["Approved", "Rejected"].includes(c.decision), "Choose Approve or Reject");
+          l.state = c.decision;
+          l.reviewedBy = user;
+          l.reviewedAt = new Date().toISOString();
+          l.reviewNote = String(c.note || "").trim().slice(0, 200);
+          detail = l.name + " · " + c.decision;
+          break;
+        }
+        case "penalty": {
+          const p = find(s.people, c.person);
+          check(p.active, "Employee is inactive");
+          const amount = money(c.amount);
+          const due = String(c.responseDue || "").trim();
+          if (due) check(/^\d{4}-\d{2}-\d{2}$/.test(due), "Check response due date");
+          const pen = add(s.penalties, {
+            person: p.id,
+            name: p.name,
+            amount,
+            reason: name(c.reason).slice(0, 200),
+            evidence: String(c.evidence || "").trim().slice(0, 200),
+            responseDue: due,
+            state: "Draft",
+          });
+          detail = p.name + " · ETB " + (amount / 100).toFixed(2);
+          break;
+        }
+        case "approvePenalty": {
+          const pen = find(s.penalties, c.id);
+          check(pen.state === "Draft", "Penalty has already been reviewed");
+          check(pen.actor !== user, "A second authorized user must review a penalty");
+          check(["Approved", "Rejected"].includes(c.decision), "Choose Approve or Reject");
+          pen.state = c.decision;
+          pen.reviewedBy = user;
+          pen.reviewedAt = new Date().toISOString();
+          pen.reviewNote = String(c.note || "").trim().slice(0, 200);
+          detail = pen.name + " · " + c.decision;
+          break;
+        }
+        case "payroll": {
+          need("payroll");
+          const period = attendance.parsePeriod(c.period);
+          const includeAttendance = c.includeAttendance === true || c.includeAttendance === "true" || c.includeAttendance === "on" || c.includeAttendance === 1;
+          const applyPenalties = includeAttendance && (c.applyPenalties === true || c.applyPenalties === "true" || c.applyPenalties === "on" || c.applyPenalties === 1);
+          if (includeAttendance && c.android) check(false, "Attendance payroll adjustments can only be applied on the desktop app");
+          const targets =
+            c.id === "all" || c.all
+              ? s.people.filter((p) => p.active && p.salary > 0)
+              : [find(s.people, c.id)];
+          check(targets.length > 0, "No active salaried employees");
+          const monthStart = period.start;
+          const monthEnd = period.end;
+          let made = 0;
+          for (const p of targets) {
+            check(
+              p.active && p.salary && !s.payroll.some((x) => {
+                if (x.person !== p.id) return false;
+                if (x.period === period.key) return true;
+                const r = attendance.payrollRange(x);
+                return r && r.start <= period.end && r.end >= period.start;
+              }),
+              "Invalid or duplicate payroll for " + p.name,
+            );
+            const unpaidLeaveDates = new Set();
+            for (const l of s.leaves.filter((l) => l.person === p.id && l.type === "Unpaid" && l.state === "Approved" && l.from <= monthEnd && l.to >= monthStart))
+              for (const day of eachDate(l.from > monthStart ? l.from : monthStart, l.to < monthEnd ? l.to : monthEnd))
+                unpaidLeaveDates.add(day);
+            const unpaidLeaveDays = Math.min(period.days, unpaidLeaveDates.size);
+            let att = null;
+            if (includeAttendance)
+              att = attendance.payrollSummary(s, p, period, { includeAttendance: true, applyPenalties });
+            const unpaidAbsenceDays = att ? att.unpaidAbsenceDays : 0;
+            const unpaidDays = Math.min(period.days, unpaidLeaveDays + unpaidAbsenceDays);
+            const base = p.salary;
+            const pagume = period.calendar === "Ethiopian" && period.month === 13;
+            const pagumeMode = s.attendanceConfig?.pagumeMode || "separate-prorated";
+            let g;
+            if (pagume && pagumeMode === "separate-prorated")
+              g = Math.round((base * Math.max(0, period.days - unpaidDays)) / 30);
+            else if (pagume)
+              g = Math.round((base * Math.max(0, period.days - unpaidDays)) / period.days);
+            else g = unpaidDays ? Math.round((base * (30 - unpaidDays)) / 30) : base;
+            const [, rate, offset] = [
+              [200000, 0, 0],
+              [400000, 15, 300],
+              [700000, 20, 500],
+              [1000000, 25, 850],
+              [1400000, 30, 1350],
+              [Infinity, 35, 2050],
+            ].find(([max]) => g <= max);
+            const tax = Math.round((g * rate) / 100) - offset * 100;
+            const pensionable = p.pensionable !== false;
+            const employee = pensionable ? Math.round(g * 0.07) : 0;
+            const employer = pensionable ? Math.round(g * 0.11) : 0;
+            const pens = s.penalties.filter((x) => x.person === p.id && x.state === "Approved" && !x.payrollId);
+            const penalty = pens.reduce((a, x) => a + x.amount, 0);
+            let attendanceDeduction = 0;
+            if (att && applyPenalties) {
+              const policy = attendance.policyFor(s, period.end);
+              attendance.capDeduction(att, g, policy.maxDeductionPercent);
+              const available = Math.max(0, g - tax - employee - penalty);
+              attendanceDeduction = Math.min(att.deduction, available);
+              if (attendanceDeduction < att.deduction) {
+                let remain = attendanceDeduction;
+                const lines = [];
+                for (const line of att.lines || []) {
+                  const amt = Math.min(line.amount, remain);
+                  if (amt > 0) lines.push({ ...line, amount: amt });
+                  remain -= amt;
+                  if (remain <= 0) break;
+                }
+                att.lines = lines;
+                att.capApplied = true;
+              }
+              att.deduction = attendanceDeduction;
+            }
+            const net = g - tax - employee - penalty - attendanceDeduction;
+            check(net >= 0, "Deductions exceed net pay for " + p.name);
+            add(s.payroll, {
+              person: p.id,
+              name: p.name,
+              period: period.key,
+              calendar: period.calendar,
+              periodLabel: period.label,
+              periodStart: period.start,
+              periodEnd: period.end,
+              periodDays: period.days,
+              baseSalary: base,
+              unpaidDays,
+              unpaidLeaveDays,
+              unpaidAbsenceDays,
+              gross: g,
+              pensionable,
+              tax,
+              employee,
+              employer,
+              penalty,
+              penaltyIds: pens.map((x) => x.id),
+              attendanceDeduction,
+              attendance: att,
+              net,
+              state: "Draft",
+            });
+            made++;
+          }
+          detail = period.label + " · " + made + (made === 1 ? " employee" : " employees");
+          break;
+        }
+        case "release": {
+          need("pay");
+          let p = find(s.payroll, c.id);
+          check(
+            p.actor !== user && p.state === "Draft",
+            "Requires a different reviewer and open draft",
+          );
+          check(p.net >= 0, "Net pay cannot be negative");
+          journal("Payroll " + p.period + " · " + p.name, [
+            [5020, p.gross],
+            [5030, p.employer],
+            [2050, -p.employer - p.employee],
+            [2040, -p.tax],
+            [2030, -p.net],
+            ...(p.penalty ? [[4020, -p.penalty]] : []),
+            ...(p.attendanceDeduction ? [[4030, -p.attendanceDeduction]] : []),
+          ]);
+          p.state = "Posted";
+          p.postedBy = user;
+          p.postedAt = new Date().toISOString();
+          for (const pen of s.penalties.filter((x) => (p.penaltyIds || []).includes(x.id))) {
+            pen.state = "Deducted";
+            pen.payrollId = p.id;
+          }
+          break;
+        }
+        case "loan": {
+          need("pay");
+          let p = find(s.people, c.person),
+            n = money(c.amount);
+          check(
+            p.active && balance(1000) >= n,
+            "Check employee and safe balance",
+          );
+          s.loans ??= [];
+          detail = name(c.reason);
+          let l = add(s.loans, {
+            person: p.id,
+            name: p.name,
+            principal: n,
+            remaining: n,
+            reason: detail,
+            history: [],
+          });
+          journal("Staff loan #" + l.id + " · " + p.name, [
+            [1100, n],
+            [1000, -n],
+          ]);
+          break;
+        }
+        case "repay": {
+          need("pay");
+          let l = find(s.loans || [], c.id),
+            n = money(c.amount);
+          check(n <= l.remaining, "Repayment exceeds balance");
+          l.remaining -= n;
+          l.history.push({ date: d, actor: user, amount: n });
+          journal("Loan repayment #" + l.id, [
+            [1000, n],
+            [1100, -n],
+          ]);
+          break;
+        }
+        case "cashMove": {
+          need("pay");
+          let from = +c.from,
+            to = +c.to,
+            n = money(c.amount);
+          check(
+            [1000, 1010, 1020, 1040].includes(from) &&
+              [1000, 1010, 1020, 1040].includes(to) &&
+              from !== to,
+            "Choose two different cash accounts",
+          );
+          check(balance(from) >= n, "Insufficient source balance");
+          detail = name(c.reason);
+          journal("Internal cash transfer · " + detail, [
+            [from, -n],
+            [to, n],
+          ]);
+          break;
+        }
+        case "countCash": {
+          need("close");
+          let account = +c.account,
+            actual = money(c.amount, true);
+          check([1000, 1010, 1020].includes(account));
+          let expected = s.journals
+            .filter((j) => j.state === "Posted" && j.date <= d)
+            .flatMap((j) => j.lines)
+            .reduce((n, [a, v]) => n + (a === account ? v : 0), 0);
+          s.counts ??= [];
+          add(s.counts, {
+            account,
+            actual,
+            expected,
+            variance: actual - expected,
+            notes: actual === expected ? "" : name(c.reason),
+          });
+          break;
+        }
+        case "fund": {
+          need("funds");
+          let p = find(s.people, c.person),
+            n = money(c.amount),
+            back = c.kind === "Return";
+          check(p.active && p.role === "Waiter");
+          check(back ? p.cash >= n : balance(1000) >= n, "Insufficient cash");
+          if (back) n = -n;
+          p.cash += n;
+          cashEvent(c.kind,{waiter:p.id,amount:n});
+          add(s.funds, {
+            person: p.id,
+            name: p.name,
+            amount: n,
+            kind: back ? "Return" : "Issue",
+          });
+          journal("Waiter cash · " + p.name, [
+            [1030, n],
+            [1000, -n],
+          ]);
+          break;
+        }
+
+        case "minimum": {
+          check(admin,"Permission denied");
+          const line=find(s.stock,c.item);
+          line.minimum=String(c.qty)==="0"?0:qtyFor(line, c.qty);
+          detail=line.name+" · "+line.store+" minimum "+line.minimum/1000;
+          break;
+        }
+        case "stock": {
+          need("stock");
+          let item = name(c.name),
+            store = name(c.store),
+            unit = name(c.unit);
+          check(["Store", "Bar", "Kitchen", "Butcher"].includes(store));
+          check(
+            !s.stock.some((x) => x.name === item && x.store === store),
+            "Location already has this item",
+          );
+          writable(store);
+          const buyingUnit = String(c.buyingUnit || unit).trim() || unit;
+          const draft = { name: item, unit, packs: [], defaultPack: null, packTree: null };
+          if (c.packTree) units.applyPackTree(s, draft, c.packTree);
+          const buyingPriceCents =
+            c.buyingPrice === undefined || c.buyingPrice === ""
+              ? 0
+              : money(c.buyingPrice, true);
+          const buyingPrice = units.setBuyingPrice(
+            s,
+            draft,
+            buyingPriceCents,
+            buyingUnit,
+          );
+          add(s.stock, {
+            name: item,
+            store,
+            unit,
+            q: 0,
+            cost: buyingPrice,
+            buyingPrice,
+            buyingUnit,
+            buyingPriceExact: draft.buyingPriceExact,
+            buyingPriceFactor: draft.buyingPriceFactor,
+            aliases: String(c.aliases || "")
+              .split(",")
+              .map((x) => x.trim())
+              .filter(Boolean)
+              .slice(0, 12),
+            packs: draft.packs,
+            packTree: draft.packTree,
+            defaultPack: draft.defaultPack,
+            allowDecimal: units.parseAllowDecimal(
+              c.allowDecimal,
+              units.defaultAllowDecimal(s, unit),
+            ),
+          });
+          break;
+        }
+        case "materialUpdate": {
+          need("stock");
+          const i = find(s.stock, c.item);
+          writable(i.store);
+          if (c.aliases !== undefined)
+            i.aliases = String(c.aliases || "")
+              .split(",")
+              .map((x) => x.trim())
+              .filter(Boolean)
+              .slice(0, 12);
+          if (c.packTree !== undefined) {
+            if (c.packTree) units.applyPackTree(s, i, c.packTree);
+            else {
+              i.packTree = null;
+              i.packs = [];
+              i.defaultPack = null;
+            }
+          }
+          if (c.defaultPack) {
+            find(i.packs || [], c.defaultPack);
+            i.defaultPack = +c.defaultPack;
+          }
+          if (c.allowDecimal !== undefined)
+            i.allowDecimal = units.parseAllowDecimal(c.allowDecimal, i.allowDecimal !== false);
+          detail = i.name + " · " + i.store;
+          break;
+        }
+        case "materialPrice": {
+          need("stock");
+          const i = find(s.stock, c.item);
+          writable(i.store);
+          const buyingUnit = String(c.buyingUnit || i.unit).trim() || i.unit;
+          units.setBuyingPrice(
+            s,
+            i,
+            money(c.buyingPrice, true),
+            buyingUnit,
+          );
+          fifo.refreshItem(s, i);
+          detail = i.name + " · " + i.store;
+          break;
+        }
+        case "unitCatalog": {
+          check(admin, "Permission denied");
+          const next = Array.isArray(c.units) ? c.units : [];
+          check(next.length && next.length <= 80, "Add between 1 and 80 units");
+          const cleaned = next.map((u, i) => ({
+            id: +u.id || i + 1,
+            name: name(u.name),
+            family: ["mass", "volume", "count", "pack"].includes(u.family)
+              ? u.family
+              : "count",
+            factor: u.family === "pack" ? 0 : Number(u.factor),
+            aliases: String(u.aliases || "")
+              .split(",")
+              .map((x) => x.trim())
+              .filter(Boolean)
+              .slice(0, 12),
+          }));
+          units.assertCatalog(cleaned);
+          s.units = cleaned;
+          detail = cleaned.length + " units";
+          break;
+        }
+        case "pack": {
+          if (!c.item) {
+            check(admin || canAct("pack") || canAct("unitCatalog"), "Permission denied");
+            const tree = {
+              id: c.id ? find(s.packTrees, c.id).id : 0,
+              name: name(c.name),
+              baseUnit: name(c.baseUnit),
+              levels: (Array.isArray(c.levels) ? c.levels : []).map((level) => ({
+                label: name(level.label),
+                count: Number(level.count),
+                aliases: units.parseAliases(level.aliases),
+              })),
+            };
+            units.assertTree(tree, s.packTrees);
+            if (c.id) {
+              const current = find(s.packTrees, c.id);
+              Object.assign(current, tree, { id: current.id });
+              units.reapplyTree(s, current);
+              detail = current.name;
+            } else {
+              const saved = add(s.packTrees, {
+                name: tree.name,
+                baseUnit: tree.baseUnit,
+                levels: tree.levels,
+              });
+              detail = saved.name;
+            }
+            break;
+          }
+          need("stock");
+          let i = find(s.stock, c.item),
+            label = name(c.label);
+          writable(i.store);
+          i.packs ??= [];
+          check(
+            label !== i.unit && !i.packs.some((p) => p.label === label),
+            "Unit already exists",
+          );
+          let factor =
+            (qty(c.factor) *
+              (c.parent ? find(i.packs, c.parent).factor : 1000)) /
+            1000;
+          check(
+            Number.isSafeInteger(factor) && factor > 0,
+            "Factor cannot be represented in base units",
+          );
+          const pack = {
+            id: i.packs.length + 1,
+            label,
+            factor,
+            aliases: String(c.aliases || "")
+              .split(",")
+              .map((x) => x.trim())
+              .filter(Boolean)
+              .slice(0, 8),
+          };
+          i.packs.push(pack);
+          if (c.makeDefault || !i.defaultPack) i.defaultPack = pack.id;
+          detail = label + " = " + factor / 1000 + " " + i.unit;
+          break;
+        }
+        case "asset":
+        case "purchase": {
+          need("purchases");
+          const invoice = c.invoice;
+          let ref = purchaseRef(invoice, c.ref);
+          const supplierRec = takeSupplier(c);
+          let supplier = supplierRec.name,
+            tin = supplierRec.tin || String(c.tin || "").trim();
+          const supplierId = supplierRec.id;
+          check(
+            !s.purchases.some(
+              (x) =>
+                x.ref === ref &&
+                ((tin && x.tin === tin) ||
+                  x.supplier.toLowerCase() === supplier.toLowerCase()) &&
+                x.state !== "Reversed",
+            ),
+            "Duplicate supplier reference",
+          );
+          if(c.action==="asset"){
+            const tag=name(c.tag).toUpperCase(),net=lineAmount(c),vat=0;
+            const lifeMonths=Number(c.lifeMonths||60);
+            const salvage=money(c.salvage||0,true);
+            check(Number.isInteger(lifeMonths)&&lifeMonths>=1&&lifeMonths<=600,"Useful life must be 1–600 months");
+            check(salvage<net,"Salvage value must be less than cost");
+            check(!s.purchases.some(b=>b.tag===tag&&b.state!=="Reversed"),"Asset tag already registered");
+            const asset=add(s.purchases,{kind:"Asset",tag,item:name(c.item),store:name(c.location),unit:"asset",qty:1000,supplier,supplierId,tin,ref,net,vat,invoice,lifeMonths,salvage,accumulated:0,depreciationMonths:0,lastDepreciated:"",documents:[],state:"Paid"});
+            const paid=paidPurchaseJournal("Equipment · "+tag+" · "+ref,[[1200,net]]);
+            asset.paymentAccount=paid.account;
+            asset.journalId=paid.entry.id;
+            asset.journal=paid.entry.id;
+            break;
+          }
+          let input = c.allocations || [c];
+          check(
+            input.length && input.length <= 100,
+            "Choose up to 100 allocations",
+          );
+          // Older authorized clients and receipt imports supplied line totals.
+          // Omitting the version must never grant permission to set prices.
+          const serverPriced = !canAct("purchasePriceOverride") ||
+            c.pricingVersion != null || input.some(row => row.overridePrice != null || row.amount == null);
+          const posted = receivePurchaseLines(input, ref, supplier, serverPriced);
+          const allocations = posted.allocations,
+            net = posted.net,
+            vat = 0;
+          if (c.gross !== undefined && c.gross !== null && c.gross !== "")
+            check(
+              net === money(c.gross),
+              "Allocation total must equal the purchase total",
+            );
+          let extraction = null;
+          if (c.extractionId) {
+            extraction = find(s.extractions, c.extractionId);
+            check(extraction.state !== "Posted", "This receipt suggestion has already been posted");
+          }
+          let first = allocations[0];
+          const documents = [];
+          if (extraction?.image) {
+            documents.push({
+              id: 1,
+              kind: invoice === "Invoice" ? "Invoice" : "Other",
+              fileName: extraction.fileName || "receipt",
+              mime: extraction.mime || "image/jpeg",
+              hash: extraction.imageHash,
+              bytes: Buffer.from(extraction.image, "base64").length,
+              data: extraction.image,
+              actor: user,
+              at: new Date().toISOString(),
+            });
+          }
+          const batch = add(s.purchases, {
+            ...first,
+            supplier,
+            supplierId,
+            tin,
+            ref,
+            allocations,
+            net,
+            vat,
+            invoice,
+            extractionId: extraction ? extraction.id : null,
+            documents,
+            state: "Paid",
+            ...(serverPriced ? { pricingVersion: 1 } : {}),
+          });
+          if (extraction) {
+            extraction.state = "Posted";
+            extraction.purchaseId = batch.id;
+            extraction.postedBy = user;
+            extraction.postedAt = new Date().toISOString();
+          }
+          const paid = paidPurchaseJournal("Purchase · " + supplier + " " + ref, [
+            ...stockLinesByStore(
+              allocations.map((a) => ({ store: a.store, value: a.net })),
+            ),
+          ]);
+          batch.paymentAccount = paid.account;
+          batch.journalId = paid.entry.id;
+          batch.journal = paid.entry.id;
+          const overrides = new Set(allocations.filter(a => a.priceSource === "Override").map(a => {
+            const old = a.originalPrice;
+            return a.item + " · ETB " + (old.priceCents / 100).toFixed(2) + "/" + old.unit +
+              " → ETB " + (a.priceCents / 100).toFixed(2) + "/" + a.enteredUnit;
+          }));
+          detail = ref + " · Paid ETB " + (net / 100).toFixed(2) +
+            (overrides.size ? " · Price override · " + [...overrides].join(", ") : "");
+          break;
+        }
+        case "purchaseDoc": {
+          need("purchases");
+          const b = find(s.purchases, c.id);
+          check(b.state !== "Reversed", "Reversed purchases cannot take documents");
+          const kind = String(c.kind || "Other");
+          check(
+            ["Invoice", "Withholding", "Other payment", "Other"].includes(kind),
+            "Choose a document type",
+          );
+          const mime = String(c.mime || "");
+          check(
+            ["image/jpeg", "image/png", "image/webp", "application/pdf"].includes(mime),
+            "Choose a JPEG, PNG, WebP or PDF file",
+          );
+          const data = String(c.data || "");
+          check(data && data.length < 6_000_000, "Choose a file under 4 MB");
+          const buf = Buffer.from(data, "base64");
+          check(buf.length > 0 && buf.length <= 4_000_000, "Choose a file under 4 MB");
+          b.documents ||= [];
+          check(b.documents.length < 20, "This purchase already has 20 documents");
+          b.documents.push({
+            id: (b.documents.at(-1)?.id || 0) + 1,
+            kind,
+            fileName: String(c.fileName || "document").trim().slice(0, 120) || "document",
+            mime,
+            hash: require("node:crypto").createHash("sha256").update(buf).digest("hex"),
+            bytes: buf.length,
+            data,
+            actor: user,
+            at: new Date().toISOString(),
+          });
+          detail = b.ref + " · " + kind;
+          break;
+        }
+        case "cancelPurchase": {
+          need("pay");
+          let b = find(s.purchases, c.id);
+          check(
+            ["Unpaid", "Recorded", "Paid"].includes(b.state) && !s.closed.includes(b.date),
+            "Only recorded bills in open periods can be reversed",
+          );
+          check(!b.accumulated, "Asset has depreciation posted. Use disposal workflow.");
+          check(!b.orderId, "PO-linked receipts are corrected through the purchase order workflow");
+          check(!(s.supplierReturns || []).some(r => r.purchaseId === b.id && r.state === "Posted"),
+            "This purchase already has a supplier return");
+          detail = name(c.reason);
+          const settlementAccount = purchasePaymentAccountFor(b);
+          for (let row of b.kind==="Asset"?[]:b.allocations || [b]) {
+            let i = find(s.stock, row.itemId);
+            check(
+              row.move ===
+                s.moves
+                  .filter((x) => x.store === i.store && x.item === i.name)
+                  .at(-1)?.id,
+              "Stock moved after receiving. Use a supplier return.",
+            );
+            movement(
+              i.id,
+              -row.qty,
+              "Reverse receipt " + b.ref + " · " + detail,
+            );
+            if (row.batchId) fifo.reverseBatch(s, i, row.batchId, row.qty);
+            else i.cost = row.priorCost;
+            fifo.refreshItem(s, i);
+          }
+          b.state = "Reversed";
+          b.reversedBy = user;
+          b.reason = detail;
+          const reverseStock =
+            b.kind === "Asset"
+              ? [[1200, -b.net]]
+              : stockLinesByStore(
+                  (b.allocations || [b]).map((row) => ({
+                    store: row.store || find(s.stock, row.itemId).store,
+                    value: -row.net,
+                  })),
+                );
+          const reversal = journal("Reverse purchase " + b.ref + " · " + detail, [
+            ...reverseStock,
+            [1090, -b.vat],
+            [settlementAccount, b.net + b.vat],
+          ]);
+          b.reversedJournalId = reversal.id;
+          break;
+        }
+        case "payBill": {
+          check(false, "Purchases are recorded without a separate payment");
+          break;
+        }
+        case "order": {
+          const supplierRec = takeSupplier(c);
+          check(supplierRec.active, "Supplier is inactive");
+          const input = c.lines || [];
+          check(Array.isArray(input) && input.length && input.length <= 50, "Add at least one order line");
+          check(["Invoice", "Non-invoice"].includes(c.invoice || "Invoice"), "Choose Invoice or Non-invoice");
+          const expectedDate = c.expectedDate || d;
+          check(/^\d{4}-\d{2}-\d{2}$/.test(expectedDate) && !Number.isNaN(Date.parse(expectedDate)), "Check expected date");
+          const seen = new Set();
+          let lines = [], net = 0, vat = 0;
+          for (const row of input) {
+            const i = find(s.stock, row.item);
+            check(!seen.has(i.id), "Combine repeated materials in the order");
+            seen.add(i.id);
+            const pack = row.pack ? find(i.packs || [], row.pack) : null;
+            const q = pack
+              ? Math.round((qtyFor(i, row.qty) * pack.factor) / 1000)
+              : row.unit
+                ? (qtyFor(i, row.qty), units.toBaseMilli(s, i, row.qty, row.unit))
+                : qtyFor(i, row.qty),
+              amount = lineAmount(row),
+              tax = 0;
+            check(Number.isSafeInteger(q) && q > 0, "Check pack conversion precision");
+            lines.push({ item: i.id, name: i.name, store: i.store, unit: i.unit, qty: q, net: amount, vat: tax, receivedQty: 0, receivedNet: 0, receivedVat: 0 });
+            net += amount;
+            vat += tax;
+          }
+          const o = add(s.orders, {
+            supplierId: supplierRec.id,
+            supplier: supplierRec.name,
+            tin: supplierRec.tin || "",
+            invoice: c.invoice || "Invoice",
+            expectedDate,
+            notes: String(c.notes || "").trim().slice(0, 300),
+            lines,
+            net,
+            vat,
+            state: "Draft",
+            receipts: [],
+          });
+          detail = "PO-" + String(o.id).padStart(4, "0");
+          break;
+        }
+        case "approveOrder": {
+          const o = find(s.orders, c.id);
+          check(o.state === "Draft", "Only a draft purchase order can be approved");
+          check(o.actor !== user, "A second authorized user must approve this purchase order");
+          o.state = "Approved";
+          o.approvedBy = user;
+          o.approvedAt = new Date().toISOString();
+          detail = "PO-" + String(o.id).padStart(4, "0");
+          break;
+        }
+        case "cancelOrder": {
+          const o = find(s.orders, c.id);
+          check(["Draft", "Approved"].includes(o.state) && !(o.receipts || []).length, "Orders with receipts cannot be cancelled");
+          o.state = "Cancelled";
+          o.cancelReason = name(c.reason);
+          o.cancelledBy = user;
+          detail = "PO-" + String(o.id).padStart(4, "0");
+          break;
+        }
+        case "receiveOrder": {
+          const o = find(s.orders, c.id);
+          check(["Approved", "Partially received"].includes(o.state), "Only an approved purchase order can be received");
+          const ref = purchaseRef(c.invoice, c.ref);
+          check(
+            !s.purchases.some(
+              (x) =>
+                x.ref === ref &&
+                (x.supplierId === o.supplierId ||
+                  x.supplier.toLowerCase() === o.supplier.toLowerCase()) &&
+                x.state !== "Reversed",
+            ),
+            "Duplicate supplier reference",
+          );
+          const input = Array.isArray(c.lines) ? c.lines : [];
+          check(input.length, "Enter the quantities received");
+          const used = new Set(), created = [];
+          let net = 0, vat = 0;
+          for (const row of input) {
+            const idx = +row.line;
+            check(Number.isInteger(idx) && idx >= 0 && idx < o.lines.length, "Check purchase order line");
+            check(!used.has(idx), "Combine repeated order lines");
+            used.add(idx);
+            const l = o.lines[idx];
+            const i = find(s.stock, l.item);
+            const q = qtyFor(i, row.qty);
+            const remaining = l.qty - l.receivedQty;
+            check(q <= remaining, "Quantity exceeds the outstanding order");
+            const amount = lineAmount(row), tax = 0;
+            const remTotal = l.net - l.receivedNet + (l.vat - l.receivedVat);
+            if (q === remaining) {
+              check(amount === remTotal, "Final receipt must take the remaining amount");
+            } else {
+              check(amount < remTotal, "Check partial receipt amounts");
+            }
+            check(i.name === l.name && i.store === l.store && i.unit === l.unit, "Inventory material changed since this order was raised");
+            const priorCost = i.cost;
+            movement(i.id, q, "Purchase " + ref + " · PO-" + String(o.id).padStart(4, "0"),ref,o.supplier);
+            const batch = fifo.receive(s, i, q, amount, "PO " + ref, d);
+            l.receivedQty += q;
+            l.receivedNet += amount;
+            l.receivedVat += 0;
+            created.push({
+              item: i.name,
+              store: i.store,
+              itemId: i.id,
+              move: s.moves.length,
+              priorCost,
+              batchId: batch.id,
+              qty: q,
+              unit: i.unit,
+              pack: l.unit,
+              factor: 1000,
+              received: q / 1000,
+              net: amount,
+              vat: tax,
+            });
+            net += amount;
+            vat += tax;
+          }
+          const po = "PO-" + String(o.id).padStart(4, "0");
+          const purchase = add(s.purchases, {
+            ...created[0],
+            allocations: created,
+            supplier: o.supplier,
+            supplierId: o.supplierId,
+            tin: o.tin,
+            ref,
+            orderId: o.id,
+            invoice: c.invoice,
+            net,
+            vat,
+            documents: [],
+            state: "Paid",
+          });
+          const paid = paidPurchaseJournal("Purchase · " + o.supplier + " " + ref + " · " + po, [
+            ...stockLinesByStore(
+              created.map((a) => ({ store: a.store, value: a.net })),
+            ),
+          ]);
+          purchase.paymentAccount = paid.account;
+          purchase.journalId = paid.entry.id;
+          purchase.journal = paid.entry.id;
+          o.receipts ||= [];
+          o.receipts.push({ purchaseId: purchase.id, ref, date: d, by: user, net, vat, journalId: paid.entry.id, paymentAccount: paid.account });
+          o.state = o.lines.every((l) => l.receivedQty === l.qty)
+            ? "Received"
+            : "Partially received";
+          detail = po + " → batch " + String(purchase.id).padStart(4, "0");
+          break;
+        }
+        case "depreciate": {
+          check(/^\d{4}-(0[1-9]|1[0-2])$/.test(c.month || ""), "Choose a depreciation month");
+          check(c.month < day().slice(0, 7), "Depreciate after the acquisition month and not in a future month");
+          const [yy, mm] = c.month.split("-").map(Number);
+          const postingDate =
+            c.month + "-" + String(new Date(Date.UTC(yy, mm, 0)).getUTCDate()).padStart(2, "0");
+          let total = 0, count = 0;
+          for (const a of s.purchases.filter(
+            (x) =>
+              x.kind === "Asset" &&
+              x.state !== "Reversed" &&
+              x.date.slice(0, 7) < c.month &&
+              x.lastDepreciated !== c.month &&
+              (x.accumulated || 0) < x.net - (x.salvage || 0) &&
+              (x.depreciationMonths || 0) < (x.lifeMonths || 60),
+          )) {
+            const base = Math.floor((a.net - (a.salvage || 0)) / (a.lifeMonths || 60));
+            const remaining = a.net - (a.salvage || 0) - (a.accumulated || 0);
+            const leftMonths = (a.lifeMonths || 60) - (a.depreciationMonths || 0);
+            const amount = leftMonths <= 1 ? remaining : Math.min(base, remaining);
+            if (amount > 0) {
+              a.accumulated = (a.accumulated || 0) + amount;
+              a.depreciationMonths = (a.depreciationMonths || 0) + 1;
+              a.lastDepreciated = c.month;
+              a.depreciationStart = a.depreciationStart || c.month;
+              total += amount;
+              count++;
+            }
+          }
+          check(total > 0, "Nothing to depreciate for " + c.month);
+          post(s, user, postingDate, "Depreciation · " + c.month, [
+            [5070, total],
+            [1210, -total],
+          ]);
+          detail = count + " assets · " + c.month;
+          break;
+        }
+        case "request": {
+          need("request");
+          let i = find(s.stock, c.item);
+          check(["write","read"].includes(rights[i.store]),"Permission denied");
+          add(s.requests, {
+            item: i.id,
+            name: i.name,
+            store: i.store,
+            qty: qtyFor(i, c.qty),
+            state: "Requested",
+          });
+          break;
+        }
+        case "transfer": {
+          need("stock");
+          let a = find(s.stock, c.from),
+            b = find(s.stock, c.to),
+            q = qtyFor(a, c.qty);
+          writable(a.store); writable(b.store);
+          check(
+            a.id !== b.id && a.name === b.name && a.unit === b.unit,
+            "Choose matching item and unit at another location",
+          );
+          if (c.id) {
+            let r = find(s.requests, c.id);
+            check(r.state === "Requested" && r.item === b.id && r.qty === q);
+            r.state = "Received";r.reviewedBy=user;r.reviewedAt=new Date().toISOString();
+          }
+          const moved = fifo.transfer(s, a, b, q, d);
+          const transferValue = moved.value;
+          movement(a.id, -q, "To " + b.store,c.key,b.store);
+          movement(b.id, q, "From " + a.store,c.key,a.store);
+          if (transferValue && stockAccount(a.store) !== stockAccount(b.store))
+            journal("Stock transfer · " + a.name + " · " + a.store + " → " + b.store, [
+              [stockAccount(b.store), transferValue],
+              [stockAccount(a.store), -transferValue],
+            ]);
+          break;
+        }
+        case "count":
+        case "waste": {
+          need("stock");
+          let i = find(s.stock, c.item);
+          writable(i.store);
+          let q =
+            c.action === "count"
+              ? (+c.qty === 0 ? 0 : qtyFor(i, c.qty)) - i.q
+              : -qtyFor(i, c.qty);
+          check(q, "Count matches. No adjustment needed.");
+          movement(i.id, q, name(c.reason));
+          let value = 0;
+          if (q > 0) {
+            const unitCost = i.cost || i.buyingPrice || 0;
+            value = fifo.receive(s, i, q, Math.round((q * unitCost) / 1000), c.action, d)
+              ? Math.round((q * unitCost) / 1000)
+              : 0;
+          } else value = -fifo.consume(s, i, -q).value;
+          if (value)
+            journal(c.action + " · " + i.name + " · " + c.reason, [
+              [stockAccount(i.store), value],
+              [c.action === "count" ? 5060 : 5010, -value],
+            ]);
+          break;
+        }
+        case "category": {
+          let fields = categoryFields(c);
+          if (c.id) {
+            const current = find(s.categories, c.id);
+            for (const p of s.products.filter(
+              (p) => p.categoryId === current.id,
+            )) {
+              check(
+                !p.active ||
+                  (fields.active &&
+                    (fields.scope === "Both" || p.terminal === fields.scope)),
+                "Reassign or archive active products before hiding their category",
+              );
+              p.category = fields.name;
+            }
+            detail = JSON.stringify({ before: { ...current }, after: fields });
+            Object.assign(current, fields);
+          } else {
+            add(s.categories, fields);
+            detail = fields.name;
+          }
+          break;
+        }
+        case "mergeCategory": {
+          const from = find(s.categories, c.id),
+            to = find(s.categories, c.to);
+          check(
+            from.id !== to.id && to.active && from.active,
+            "Choose another active category",
+          );
+          for (const p of s.products.filter((p) => p.categoryId === from.id)) {
+            check(
+              to.scope === "Both" || to.scope === p.terminal,
+              "Destination does not cover the product counter",
+            );
+            p.categoryId = to.id;
+            p.category = to.name;
+          }
+          from.active = false;
+          detail = from.name + " → " + to.name;
+          break;
+        }
+        case "product": {
+          check(
+            ["Kitchen", "Bar", "Butcher"].includes(c.station) &&
+              ["Main", "Butcher"].includes(c.terminal),
+            "Check station and counter",
+          );
+          const service=!!c.isService, defaultQty=Number(c.defaultQty??1),age=Number(c.age||0);
+          check(Number.isInteger(age)&&age>=0&&age<=99,"Check age limit");
+          check(c.terminal!=="Butcher"||(!service&&Number.isInteger(defaultQty)),"Butcher requires a recipe and whole portions");check(defaultQty>0&&defaultQty<=1000&&(c.unit==="kg"? /^\d+(\.\d{1,3})?$/.test(String(defaultQty)):Number.isInteger(defaultQty)),"Invalid default quantity");
+          check(!c.image||(/^data:image\/jpeg;base64,[a-zA-Z0-9+/=]+$/.test(c.image)&&c.image.length<20000),"Invalid image");
+          check(!c.color||/^#[a-f0-9]{6}$/i.test(c.color));
+          let recipe = service?[]:c.recipe.map(([id, q, unit]) => {
+            const item = find(s.stock, id);
+            return [
+              item.id,
+              unit ? (qtyFor(item, q), units.toBaseMilli(s, item, q, unit)) : qtyFor(item, q),
+            ];
+          });
+          check(service||recipe.length, "Add ingredients");
+          check(
+            new Set(recipe.map(([id]) => id)).size === recipe.length,
+            "Combine repeated recipe lines",
+          );
+          const group =
+            c.categoryId === "new"
+              ? add(s.categories, categoryFields({ name: c.newCategory }))
+              : find(s.categories, c.categoryId);
+          check(
+            c.active === false ||
+              (group.active &&
+                (group.scope === "Both" || group.scope === c.terminal)),
+            "Choose an active category for this counter",
+          );
+          const sku = String(c.sku || "")
+              .trim()
+              .toUpperCase(),
+            barcode = String(c.barcode || "").trim();
+          for (const key of [sku, barcode].filter(Boolean)) {
+            check(
+              key.length <= 60 &&
+                !s.products.some(
+                  (p) =>
+                    p.id !== +c.id &&
+                    [p.sku, p.barcode].some(
+                      (x) => x && x.toUpperCase() === key.toUpperCase(),
+                    ),
+                ),
+              "SKU or barcode already in use",
+            );
+          }
+          const existingProduct = c.id ? find(s.products, c.id) : null;
+          const menuData = menu.menuFields(c, existingProduct);
+          check(
+            !menuData.menuImage ||
+              !!db.prepare("select 1 from menu_assets where hash=?").get(menuData.menuImage),
+            "Menu image is missing. Upload it again.",
+          );
+          let fields = {
+            name: name(c.name),
+            category: group.name,
+            categoryId: group.id,
+            ...menuData,
+            sku,
+            barcode,
+            aliases: String(c.aliases || "")
+              .trim()
+              .slice(0, 200),
+            favorite: !!c.favorite, isService:service, age, defaultQty, image:c.image||"",color:c.color||"",description:String(c.description||"").trim().slice(0,500),comment:String(c.comment||"").trim().slice(0,500),taxExempt:!!c.taxExempt,
+            unit: c.terminal!=="Butcher"&&c.unit==="kg"?"kg":"piece",alcohol:!!c.alcohol,reviewRecipe:false,
+            price: money(c.price),
+            station: name(c.station),
+            terminal: name(c.terminal),
+            recipe,
+            cratePack: c.cratePack
+              ? +String(c.cratePack).split(":").pop()
+              : null,
+            active: c.active !== false,
+          };
+          if (c.id) {
+            let old = existingProduct;
+            detail = JSON.stringify(old);
+            Object.assign(old, fields);
+          } else add(s.products, fields);
+          break;
+        }
+        case "menuSettings": {
+          check(admin, "Admin access required");
+          s.menuSite = menu.normalizeSettings(c, s.menuSite || {});
+          detail = s.menuSite.siteUrl + " · " + s.menuSite.poster.paper + " · " + s.menuSite.poster.qrSizeMm + " mm";
+          break;
+        }
+        case "receiptSettings": {
+          authorize();
+          const old = s.template || {};
+          const flag = (v, fallback) =>
+            v === undefined
+              ? fallback !== false
+              : v === true || v === 1 || v === "1" || v === "true" || v === "on";
+          const val = (v, fallback) => (v === undefined ? fallback : v);
+          const clean = (v, fallback = "", max = 160) =>
+            String(val(v, fallback) ?? "").trim().slice(0, max);
+          const integer = (v, fallback, min, max, label) => {
+            const n = Number(val(v, fallback));
+            check(Number.isInteger(n) && n >= min && n <= max, "Check " + label);
+            return n;
+          };
+          const paper = String(val(c.paper, old.paper || "80"));
+          check(["58", "80"].includes(paper), "Choose 58 mm or 80 mm paper");
+          const fontSize = Number(val(c.fontSize, old.fontSize || 12));
+          check([10, 12, 14, 16].includes(fontSize), "Check receipt text size");
+          const cols = c.columns || {};
+          const pickup = c.pickup || {};
+          const logo = String(val(c.logo, old.logo || ""));
+          check(
+            !logo ||
+              (/^data:image\/(png|jpeg);base64,[a-zA-Z0-9+/=]+$/.test(logo) &&
+                logo.length < 60000),
+            "Receipt logo must be a small PNG or JPEG",
+          );
+          const header = clean(c.header, old.header || s.settings.company, 120);
+          check(header, "Enter receipt heading");
+          const footer = clean(c.footer, old.footer ?? "Thank you", 240);
+          const colPrice = flag(
+            c.col_price !== undefined ? c.col_price : cols.price !== undefined ? cols.price : c.showPrice,
+            old.columns?.price ?? old.showPrice ?? false,
+          );
+          const next = {
+            paper,
+            fontSize,
+            fontFamily: ["mono", "sans", "serif"].includes(val(c.fontFamily, old.fontFamily))
+              ? val(c.fontFamily, old.fontFamily)
+              : "mono",
+            pageLines: integer(c.pageLines, old.pageLines || 20, 1, 100, "items per page"),
+            bottomFeedLines: integer(c.bottomFeedLines, old.bottomFeedLines || 0, 0, 12, "bottom feed lines"),
+            align: ["left", "center"].includes(val(c.align, old.align)) ? val(c.align, old.align) : "center",
+            dividerChar: clean(c.dividerChar, old.dividerChar || "-", 3) || "-",
+            header,
+            title: clean(c.title, old.title || "", 80),
+            address: clean(c.address, old.address || "", 200),
+            phone: clean(c.phone, old.phone || "", 80),
+            taxId: clean(c.taxId, old.taxId || "", 120),
+            logo: flag(c.showLogo, old.showLogo ?? false) ? logo : logo,
+            showLogo: flag(c.showLogo, old.showLogo ?? false),
+            voucher: flag(c.voucher, old.voucher !== false),
+            voucherLabel: clean(c.voucherLabel, old.voucherLabel || "Sales voucher", 50) || "Sales voucher",
+            prefix: clean(c.prefix, old.prefix ?? "SV", 16) || "SV",
+            codeDigits: integer(c.codeDigits, old.codeDigits || 3, 3, 8, "order code digits"),
+            showDate: flag(c.showDate, old.showDate !== false),
+            showTerminal: flag(c.showTerminal, old.showTerminal !== false),
+            showWaiter: flag(c.showWaiter, old.showWaiter !== false),
+            showCustomer: flag(c.showCustomer, old.showCustomer !== false),
+            showTable: flag(c.showTable, old.showTable !== false),
+            showInvoice: flag(c.showInvoice, old.showInvoice !== false),
+            showOrderCode: flag(c.showOrderCode, old.showOrderCode !== false),
+            columns: {
+              qty: flag(c.col_qty !== undefined ? c.col_qty : cols.qty, old.columns?.qty ?? true),
+              price: colPrice,
+              amount: flag(c.col_amount !== undefined ? c.col_amount : cols.amount, old.columns?.amount ?? true),
+            },
+            showPrice: colPrice,
+            showSubtotal: flag(c.showSubtotal, old.showSubtotal !== false),
+            showDiscount: flag(c.showDiscount, old.showDiscount !== false),
+            showMeal: flag(c.showMeal, old.showMeal !== false),
+            showTax: flag(c.showTax, old.showTax !== false),
+            taxLabel: clean(c.taxLabel, old.taxLabel || "VAT included", 50) || "VAT included",
+            showNote: flag(c.showNote, old.showNote !== false),
+            showPaymentSummary: flag(c.showPaymentSummary, old.showPaymentSummary === true),
+            showCopyMark: flag(c.showCopyMark, old.showCopyMark !== false),
+            copyLabel: clean(c.copyLabel, old.copyLabel || "COPY", 24) || "COPY",
+            footer,
+            footer2: clean(c.footer2, old.footer2 || "", 240),
+            pickup: {
+              enabled: flag(c.pickupEnabled !== undefined ? c.pickupEnabled : pickup.enabled, old.pickup?.enabled ?? old.pickupEnabled ?? true),
+              title: clean(c.pickupTitle !== undefined ? c.pickupTitle : pickup.title, old.pickup?.title || "Pickup slip", 60) || "Pickup slip",
+              showItems: flag(c.pickupShowItems !== undefined ? c.pickupShowItems : pickup.showItems, old.pickup?.showItems ?? true),
+              showTotal: flag(c.pickupShowTotal !== undefined ? c.pickupShowTotal : pickup.showTotal, old.pickup?.showTotal ?? false),
+              footer: clean(c.pickupFooter !== undefined ? c.pickupFooter : pickup.footer, old.pickup?.footer || "Present this slip when collecting your order.", 200),
+            },
+            pickupEnabled: flag(c.pickupEnabled !== undefined ? c.pickupEnabled : pickup.enabled, old.pickup?.enabled ?? true),
+            revision: (old.revision || 0) + 1,
+          };
+          next.showWaiter = next.showWaiter;
+          s.template = next;
+          break;
+        }
+        case "resetCode": {
+          need("pos");
+          check(admin || u.role === "Butcher cashier");
+          detail = name(c.reason);
+          s.series = {
+            date: d,
+            number: s.series?.date === d ? s.series.number + 1 : 1,
+          };
+          break;
+        }
+        case "reviewSpecial":
+          check(admin&&!enqueue,"Admin review required")
+          detail=require("./special").review({s,c,d,user,check,find,journal,notify:operations.notify,add})
+          break
+        case "matchSpecial":
+          check(!enqueue&&canAct("fetchProof")&&d===day(),"Online cashier required")
+          detail=require("./special").match({s,c,d,user,u,check,find,journal,add,verified,money,balance})
+          break
+        case "specialSale":
+        case "employeeSale":
+        case "sale": {
+          const special=c.action==="specialSale"
+          if(special)check(!enqueue&&d===day()&&!c.catalog&&canAct("discount")&&canAct("settle")&&!+c.discount,"Online special discount permission required")
+          const meal=c.action==="employeeSale";
+          if(meal)check(!enqueue&&d===day()&&c.employee&&!c.catalog&&!+c.discount&&!c.customer&&!c.table&&(!c.provider||canAct("settle")&&canAct("fetchProof")),"Use online employee checkout");
+          else check(!c.employee,"Use Employee Allowance");
+          need("pos");
+          let terminal = c.terminal,
+            drawer = terminal === "Main" ? 1010 : 1020;
+          check(
+            ["Main", "Butcher"].includes(terminal) &&
+              (admin || u.role === terminal + " cashier"),
+            "Wrong terminal",
+          );
+          const deliveryApp = c.deliveryAppId
+            ? find(s.deliveryApps, c.deliveryAppId)
+            : null;
+          if (deliveryApp) {
+            check(deliveryApp.active !== false, "Delivery app is inactive");
+            c.invoice = "Invoice";
+            c.service = "Delivery";
+            c.table = "";
+          }
+          let waiter = meal
+            ? { id: null, name: "Employee meal · " + find(s.people, c.employee).name }
+            : deliveryApp
+              ? { id: null, name: "Delivery · " + deliveryApp.name }
+              : find(s.people, c.waiter);
+          check(
+            meal || deliveryApp || (waiter.active && waiter.role === "Waiter"),
+            "Choose active waiter",
+          );
+          check(["Invoice", "Non-invoice"].includes(c.invoice));
+          check(
+            Array.isArray(c.cart) &&
+              new Set(c.cart.map((row) => +row[0])).size === c.cart.length,
+            "Combine duplicate sale lines",
+          );
+          let total = 0,
+            cost = 0,
+            lines = [],
+            priceVariance = 0,
+            id = Math.max(s.saleHighWater||0,s.sales.at(-1)?.id || 0) + 1;
+          const quotedCatalog = Array.isArray(c.catalog) ? c.catalog : null;
+          for (let [pid, n] of c.cart) {
+            let p = find(s.products, pid);
+            check(
+              (p.active || quotedCatalog) &&
+                p.terminal === terminal &&
+                (terminal!=="Butcher"&&p.unit === "kg"
+                  ? typeof n === "number" && /^\d+(\.\d{1,3})?$/.test(String(n))
+                  : Number.isInteger(n)) &&
+                n > 0 &&
+                n <= 1000,
+              "Product is not available for this counter",
+            );
+            const quoted = quotedCatalog?.find((x) => +x.id === +p.id);
+            check(
+              !quoted ||
+                (Number.isSafeInteger(quoted.price) && quoted.price > 0),
+              "Check offline price snapshot",
+            );
+            const unitPrice = quoted ? quoted.price : p.price;
+            check(!p.age||Number(c.ageConfirmed?.[pid])===p.age,"Confirm minimum age before sale");
+            let used = p.recipe.map(([item, q]) => {
+              const scaled = Math.round(q * n);
+              check(
+                scaled > 0 && Math.abs(q * n - scaled) < 1e-7,
+                "This quantity exceeds ingredient precision. Choose a smaller base unit.",
+              );
+              let i = find(s.stock, item);
+              movement(item, -scaled, "Sale #" + id,id);
+              const taken = fifo.consume(s, i, scaled);
+              cost += taken.value;
+              return { item, q: scaled, value: taken.value, store: i.store, layers: taken.layers };
+            });
+            const amount = Math.round((unitPrice * Math.round(n * 1000)) / 1000);
+            priceVariance += amount - Math.round((p.price * Math.round(n * 1000)) / 1000);
+            const note = String(c.notes?.[pid] || "")
+              .trim()
+              .slice(0, 150);
+            total += amount;
+            lines.push({
+              product: p.id, isService:!!p.isService, taxExempt:!!p.taxExempt, age:p.age||0,
+              amount,
+              category: p.category,
+              categoryId: p.categoryId,
+              unit: p.unit || "piece",
+              note,
+              name: p.name,
+              price: unitPrice,
+              catalogPrice: p.price,
+              n,
+              station: p.station,
+              used,
+            });
+            if(!p.isService) for (let station of new Set([
+              p.station,
+              ...used
+                .map((x) => find(s.stock, x.item).store)
+                .filter((v) => ["Kitchen", "Bar", "Butcher"].includes(v)),
+            ]))
+              add(s.tickets, {
+                sale: id,
+                station,
+                name: p.name,
+                n,
+                waiter: waiter.name,
+                note,
+                unit: p.unit || "piece",
+                table: String(c.table || "")
+                  .trim()
+                  .slice(0, 32),
+                service: deliveryApp
+                  ? "Delivery"
+                  : c.service === "Dine-in"
+                    ? "Dine-in"
+                    : "Pickup",
+                state: "New",
+              });
+          }
+          check(total > 0, "Empty order");
+          const payment=meal?require("./meals").checkout({s,c,d,lines,total,check,find,verified,money,add,id}):null;
+          const covered=payment?.mealInfo.covered||0;
+          let discount = money(c.discount || 0, true),
+            discountReason = "";
+          if (discount) {
+            check(
+              canAct("discount"),
+              "Permission denied: Apply order discount",
+            );
+            check(
+              discount <= total - covered,
+              "Discount cannot exceed the payable amount",
+            );
+            discountReason = name(c.discountReason).slice(0, 120);
+          }
+          let customerRec = null;
+          if (c.customer) {
+            customerRec = find(s.customers, c.customer);
+            check(customerRec.active, "Customer is inactive");
+          }
+          const requested=special?money(c.requested):0
+          let due = total - covered - discount-requested;
+          if(special)check(due>=0&&due===c.expectedDue&&money(c.paid,true)===due,"Review paid amount and requested discount")
+          const visit=meal?{mode:"employee"}:deliveryApp?{mode:"delivery"}:collections.attach(s,c,d,check);
+          const mode=visit.mode;
+          const workflow=s.opsReplica||s.ops;
+          const shift=deliveryApp?null:operations.active(workflow,waiter.id);
+          if(!deliveryApp&&workflow.days.length&&mode==="float")check(shift&&shift.date===d&&(!c.shift||shift.id===c.shift),"Issue working money to this waiter first");
+          check(meal||deliveryApp||["float","closing","collection"].includes(mode),"Invalid workflow");
+          if(!special&&!deliveryApp&&mode==="float"){
+            waiter.cash-=due;
+            cashEvent("Drawer handover",{sale:id,waiter:waiter.id,amount:-due,drawer});
+          }
+          const taxable=lines.reduce((n,l)=>n+(l.taxExempt?0:l.amount),0);
+          let tax = Math.round(
+            ((meal?lines.reduce((a,l)=>a+(l.taxExempt?0:l.amount-l.covered),0):due*taxable/total) * Number(s.settings.vat)) / (100 + Number(s.settings.vat)),
+          );
+          let series =
+            terminal === "Butcher" && s.series?.date === d
+              ? s.series.number
+              : 0;
+          check(
+            c.expectedDue === undefined || c.expectedDue === due,
+            "Total changed. Review the amount before receiving cash.",
+          );
+          let sale = add(s.sales, {
+            shift:mode==="float"?shift?.id:undefined,visit:visit.key,mode,tableConflict:visit.conflict,
+            time: new Date().toISOString(),
+            service: deliveryApp
+              ? "Delivery"
+              : c.service === "Dine-in"
+                ? "Dine-in"
+                : "Pickup",
+            table: String(c.table || "")
+              .trim()
+              .slice(0, 32),
+            id,
+            template: s.template,
+            series,
+            eventKey: c.key,
+            terminal,
+            drawer,
+            waiter: waiter.id,
+            name: waiter.name,
+            employee: +c.employee || null,
+            invoice: deliveryApp ? "Invoice" : c.invoice,
+            tender: deliveryApp ? "delivery" : undefined,
+            deliveryAppId: deliveryApp ? deliveryApp.id : undefined,
+            deliveryApp: deliveryApp ? deliveryApp.name : undefined,
+            deliveryDue: deliveryApp ? due : undefined,
+            deliverySettled: deliveryApp ? 0 : undefined,
+            lines,
+            total,
+            gross: total,
+            covered,
+            discount,
+            discountReason,
+            customer: customerRec?.id || null,
+            customerName: customerRec?.name || "",
+            priceVariance,
+            due,
+            tax,
+            cost,
+            cash: 0,
+            bank: 0,
+            tip: 0,
+            refundedAmount: 0,
+            state: deliveryApp || !(due && !special) ? "Settled" : "Pending",...payment,
+            ...(special?{cash:due,settledAt:new Date().toISOString(),special:{status:"Pending",amount:requested,paid:due,reason:name(c.discountReason).slice(0,160)}}:{}),
+            code:
+              s.sales.filter(
+                (x) =>
+                  x.date === d &&
+                  x.terminal === terminal &&
+                  (x.series || 0) === series,
+              ).length + 1,
+          });
+          let net = due - tax,
+            drink = meal?Math.round(net*lines.reduce((a,l)=>a+(l.station==="Bar"?l.amount-l.covered:0),0)/(due||1)):Math.round((net * sumDrink(lines)) / total);
+          function sumDrink(items) {
+            return items.reduce(
+              (n, l) => n + (l.station === "Bar" ? l.amount : 0),
+              0,
+            );
+          }
+          if(special){
+            const fullTax=Math.round(taxable*Number(s.settings.vat)/(100+Number(s.settings.vat)))
+            Object.assign(sale.special,{fullTax,fullDrink:Math.round((total-fullTax)*sumDrink(lines)/total),paidDrink:drink})
+            cashEvent("Special discount · paid cash",{sale:id,waiter:waiter.id,drawer,cash:due,amount:0})
+            operations.notify(s.ops,["Admin"],"Special discount #"+id+" · ETB "+requested/100,d)
+          }
+          if(meal&&sale.cash)cashEvent("Employee payment",{sale:id,employee:sale.employee,amount:sale.cash,drawer});
+          if (due || cost) {
+            const cogsByStore = {};
+            for (const l of lines)
+              for (const z of l.used) {
+                const acct = stockAccount(z.store);
+                cogsByStore[acct] = (cogsByStore[acct] || 0) + z.value;
+              }
+            let j = journal("Sale #" + id + " · " + waiter.name, [
+              [drawer, meal||special?sale.cash:deliveryApp?0:mode==="float"?due:0],[1050,meal?sale.bank:0],
+              [1030, !special&&!deliveryApp&&mode==="float"?-due:0],
+              [1070, deliveryApp ? due : 0],
+              [1060, deliveryApp ? 0 : meal ? due-(payment?.cash||0)-(payment?.bank||0) : special?0:due],
+              [4000, -net + drink],
+              [4010, -drink],
+              [2010, -tax],
+              [5000, cost-(sale.staffCost||0)],[5040,sale.staffCost||0],
+              ...Object.entries(cogsByStore)
+                .filter(([, value]) => value !== 0)
+                .map(([acct, value]) => [+acct, -value]),
+            ]);
+            sale.journal = j.id;
+          }
+          break;
+        }
+        case "cancelSale": {
+          need("refund");
+          let x = find(s.sales, c.id);
+          check(
+            !u.role.endsWith("cashier") || u.role === x.terminal + " cashier",
+            "Wrong counter",
+          );
+          check(
+            (x.state==="Pending"||x.tender==="delivery"&&x.state==="Settled"&&!(x.deliverySettled||0)||x.mealInfo&&x.state==="Settled"&&x.date===d&&!x.bank&&!s.returns.some(r=>r.sale===x.id)) && !dateLocked(s,x.date) && (x.journal||x.mealInfo&&!x.due&&!x.cost),
+            "Only pending open sales can be cancelled",
+          );
+          let tickets = s.tickets.filter((t) => t.sale === x.id);
+          check(
+            tickets.every((t) => t.state === "New"),
+            "Order already accepted. Review goods received and waste.",
+          );
+          if(x.tender!=="delivery"&&(x.mode||"float")==="float")check(balance(x.drawer) >= x.due, "Insufficient cash in drawer");
+          detail = name(c.reason);
+          for (let t of tickets) t.state = "Cancelled";
+          for (let l of x.lines)
+            for (let z of l.used) {
+              movement(z.item, z.q, "Cancelled #" + x.id);
+              fifo.restore(s, find(s.stock, z.item), z.layers, "Cancelled #" + x.id, d);
+            }
+          if(x.tender!=="delivery"&&(x.mode||"float")==="float"){find(s.people, x.waiter).cash += x.due;cashEvent("Cancellation",{sale:x.id,waiter:x.waiter,amount:x.due,drawer:x.drawer})}
+          if(x.mealInfo){check(canAct("correctMeal"),"Employee reversal approval required");check(balance(x.drawer)>=x.cash,"Insufficient drawer cash");if(x.cash)cashEvent("Employee cancellation",{sale:x.id,employee:x.employee,amount:-x.cash,drawer:x.drawer})}
+          if(x.journal){let orig = find(s.journals, x.journal);
+          let reversal = journal(
+            "Cancel sale #" + x.id + " · " + detail,
+            orig.lines.map(([a, v]) => [a, -v]),
+            { reversal: orig.id },
+          );
+          orig.reversed = reversal.id;}
+          Object.assign(x, {
+            state: "Cancelled",
+            reason: detail,
+            cancelledBy: user,
+          });
+          break;
+        }
+        case "ticket": {
+          need("tickets");
+          let t = find(s.tickets, c.id);
+          check(require("./tickets").tracked(s.settings,t), "Progress tracking is off for this ticket");
+          check(
+            (u.role !== "Chef" || t.station === "Kitchen") &&
+              (u.role !== "Bar" || t.station === "Bar"),
+          );
+          let next = {
+            New: "Accepted",
+            Accepted: "Preparing",
+            Preparing: "Ready",
+            Ready: "Handed over",
+          }[t.state];
+          check(next);
+          t.state = next;
+          break;
+        }
+        case "extractReceipt": {
+          check(extracted, "Receipt extraction requires the server reader adapter");
+          check(s.gemini, "Configure the receipt reader in Settings first");
+          check(extracted.lines.length > 0, "No purchase lines were legible on this receipt");
+          const image = String(c.image || "");
+          const digest = require("node:crypto").createHash("sha256").update(image).digest("hex");
+          const rec = add(s.extractions, {
+            imageHash: digest,
+            image,
+            mime: ["image/jpeg", "image/png", "image/webp"].includes(c.mime) ? c.mime : "image/jpeg",
+            fileName: String(c.fileName || "").trim().slice(0, 120),
+            supplier: extracted.supplier.name || "",
+            tin: extracted.supplier.tin || "",
+            vatId: extracted.supplier.vatId || "",
+            reference: extracted.reference || extracted.fs || "",
+            dateRaw: extracted.dateRaw || "",
+            currency: extracted.currency || "ETB",
+            lines: extracted.lines,
+            subtotal: extracted.subtotal,
+            discount: extracted.discount,
+            service: extracted.service,
+            vat: extracted.vat,
+            gross: extracted.gross,
+            warnings: extracted.warnings,
+            needsReview: true,
+            model: s.gemini.model,
+            state: "Suggested",
+          });
+          detail = (rec.supplier || "Unknown supplier") + " · " + rec.lines.length + " suggested lines";
+          break;
+        }
+        case "configureGemini": {
+          authorize();
+          check(/^[A-Za-z0-9_-]{20,}$/.test(c.secret || ""), "Enter the Google AI Studio API key");
+          const model = String(c.model || "gemini-2.5-flash-lite").trim();
+          check(/^[a-z0-9.-]{3,60}$/.test(model), "Check the model name");
+          s.gemini = { model, secret: require("./proofs").protect(c.secret) };
+          break;
+        }
+        case "disableGemini":
+          authorize();
+          delete s.gemini;
+          break;
+        case "backup": {
+          authorize();
+          check(String(c.passphrase || "").length >= 8, "Use a backup passphrase of at least 8 characters");
+          check(file !== ":memory:", "Encrypted file backups need a file database");
+          backupPassphrase = String(c.passphrase);
+          detail = "Pending encrypted backup";
+          break;
+        }
+        case "restoreBackup": {
+          authorize();
+          const restored = readEncryptedBackup(file, c.fileName, c.passphrase);
+          check(
+            restored && Array.isArray(restored.users) && Array.isArray(restored.people) && Array.isArray(restored.journals || []),
+            "Backup does not contain a valid Sheger Gebeta database",
+          );
+          check(
+            restored.users.some((x) => x.user === user && x.active && (x.roles || [x.role]).includes("Admin")),
+            "Backup does not contain your active Admin account",
+          );
+          const restoredAssets = Array.isArray(restored.menuAssets) ? restored.menuAssets : [];
+          delete restored.menuAssets;
+          const oldVersion = s.version || 1;
+          for (const key of Object.keys(s)) delete s[key];
+          Object.assign(s, restored);
+          normalizeAccess(s);
+          attendance.init(s);
+          attendance.collectorDisable(s, {}, user);
+          const insertAsset = db.prepare(
+            "insert or ignore into menu_assets(hash,mime,bytes,width,height,size,created_at) values(?,?,?,?,?,?,?)",
+          );
+          for (const asset of restoredAssets) {
+            const hash = menu.imageHash(asset?.hash);
+            const bytes =
+              typeof asset?.data === "string" && asset.data.length <= 700_000
+                ? Buffer.from(asset.data, "base64")
+                : null;
+            if (!hash || !bytes || !["image/jpeg", "image/png", "image/webp"].includes(asset.mime)) continue;
+            insertAsset.run(
+              hash,
+              asset.mime,
+              bytes,
+              Math.max(1, Math.min(4000, Math.round(Number(asset.width) || 1))),
+              Math.max(1, Math.min(4000, Math.round(Number(asset.height) || 1))),
+              bytes.length,
+              asset.createdAt || new Date().toISOString(),
+            );
+          }
+          s.version = oldVersion;
+          detail = path.basename(String(c.fileName)) + " · attendance agent must reconnect";
+          break;
+        }
+        case "configureProof": {
+          authorize();
+          check(
+            /^mk_live_[A-Za-z0-9_-]+$/.test(c.secret) &&
+              (c.bank==="COMPANY" || /^\d{6,30}$/.test(c.account)) &&
+              ["COMPANY","CBE", "CBEBIRR", "BOA", "TELEBIRR", "AWASH", "DASHEN"].includes(
+                c.bank,
+              ),
+            "Check key, bank and full receiving account",
+          );
+          s.payproof = {
+            bank: c.bank,
+            account: c.account,
+            secret: require("./proofs").protect(c.secret),
+          };
+          for (let p of s.proofs)
+            if (p.state === "Verified") p.state = "Review";
+          break;
+        }
+        case "disableProof":
+          authorize();
+          delete s.payproof;
+          for (let p of s.proofs)
+            if (p.state === "Verified") p.state = "Review";
+          break;
+        case "fetchProof": {
+          need("bank");
+          check(
+            verified && s.payproof,
+            "Only server-confirmed proofs can be saved",
+          );
+          let old = s.proofs.find(
+            (p) =>
+              p.provider === verified.provider ||
+              (p.bank === verified.bank && p.ref === verified.ref),
+          );
+          let value = { ...verified, amount: money(verified.amount) };
+          if (old) {
+            check(
+              old.state === "Review" && old.provider === verified.provider,
+              "Duplicate proof or reference",
+            );
+            Object.assign(old, value);
+          } else add(s.proofs, value);
+          detail = verified.provider;
+          break;
+        }
+        case "proof": {
+          need("bank");
+          check(s.demo, "Manual proof simulation is limited to demo databases");
+          let ref = name(c.ref).toUpperCase();
+          check(!s.proofs.some((p) => p.ref === ref), "Reference already used");
+          add(s.proofs, {
+            ref,
+            bank: name(c.bank),
+            amount: money(c.amount),
+            state: "Simulated",
+          });
+          break;
+        }
+        case "settle": {
+          need("bank");
+          let x = find(s.sales, c.id);
+          check(x.state === "Pending", "Already settled");
+          check(
+            !u.role.endsWith("cashier") || u.role === x.terminal + " cashier",
+            "Wrong terminal",
+          );
+          check(!x.mode||x.mode==="float","Use table collections");
+          let cash = money(c.cash, true),
+            bank = x.due - cash,
+            tip = 0;
+          check(bank >= 0);
+          if (bank) {
+            let p = find(s.proofs, c.proof);
+            check(
+              ((p.state === "Simulated" && s.demo) ||
+                (p.state === "Verified" && !!s.payproof)) &&
+                p.amount >= bank,
+              "Missing, insufficient or used proof",
+            );
+            tip = p.amount - bank;
+            p.state = "Connected";
+            p.sale = x.id;
+            x.proof = p.id;
+          } else check(!c.proof, "Remove bank proof for cash sale");
+          find(s.people, x.waiter).cash += cash;
+          cashEvent("Customer payment",{sale:x.id,waiter:x.waiter,amount:cash,cash,bank,tip,drawer:x.drawer});
+          Object.assign(x, { cash, bank, tip, state: "Settled" });
+          journal("Settlement #" + x.id, [
+            [1030, cash],
+            [1050, bank + tip],
+            [2020, -tip],
+            [1060, -x.due],
+          ]);
+          break;
+        }
+        case "replace":
+        case "tip": {
+          need("pay");
+          let x = find(s.sales, c.id),
+            tip = c.action === "tip",
+            n = tip ? x.tip-(x.retained||0) : collections.remaining(x),
+            key = tip ? "tipPaid" : "replaced";
+          check(
+            x.state === "Settled" && n && !x[key] && balance(x.drawer) >= n,
+            "Insufficient drawer cash or already paid",
+          );
+          x[key] = true;
+          cashEvent(tip?"Tip payout":"Reimbursement",{sale:x.id,waiter:x.waiter,amount:tip?0:n,paid:n,drawer:x.drawer});
+          if (!tip) find(s.people, x.waiter).cash += n;
+          journal(c.action + " · #" + x.id, [
+            [x.drawer, -n],
+            [tip ? 2020 : 1030, n],
+          ]);
+          break;
+        }
+        case "return": {
+          let x = find(s.sales, c.id);
+          check(admin||u.role==="Bar"||x.mealInfo&&canAct("correctMeal"),"Bar return only");
+          check(
+            ["Settled", "Partly refunded"].includes(x.state) &&
+              (x.due > 0||x.mealInfo&&!dateLocked(s,x.date)),
+            "Only paid, settled sales with a refundable balance qualify",
+          );
+          check(
+            !u.role.endsWith("cashier") || u.role === x.terminal + " cashier",
+            "Wrong counter",
+          );
+          check(x.special?.status!=="Pending","Review special discount first");
+          if(x.mealInfo)check(!dateLocked(s,x.date),"Original meal locked");
+          const requested =
+            Array.isArray(c.items) && c.items.length
+              ? c.items
+              : x.lines.map((l) => ({
+                  product: l.product,
+                  n: l.n,
+                  condition: "Sealed",
+                }));
+          check(
+            requested.length > 0 && requested.length <= 50,
+            "Choose at least one item to return",
+          );
+          const seen = new Set();
+          let lines = [],
+            totalUnits = 0,
+            grossTotal = 0;
+          for (const row of requested) {
+            const product = +row.product;
+            check(!seen.has(product), "Combine repeated return items");
+            seen.add(product);
+            const sl = x.lines.find((l) => l.product === product);
+            check(sl, "Item is not on this sale");
+            if (u.role === "Bar")
+              check(sl.station === "Bar", "Bar can receive bar items only");
+            const raw = String(row.n ?? "");
+            check(
+              /^\d{1,6}(\.\d{1,3})?$/.test(raw),
+              "Enter a return quantity with up to 3 decimals",
+            );
+            const nMilli = milli(raw),
+              lineMilli = milli(sl.n);
+            check(nMilli > 0, "Enter a positive return quantity");
+            if (sl.unit !== "kg")
+              check(nMilli % 1000 === 0, "Return whole pieces only");
+            const prior = saleReturnedMilli(s, x.id, sl);
+            check(
+              nMilli <= lineMilli - prior,
+              "Return quantity exceeds the unreturned quantity",
+            );
+            const condition = row.condition === "Damaged" ? "Damaged" : "Sealed";
+            const gross = Math.round((sl.amount * nMilli) / lineMilli);
+            let restored=0,staffCost=0
+            if(x.mealInfo&&sl.covered){
+              const previous=s.returns.filter(r=>r.sale===x.id&&r.state!=="Cancelled").flatMap(r=>r.lines).filter(l=>l.product===product)
+              const priorCovered=previous.reduce((a,l)=>a+l.restored,0)
+              const left=sl.covered-priorCovered
+              const remainingGross=Math.round(sl.amount*(lineMilli-prior-nMilli)/lineMilli)
+              restored=row.covered?Math.min(left,gross):Math.max(0,left-remainingGross)
+              staffCost=Math.round(sl.staffCost*(priorCovered+restored)/sl.covered)-Math.round(sl.staffCost*priorCovered/sl.covered)
+            }
+            let cost = 0,
+              restock = [];
+            if (condition === "Sealed") {
+              for (const z of sl.used || []) {
+                const rawQty = (z.q * nMilli) / lineMilli;
+                const rq = Math.round(rawQty);
+                check(
+                  Math.abs(rawQty - rq) < 1e-6,
+                  "This return quantity cannot be represented in recipe units",
+                );
+                const value = Math.round((z.value * nMilli) / lineMilli);
+                if (rq > 0) {
+                  const returnedStock = find(s.stock, z.item);
+                  movement(z.item, rq, "Sealed return · sale #" + x.id);
+                  fifo.receive(s, returnedStock, rq, value, "Sealed return · sale #" + x.id, d);
+                  restock.push({
+                    item: z.item,
+                    qty: rq,
+                    value,
+                    store: returnedStock.store,
+                  });
+                  cost += value;
+                }
+              }
+            }
+            lines.push({
+              product,
+              name: sl.name,
+              n: nMilli / 1000,
+              unit: sl.unit || "piece",
+              station: sl.station,
+              condition,restored,staffCost:condition==="Sealed"?staffCost:0,
+              gross,
+              cost,
+              restock,
+            });
+            totalUnits += nMilli / 1000;
+            grossTotal += gross;
+          }
+          check(lines.length, "Choose at least one item to return");
+          check(
+            totalUnits <= s.settings.cap &&
+              s.returns
+                .filter((r) => r.date === d && r.state !== "Cancelled")
+                .reduce((a, r) => a + r.n, 0) +
+                totalUnits <=
+                s.settings.daily,
+            "Return cap exceeded",
+          );
+          const saleTotal = saleGross(x);
+          const allDone = x.lines.every((l) => {
+            const addMilli = lines
+              .filter((r) => r.product === l.product)
+              .reduce((a, r) => a + milli(r.n), 0);
+            return saleReturnedMilli(s, x.id, l) + addMilli === milli(l.n);
+          });
+          const priorReturns = s.returns.filter(
+            (r) => r.sale === x.id && r.state !== "Cancelled",
+          );
+          const reservedAmount = priorReturns
+            .filter((r) => r.state === "Received")
+            .reduce((a, r) => a + (r.amount || 0), 0);
+          const reservedTax = priorReturns
+            .filter((r) => r.state === "Received")
+            .reduce((a, r) => a + (r.tax || 0), 0);
+          const returnedGross = priorReturns.reduce(
+            (a, r) => a + (Number.isFinite(r.gross) ? r.gross : saleTotal),
+            0,
+          );
+          const available = Math.max(
+            0,
+            x.due - (x.refundedAmount || 0) - reservedAmount,
+          );
+          const remainingGross = Math.max(1, saleTotal - returnedGross);
+          const amount = x.mealInfo?lines.reduce((a,l)=>a+l.gross-l.restored,0):allDone
+            ? available
+            : Math.min(
+                available,
+                Math.round((available * grossTotal) / remainingGross),
+              );
+          check(amount<=available,"Refund exceeds personal payment");
+          const availableTax = Math.max(
+            0,
+            x.tax - (x.refundedTax || 0) - reservedTax,
+          );
+          const tax = allDone
+            ? availableTax
+            : available > 0
+              ? Math.min(
+                  availableTax,
+                  Math.round((availableTax * amount) / available),
+                )
+              : 0;
+          const ret = add(s.returns, {
+            sale: x.id,
+            terminal: x.terminal,
+            lines,
+            n: totalUnits,
+            gross: grossTotal,
+            amount,
+            tax,
+            cost: lines.reduce((a, l) => a + l.cost, 0),
+            reason: name(c.reason),
+            state: "Received",
+          });
+          if(x.mealInfo)operations.notify(s.ops,["Admin","Auditor","Finance & Accounting"],"Review employee meal return #"+ret.id,d);
+          detail = "Sale #" + x.id + " · ETB " + ret.amount / 100;
+          break;
+        }
+        case "refund": {
+          let r = find(s.returns, c.id),
+            x = find(s.sales, r.sale);
+          check(
+            !u.role.endsWith("cashier") || x.terminal + " cashier" === u.role,
+            "Wrong counter",
+          );
+          if(x.mealInfo){check(canAct("correctMeal"),"Employee reversal approval required");check(!dateLocked(s,x.date),"Original meal locked")}
+          check(r.state === "Received", "Already refunded or not received");
+          check(
+            ["Settled", "Partly refunded", "Refunded"].includes(x.state),
+            "Check the original sale status",
+          );
+          check(
+            !x.bank || x.replaced,
+            "Pay the waiter replacement before refunding a bank-paid sale",
+          );
+          let amount, tax, cost;
+          if (Array.isArray(r.lines)) {
+            amount = r.amount || 0;
+            tax = r.tax || 0;
+            cost = r.cost || 0;
+          } else {
+            // Old whole-order returns had not moved stock yet.
+            amount = x.due - (x.refundedAmount || 0);
+            tax = x.tax - (x.refundedTax || 0);
+            cost = 0;
+            for (const l of x.lines)
+              for (const z of l.used) {
+                movement(z.item, z.q, "Return #" + x.id);
+                fifo.restore(s, find(s.stock, z.item), z.layers, "Return #" + x.id, d);
+                cost += z.value;
+              }
+            r.lines = x.lines.map((l) => ({
+              product: l.product,
+              name: l.name,
+              n: l.n,
+              condition: "Sealed",
+              gross: l.amount,
+              cost: (l.used || []).reduce((a, z) => a + z.value, 0),
+              restock: (l.used || []).map((z) => ({
+                item: z.item,
+                qty: z.q,
+                value: z.value,
+                store: find(s.stock, z.item).store,
+              })),
+            }));
+            r.amount = amount;
+            r.tax = tax;
+            r.cost = cost;
+            r.gross = saleGross(x);
+          }
+          check(
+            x.tender === "delivery" || balance(x.drawer) >= amount,
+            "Insufficient cash in drawer for this refund",
+          );
+          const costRows = [];
+          for (const l of r.lines || [])
+            for (const z of l.restock || []) costRows.push(z);
+          const staffReversal=r.lines.reduce((a,l)=>a+(l.staffCost||0),0)
+          if(x.mealInfo)x.restored=(x.restored||0)+r.lines.reduce((a,l)=>a+l.restored,0)
+          if (amount || cost)
+            journal("Cash refund · sale #" + x.id + " · return #" + r.id, [
+              [x.tender === "delivery" ? 1070 : x.drawer, -amount],
+              [4010, amount - tax],
+              [2010, tax],
+              ...stockLinesByStore(costRows),
+              [5000, -cost+staffReversal],[5040,-staffReversal],
+            ]);
+          if(x.mealInfo&&amount)cashEvent("Employee refund",{sale:x.id,employee:x.employee,amount:-amount,drawer:x.drawer});
+          r.state = "Refunded";
+          r.refundedBy = user;
+          r.refundedAt = new Date().toISOString();
+          x.refundedAmount = (x.refundedAmount || 0) + amount;
+          x.refundedTax = (x.refundedTax || 0) + tax;
+          const allDone = x.lines.every(
+            (l) => saleReturnedMilli(s, x.id, l) === milli(l.n),
+          );
+          const pending = s.returns.some(
+            (z) => z.sale === x.id && z.state === "Received",
+          );
+          x.state =
+            allDone && !pending
+              ? "Refunded"
+              : x.refundedAmount > 0
+                ? "Partly refunded"
+                : x.state;
+          detail = "Sale #" + x.id + " · ETB " + amount / 100;
+          break;
+        }
+        case "importReport": {
+          need("close");
+          let r = c.report;
+          check(
+            r &&
+              /^[a-f0-9]{64}$/.test(r.hash) &&
+              Array.isArray(r.rows) &&
+              r.rows.length > 0 &&
+              r.rows.length <= 1500,
+          );
+          s.imports ??= [];
+          check(!s.imports.some((x) => x.hash === r.hash), "Already imported");
+          check(
+            r.start <= r.end &&
+              r.rows.reduce((n, x) => n + x.amount, 0) === r.net,
+            "Invalid reporting interval or total",
+          );
+          check(
+            r.rows.every(
+              (x) =>
+                /^P-[0-9]+$/.test(x.code) &&
+                Number.isSafeInteger(x.amount) &&
+                Number.isFinite(+x.qty),
+            ),
+          );
+          add(s.imports, {
+            hash: r.hash,
+            start: r.start,
+            end: r.end,
+            rows: r.rows,
+            net: r.net,
+            tax: r.tax,
+            gross: r.gross,
+          });
+          detail = r.hash;
+          break;
+        }
+        case "mapArticle": {
+          need("close");
+          check(/^P-[0-9]+$/.test(c.code));
+          let p = find(s.products, c.product);
+          s.mapping ??= {};
+          detail =
+            c.code + " · " + (s.mapping[c.code] || "unmapped") + " → " + p.id;
+          s.mapping[c.code] = p.id;
+          break;
+        }
+        case "close": {
+          check(!s.visits.some(v=>!v.closed&&v.date<=d),"Close open table visits first");
+          need("close");
+          for (let account of [1010, 1020]) {
+            let counted = (s.counts || [])
+              .filter((x) => x.account === account && x.date === d)
+              .at(-1);
+            let lines = s.journals
+              .filter((j) => j.state === "Posted" && j.date <= d)
+              .flatMap((j) => j.lines)
+              .filter(([a]) => a === account);
+            if (lines.length)
+              check(
+                counted &&
+                  counted.actual === lines.reduce((a, [, n]) => a + n, 0),
+                "Count both active drawers and resolve cash differences first",
+              );
+          }
+          check(
+            !s.sales.some(
+              (x) =>
+                x.date === d &&
+                (x.special?.status==="Pending"||x.state === "Pending" ||
+                  (x.bank && !x.replaced) ||
+                  (x.tip && !x.tipPaid)),
+            ) &&
+              !s.journals.some((x) => x.date === d && x.state === "Draft") &&
+              !s.returns.some((x) => x.date === d && x.state === "Received") &&
+              !s.tickets.some((x) => x.date === d && require("./tickets").tracked(s.settings,x) && !["Handed over","Cancelled"].includes(x.state)),
+            "Resolve outstanding sales, service, returns, payouts and draft journals first",
+          );
+          detail = name(c.reason);
+          s.cashClosings ||= [];
+          add(s.cashClosings,{time:new Date().toISOString(),holders:{...Object.fromEntries(s.people.filter(p=>p.role==="Waiter"&&p.active).map(p=>[p.id,p.cash])),Main:balance(1010),Butcher:balance(1020)}});
+          s.closed.push(d);
+          break;
+        }
+        case "reopen":
+          authorize();
+          detail = name(c.reason);
+          s.closed = s.closed.filter((x) => x !== d);
+          const closing=s.cashClosings?.findLast(x=>x.date===d&&!x.reopened);if(closing)closing.reopened=true;
+          break;
+        default:
+          throw Error("Unknown command");
+      }
+      if(s.ops?.days.some(x=>x.date===d&&x.status==="Open")){
+        const o=s.ops;
+        if(balance(1010)<o.settings.minimum)operations.notify(o,["Admin","Main cashier"],"Main drawer below minimum",d,d+":drawer");
+        for(const t of o.shifts.filter(t=>!t.end))if(find(s.people,t.waiter).cash<=o.settings.low)operations.notify(o,["Main cashier"],"Low working cash · "+t.name,d,d+":low:"+t.id);
+      }
+      if (enqueue) {
+        let event = { ...c, date: d };
+        if (c.action === "sale"){
+          const saved=s.sales.find(x=>x.eventKey===c.key);
+          event.paymentMode=saved.mode;event.shift=saved.shift;
+          if(saved.visit===c.key)event.newVisit=true;
+          else if(saved.visit)event.visit=saved.visit;
+        }
+        if (c.action === "sale")
+          event.catalog = c.cart.map(([id]) => {const {image,comment,description,...item}=find(s.products,id);return item});
+        if(c.action==="collect")event.saleKeys=c.ids.map(id=>find(s.sales,id).eventKey);
+        if (c.action === "settle") event.saleKey = find(s.sales, c.id).eventKey;
+        db.prepare("insert into outbox(event,actor,body) values (?,?,?)").run(
+          c.key,
+          user,
+          JSON.stringify(event),
+        );
+      }
+      if(["approveOrder","approveBudget","reviewLeave","approvePenalty","release","post","reject"].includes(c.action)){
+        const records={approveOrder:s.orders,approveBudget:s.budgets,reviewLeave:s.leaves,approvePenalty:s.penalties,release:s.payroll,post:s.journals,reject:s.journals}
+        const row=find(records[c.action],c.id)
+        row.reviewedBy=user;row.reviewedAt=new Date().toISOString()
+        operations.notify(s.ops,[],(ACTION_DEFS[c.action]||c.action)+" #"+row.id+" · "+row.state,d)
+        Object.assign(s.ops.alerts.at(-1),{person:row.actor,forRole:row.requestRole})
+      }
+      s.version++;
+      add(s.audit, {
+        time: new Date().toISOString(),
+        action: c.action,role:u.role,
+        target: c.id || "",
+        detail,
+      });
+      save(s);
+      if (backupPassphrase) {
+        const assetHashes = [
+          ...new Set((s.products || []).map((p) => menu.imageHash(p.menuImage)).filter(Boolean)),
+        ];
+        const assetQuery = db.prepare(
+          "select hash,mime,bytes,width,height,size,created_at from menu_assets where hash=?",
+        );
+        const menuAssets = assetHashes
+          .map((hash) => assetQuery.get(hash))
+          .filter(Boolean)
+          .map((asset) => ({
+            hash: asset.hash,
+            mime: asset.mime,
+            width: asset.width,
+            height: asset.height,
+            size: asset.size,
+            createdAt: asset.created_at,
+            data: Buffer.from(asset.bytes).toString("base64"),
+          }));
+        const info = writeEncryptedBackup(
+          file,
+          menuAssets.length ? { ...s, menuAssets } : s,
+          backupPassphrase,
+        );
+        s.backups ||= [];
+        s.backups.push({ ...info, actor: user });
+        if (s.audit?.length)
+          s.audit[s.audit.length - 1].detail =
+            info.fileName + " · " + info.bytes + " bytes · v" + info.version;
+        save(s);
+      }
+      db.prepare("insert into commands values(?,?,?)").run(
+        c.key,
+        user,
+        s.version,
+      );
+      db.exec("COMMIT");
+    } catch (e) {
+      db.exec("ROLLBACK");
+      if(c?.action==="employeeSale"&&!enqueue){
+        const detail=/duplicate|already connected/i.test(e.message)?"Duplicate payment":/changed|Refresh/i.test(e.message)?"Stale checkout":/Insufficient/.test(e.message)?"Insufficient stock":"Checkout validation failed";
+        db.prepare("INSERT INTO meal_exceptions VALUES(?,?,?,?,?)").run(new Date().toISOString(),day(),user,Number.isSafeInteger(+c.employee)?+c.employee:null,detail);
+      }
+      throw e;
+    }
+  }
+  function agent(c) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const s = load();
+      check(s, "Not configured");
+      const out = attendance.agent(s, c);
+      if (out.changed) s.version++;
+      out.version = s.version;
+      save(s);
+      db.exec("COMMIT");
+      return out;
+    } catch (e) {
+      db.exec("ROLLBACK");
+      throw e;
+    }
+  }
+  function view(user, role = null, filters = {}) {
+    let s = load(),
+      u = s.users.find((x) => x.user === user && x.active);
+    check(u, "Account disabled");
+      if(role){check((u.roles||[u.role]).includes(role),"Role access revoked");u={...u,role}}
+    const access = accessOf(s, u.role),
+      permissions = legacyTokens(access),
+      admin = u.role === "Admin",
+      hasView = (...list) =>
+        admin || list.some((x) => access.views.includes(x)),
+      hasAction = (...list) =>
+        admin || list.some((x) => access.actions.includes(x));
+    let out = {
+      day: day(),
+      template: s.template,
+      version: s.version,
+      settings: s.settings,
+      closed: s.closed,
+      periods: s.periods || [],
+      permissions,
+      views: access.views,
+      actions: access.actions,
+      role: u.role,
+      user,
+      demo: s.demo,
+    };
+    const fullPeople = hasView("employees", "attendance", "payroll") ||
+      hasAction("person", "employeeDoc", "punch", "payroll", "release");
+    if (admin) {
+      out.roles = s.roles;
+      out.access = normalizeAccess(s);
+      out.viewOptions = VIEW_DEFS;
+      out.actionOptions = ACTION_DEFS;
+      out.adminOnly = [...ADMIN_ONLY];
+      out.backups = s.backups || [];
+      out.users = s.users.map(({ user, active, role, roles,inventory }) => ({
+        inventory,
+        roles: roles || [role],
+        user,
+        active,
+        role,
+      }));
+    }
+    if (
+      hasView("ledger", "journal", "reports", "overview", "close", "payroll", "taxes", "assets", "bankrec", "budgets", "periods", "aging") ||
+      hasAction(
+        "draft",
+        "post",
+        "reject",
+        "reverse",
+        "account",
+        "release",
+        "payBill",
+        "cashMove",
+        "countCash",
+        "depreciate",
+        "depositBank",
+        "reconcileBank",
+        "budget",
+        "approveBudget",
+        "closePeriod",
+      )
+    )
+      Object.assign(out, { accounts: s.accounts, journals: s.journals });
+    if (
+      fullPeople ||
+      hasView("pos", "funds", "close", "leaves", "penalties") ||
+      hasAction("sale", "fund", "replace", "tip", "loan", "repay", "leave", "reviewLeave", "penalty", "approvePenalty")
+    )
+      out.people = s.people.map((p) =>
+        fullPeople
+          ? p
+          : {
+              id: p.id,
+              code: p.code,
+              name: p.name,
+              role: p.role,
+              cash: p.cash,
+              active: p.active,
+              meal: p.meal,
+              mealRates: p.mealRates,
+              leaveDays: p.leaveDays || 0,
+            },
+      );
+    if (
+      hasView("pos", "sales", "overview", "funds", "bank", "refund", "close", "payroll", "taxes", "customers", "aging", "bankrec") ||
+      hasAction("sale", "settle", "cancelSale", "refund", "replace", "tip")
+    )
+      out.sales = s.sales.filter(
+        (x) =>
+          !u.role.endsWith("cashier") || (u.role===x.terminal+" cashier"&&(x.date===out.day||x.state==="Pending")),
+      );
+    if (hasAction("loan", "repay") || hasView("funds"))
+      out.loans = s.loans || [];
+    if (
+      hasView("close") ||
+      hasAction("countCash", "importReport", "mapArticle", "close")
+    ) {
+      out.counts = s.counts || [];
+      out.imports = s.imports || [];
+      out.mapping = s.mapping || {};
+      out.catalog = s.products.map(({ id, name }) => ({ id, name }));
+    }
+    if (
+      hasView("pos", "products", "categories") ||
+      hasAction("sale", "product", "category", "mergeCategory")
+    ) {
+      out.products = s.products.filter(p=>!u.role.endsWith("cashier")||p.terminal===u.role.split(" ")[0]);
+      out.categories = s.categories;
+      const amounts=new Map(s.stock.map(i=>[i.id,i.q]));
+      out.lowPortions={};out.sellable=Object.fromEntries(out.products.map(p=>{
+        const needs=new Map();
+        for(const [id,n] of p.recipe)needs.set(id,(needs.get(id)||0)+n);
+        out.lowPortions[p.id]=[...needs].some(([id,q])=>amounts.get(id)<6*q);return [p.id,[...needs].every(([id,q])=>amounts.get(id)>=(p.unit==="kg"?1:q))];
+      }));
+    }
+    if (hasView("employees") || hasAction("person"))
+      out.mealProducts = s.products.map(({ id, name }) => ({ id, name }));
+    if (
+      hasView("bank") ||
+      hasAction("settle", "fetchProof", "replace", "tip")
+    ) {
+      out.proofs = s.proofs.filter(p=>s.demo||p.state!=="Simulated");
+      out.proofEnabled = !!s.payproof || !!s.proofEnabled;
+    }
+    const inv=inventory.query(s,u,out.day,filters);
+    const {stock,...summary}=inv;
+    out.views=out.views.filter(v=>v!=="stock");
+    if(inv.stores.length){
+      out.views.push("stock");
+      out.inventory=summary;
+    }
+    if(inv.stores.length||hasView("stock","request","purchases","products","close")||hasAction("purchase","request","order"))out.stock=stock;
+    if(out.products){
+      out.availability=Object.fromEntries(stock.map(i=>[i.id,{name:i.name,q:i.q,unit:i.unit}]));
+      out.products=out.products.map(p=>p.recipe.some(([id])=>!out.availability[id])?{...p,recipe:[],restrictedRecipe:true}:p);
+    }
+    if(["Admin","Finance & Accounting","Auditor"].includes(u.role)){
+      out.butcherPortions=s.sales.filter(x=>x.terminal==="Butcher"&&x.state!=="Cancelled"&&x.lines.every(l=>l.unit!=="kg")).flatMap(x=>x.lines.map(l=>({
+        date:x.date,id:x.id,name:l.name,n:l.n,employee:!!x.employee,
+        usage:inv.stores.includes("Butcher")?(l.used||[]).filter(z=>z.store==="Butcher").map(z=>{
+          const item=s.stock.find(i=>i.id===z.item)
+          return [item?.name,z.q,item?.unit]
+        }):undefined
+      })))
+    }
+    if(!admin&&out.sales)for(const sale of out.sales){
+      for(const line of sale.lines||[]){
+        delete line.used;
+        if(!inv.access.cost){delete line.cost;delete line.staffCost}
+      }
+      if(!inv.access.cost){delete sale.cost;delete sale.staffCost;for(const l of sale.lines)delete l.staffCost}
+    }
+    if(hasView("stock","request")||hasAction("request","transfer","count","waste"))
+      out.requests=s.requests.filter(x=>inv.stores.includes(x.store));
+    if (hasView("tickets", "close") || hasAction("ticket", "countCash", "close"))
+      out.tickets = s.tickets.filter((t) =>
+        u.role === "Bar"
+          ? t.station === "Bar"
+          : u.role === "Chef"
+            ? t.station === "Kitchen"
+            : true,
+      ).map(t=>({...t,tracked:require("./tickets").tracked(s.settings,t)}));
+    if (
+      hasView("refund", "close") ||
+      hasAction("return", "refund")
+    )
+      out.returns = s.returns.filter(
+        (x) =>
+          !u.role.endsWith("cashier") ||
+          u.role ===
+            s.sales.find((a) => a.id === x.sale)?.terminal + " cashier",
+      );
+    if(!admin&&out.returns)for(const r of out.returns){
+      if(!inv.access.cost)delete r.cost;
+      for(const line of r.lines||[]){
+        delete line.restock;
+        if(!inv.access.cost){delete line.cost;delete line.staffCost}
+      }
+    }
+    if (hasView("audit")) {
+      out.audit=s.audit;
+      if(admin)out.audit=s.audit.concat(db.prepare("SELECT *, 'Rejected employee meal' AS action FROM meal_exceptions ORDER BY rowid DESC LIMIT 500").all()).sort((a,b)=>String(a.time).localeCompare(String(b.time)))
+    }
+    if (hasView("payroll")) out.payroll = s.payroll;
+    if (hasView("employees", "attendance") || hasAction("person", "punch", "attendanceMapping", "attendanceSchedule", "attendanceCorrection"))
+      out.attendance = s.attendance;
+    Object.assign(
+      out,
+      attendance.viewFor(s, { admin, views: access.views, actions: access.actions }),
+    );
+    if (
+      hasView("purchases", "orders", "assets", "suppliers", "taxes", "aging") ||
+      hasAction("purchase", "asset", "purchaseDoc", "cancelPurchase", "payBill", "order", "receiveOrder", "depreciate", "supplierReturn")
+    )
+      out.purchases = s.purchases;
+    if (hasView("purchases") || hasAction("supplierReturn"))
+      out.supplierReturns = s.supplierReturns || [];
+    if (out.purchases || out.accounts) {
+      out.purchasePaymentAccount = s.purchasePaymentAccount || null;
+      out.supplierCreditAccount = s.supplierCreditAccount || null;
+    }
+    out.geminiEnabled = !!s.gemini;
+    out.geminiModel = s.gemini?.model || "";
+    if (hasView("purchases") || hasAction("extractReceipt", "purchase"))
+      out.extractions = s.extractions || [];
+    if (hasView("bankrec") || hasAction("bankAccount", "bankLine", "deleteBankLine", "reconcileBank", "depositBank")) {
+      out.bankAccounts = s.bankAccounts || [];
+      out.bankLines = s.bankLines || [];
+    }
+    if (hasView("budgets") || hasAction("budget", "approveBudget"))
+      out.budgets = s.budgets || [];
+    if (
+      hasView("leaves", "penalties", "employees", "payroll") ||
+      hasAction("leave", "reviewLeave", "penalty", "approvePenalty", "payroll")
+    ) {
+      out.leaves = s.leaves || [];
+      out.penalties = s.penalties || [];
+    }
+    if (hasView("customers") || hasAction("sale", "customer"))
+      out.customers = s.customers;
+    if (
+      hasView("suppliers", "orders") ||
+      hasAction("supplier", "order", "receiveOrder") ||
+      (hasView("purchases") || hasAction("purchase", "asset"))
+    )
+      out.suppliers = s.suppliers;
+    if (
+      hasView("orders") ||
+      hasAction("order", "approveOrder", "receiveOrder", "cancelOrder")
+    )
+      out.orders = s.orders;
+    if (
+      hasView("funds") ||
+      hasAction("fund", "replace", "tip", "loan", "repay")
+    )
+      out.funds = s.funds;
+    if(hasView("pos","sales","funds","close","settings")||hasAction("sale","settle")){
+      out.collectionPolicy=s.collectionPolicy;out.tables=s.tables;
+      out.visits=collections.project(s);
+      if(s.sharedVisits)for(const v of out.visits){
+        const other=s.sharedVisits.find(t=>t.key===v.key);
+        if(other){v.count+=other.count;v.total+=other.total;v.outstanding+=other.outstanding;v.counters=[...new Set([...v.counters,...other.counters])];v.waiters=[...new Set([...v.waiters,...other.waiters])];v.awaiting||=other.awaiting}
+      }
+    }
+    if(hasView("funds","close")){out.cashEvents=s.cashEvents;out.openings=s.openings;out.cashClosings=s.cashClosings||[];out.drawers={Main:balanceView(1010),Butcher:balanceView(1020)}}
+    if(["Admin","Finance & Accounting","HR","Auditor","Main cashier","Butcher cashier"].includes(u.role))out.meals=s.mealReplica||require("./meals").project(s,out.day,u.role,hasAction("assignMeals"));
+      out.operations=operations.view(s,u,access);
+    if (hasView("ptcosts", "cashflow") || hasAction("ptCost", "ptDeposit", "ptReverse", "ptCategory"))
+      out.pt = pt.project(s, out.day);
+    out.inbox=require("./inbox").project(s,u,access,out.day);
+    out.units = s.units || [];
+    out.packTrees = s.packTrees || [];
+    if (admin || hasView("settings", "tables", "products"))
+      out.menuSite = menu.publicSiteSettings(s.menuSite);
+    if (
+      hasView("delivery", "pos", "sales", "opAudit") ||
+      hasAction("sale", "deliverySettle", "dailyAudit")
+    )
+      out.delivery = delivery.project(s, u.role);
+    if(hasAction("dailyAudit")){out.proofEnabled=!!s.payproof;out.proofs=s.proofs.filter(p=>s.demo||p.state!=="Simulated")}
+    if(u.role==="Auditor"&&out.operations){
+      const dates=new Set([out.day,...out.operations.days.map(a=>a.date),...out.operations.historical.map(a=>a.date)])
+      for(const field of ["sales","butcherPortions","visits","cashEvents","cashClosings","openings"])if(out[field])out[field]=out[field].filter(x=>dates.has(x.date))
+      for(const field of ["vouchers","drawer","shifts","events","cashEvents","transfers","handovers","custody","moves"])if(out.operations[field])out.operations[field]=out.operations[field].filter(x=>dates.has(x.date))
+    }
+    function balanceView(account){return s.journals.filter(j=>j.state==="Posted").flatMap(j=>j.lines).reduce((n,[a,v])=>n+(a===account?v:0),0)}
+    return out;
+  }
+  function menuUser(user, role) {
+    let s = load(),
+      u = s.users.find((x) => x.user === user && x.active);
+    check(u, "Sign in again");
+    if (role) {
+      check((u.roles || [u.role]).includes(role), "Role access revoked");
+      u = { ...u, role };
+    }
+    const access = accessOf(s, u.role);
+    check(u.role === "Admin" || access.actions.includes("product"), "Permission denied");
+    return u;
+  }
+  function menuAssetGet(user, role, c) {
+    menuUser(user, role);
+    const hash = menu.imageHash(c?.hash);
+    check(hash, "Choose a valid menu image");
+    const row = db
+      .prepare("select hash,mime,bytes,width,height,size from menu_assets where hash=?")
+      .get(hash);
+    check(row, "Menu image not found");
+    return {
+      hash: row.hash,
+      mime: row.mime,
+      width: row.width,
+      height: row.height,
+      size: row.size,
+      dataUrl: "data:" + row.mime + ";base64," + Buffer.from(row.bytes).toString("base64"),
+    };
+  }
+  function menuAssetPut(user, role, c) {
+    menuUser(user, role);
+    const asset = menu.decodeImage(c?.dataUrl);
+    const width = Number(c?.width),
+      height = Number(c?.height);
+    check(
+      Number.isInteger(width) && width >= 1 && width <= 4000 &&
+        Number.isInteger(height) && height >= 1 && height <= 4000,
+      "Check the menu image dimensions",
+    );
+    db.prepare(
+      "insert or ignore into menu_assets(hash,mime,bytes,width,height,size,created_at) values(?,?,?,?,?,?,?)",
+    ).run(
+      asset.hash,
+      asset.mime,
+      asset.bytes,
+      width,
+      height,
+      asset.size,
+      new Date().toISOString(),
+    );
+    return { hash: asset.hash, mime: asset.mime, width, height, size: asset.size };
+  }
+  function publicMenu(tableKey = "") {
+    // The website can be live before the owner finishes the Windows setup.
+    const s = load() || {};
+    const lookup = db.prepare("select width,height from menu_assets where hash=?");
+    return menu.publicMenu(s, tableKey, (hash) => lookup.get(hash));
+  }
+  function publicMedia(rawHash) {
+    const hash = menu.imageHash(rawHash);
+    check(hash, "Menu image not found");
+    const s = load() || {};
+    const referenced = (s.products || []).some(
+      (p) =>
+        p.active !== false &&
+        p.menuVisible !== false &&
+        p.menuImage === hash &&
+        (s.categories || []).some((category) => category.id === p.categoryId && category.active !== false),
+    );
+    check(referenced, "Menu image not found");
+    const asset = db
+      .prepare("select mime,bytes,width,height,size from menu_assets where hash=?")
+      .get(hash);
+    check(asset, "Menu image not found");
+    return {
+      hash,
+      mime: asset.mime,
+      base64: Buffer.from(asset.bytes).toString("base64"),
+      width: asset.width,
+      height: asset.height,
+      size: asset.size,
+    };
+  }
+  return {
+    load,
+    setup,
+    run,
+    agent,
+    view,
+    queue,
+    menuAssetGet,
+    menuAssetPut,
+    publicMenu,
+    publicMedia,
+    revoke(snapshot) {
+      // Leave queued receipts intact while invalidating the cached session.
+      save(snapshot);
+    },
+    install(snapshot) {
+      check(queue().length === 0, "Cannot refresh while unsynced sales exist");
+      save(snapshot);
+    },
+    ack(event) {
+      db.prepare("delete from outbox where event=?").run(event);
+    },
+    close: () => db.close(),
+  };
+}
+module.exports = {
+  create,
+  matches,
+  day,
+  accessOf,
+  ACTION_DEFS,
+  ADMIN_ONLY,
+  ACTION_KEYS,
+  VIEW_KEYS,
+};

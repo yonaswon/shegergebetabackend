@@ -1,0 +1,616 @@
+defmodule Gebeta do
+  use GenServer
+
+  @mobile ~w(assignMeals operations approveOrder cancelOrder approveBudget reviewLeave approvePenalty fetchProof collect declarePayment closeVisit moveVisit assignVisit replenish openDay ticket request return fund replace tip purchase purchaseDoc receiveOrder asset extractReceipt transfer count minimum waste stock materialUpdate pack product unitCatalog materialPrice deliveryApp deliverySettle ptCost ptReverse punch payroll release draft post reject reverse close)
+  @cashier ["Main cashier", "Butcher cashier"]
+  def start_link(key), do: GenServer.start_link(__MODULE__, key, name: __MODULE__)
+
+  def init(key) do
+    port =
+      Port.open({:spawn_executable, System.find_executable("node")}, [
+        :binary,
+        {:packet, 4},
+        :use_stdio,
+        :exit_status,
+        args: ["server/central.js"]
+      ])
+
+    {:ok, %{adapter: port, key: key, sessions: %{}, attempts: %{}, subscribers: %{}}}
+  end
+
+  defp query(port, args) do
+    Port.command(port, JSON.encode!(args))
+
+    receive do
+      {^port, {:data, data}} -> JSON.decode!(data)
+      {^port, {:exit_status, _}} -> exit(:storage_stopped)
+    after
+      50_000 -> exit(:storage_timeout)
+    end
+  end
+
+  defp auth(s, platform, op, c, now) do
+    user = c["user"]
+    attempts = Map.get(s.attempts, user, []) |> Enum.filter(&(&1 > now - 60))
+
+    cond do
+      op == "setup" and platform != "windows" ->
+        {%{error: "Admin setup requires Windows"}, s}
+
+      length(attempts) >= 8 ->
+        {%{error: "Try again in one minute"}, s}
+
+      true ->
+        out = query(s.adapter, %{op: op, command: c, user: user, platform: platform})
+
+        if out["error"] do
+          {out, put_in(s.attempts[user], [now | attempts])}
+        else
+          token = Base.url_encode64(:crypto.strong_rand_bytes(32))
+          session = %{user: user, platform: platform, role: out["role"], expires: now + 28800}
+
+          {Map.put(out, "token", token),
+           %{
+             s
+             | sessions: Map.put(s.sessions, token, session),
+               attempts: Map.delete(s.attempts, user)
+           }}
+        end
+    end
+  end
+
+  def handle_call({:subscribe, token, pid}, _, s) do
+    now = System.system_time(:second)
+
+    case s.sessions[token] do
+      %{expires: until} when until > now ->
+        Process.monitor(pid)
+        subscribers = Map.put(s.subscribers, pid, %{token: token, expires: until})
+        {:reply, {:ok, until}, %{s | subscribers: subscribers}}
+
+      _ ->
+        {:reply, :denied, s}
+    end
+  end
+
+  def handle_call({:public, req}, _, s) do
+    {:reply, query(s.adapter, req), s}
+  end
+
+  def handle_call(req, _, s) do
+    now = System.system_time(:second)
+    platform = if req["bridge"] == s.key, do: "windows", else: "android"
+    op = req["op"]
+    token = req["token"]
+    session = s.sessions[token]
+    c = req["command"] || %{}
+
+    {out, next} =
+      cond do
+        req["bridge"] != nil and platform != "windows" ->
+          {%{error: "Another workspace owns this server port"}, s}
+
+        op == "configured" ->
+          {query(s.adapter, %{op: op}), s}
+
+        op == "attendanceAgent" ->
+          if req["bridge"] == s.key and platform == "windows" do
+            {query(s.adapter, %{op: op, user: "attendance-agent", command: c}), s}
+          else
+            {%{error: "Attendance agent requires the local Windows backend"}, s}
+          end
+
+        op in ["login", "setup"] ->
+          auth(s, platform, op, c, now)
+
+        op == "logout" ->
+          {%{}, %{s | sessions: Map.delete(s.sessions, token)}}
+
+        is_nil(session) or session.expires <= now or session.platform != platform ->
+          next =
+            if session && session.expires <= now && token,
+              do: close_subscribers(s, [token], 4001, "Sign in again"),
+              else: s
+
+          {%{error: "Sign in again"}, next}
+
+        op not in ~w(state payproof invoiceEvidence ptEvidence inventory version command push replica switchRole printers printReceipt printTest parse menuAssetPut menuAssetGet siteInfo) ->
+          {%{error: "Unknown request"}, s}
+
+        op in ~w(printers printReceipt printTest parse siteInfo) and session.role != "Admin" ->
+          {%{error: "Admin access required"}, s}
+
+        platform == "android" and
+            (op in ["push", "replica"] or
+               (op == "command" and
+                  c["action"] in
+                    ["sale", "employeeSale", "specialSale", "punch", "attendanceShift",
+                     "attendanceGroup", "attendanceAssign", "attendanceHoliday", "attendanceMap",
+                     "attendancePolicy", "attendanceCorrection", "attendanceRecalculate",
+                     "attendanceCollector"]) or
+               (op == "command" and c["action"] == "payroll" and
+                  c["includeAttendance"] in [true, "true", "on", "1", 1]) or
+               (session.role != "Admin" and op == "command" and c["action"] not in @mobile)) ->
+          {%{error: "This operation requires Windows"}, s}
+
+        session.role in @cashier and op == "command" and c["action"] in ["sale", "settle"] ->
+          {%{error: "Use local POS queue"}, s}
+
+        true ->
+          result = query(s.adapter, %{op: op, command: c, user: session.user, role: session.role, platform: platform})
+
+          sessions =
+            if op == "command" and c["action"] == "user" and !result["error"] do
+              Map.reject(s.sessions, fn {_, v} -> v.user == c["user"] end)
+            else
+              s.sessions
+            end
+
+          sessions = if op == "switchRole" and !result["error"], do: Map.put(sessions,token,%{session | role: result["role"]}), else: sessions
+          {result, %{s | sessions: sessions}}
+      end
+
+    # Logout and user changes revoke tokens: close any live event sockets at once.
+    removed = Map.keys(s.sessions) -- Map.keys(next.sessions)
+
+    next =
+      if removed == [] do
+        next
+      else
+        if op == "logout",
+          do: close_subscribers(next, removed, 1000, "Signed out"),
+          else: close_subscribers(next, removed, 4001, "Sign in again")
+      end
+
+    if (op in ["push", "command"] or (op == "attendanceAgent" and out["changed"] == true)) and !out["error"] do
+      for {pid, sub} <- next.subscribers do
+        case next.sessions[sub.token] do
+          %{expires: until} when until > now -> send(pid, :changed)
+          _ -> :ok
+        end
+      end
+    end
+
+    {:reply, out, next}
+  end
+
+  def handle_info({:DOWN, _, :process, pid, _}, s),
+    do: {:noreply, %{s | subscribers: Map.delete(s.subscribers, pid)}}
+
+  def handle_info({_, {:exit_status, status}}, s), do: {:stop, {:adapter_exit, status}, s}
+
+  defp close_subscribers(s, tokens, code, reason) do
+    {closing, keeping} =
+      Enum.reduce(s.subscribers, {[], %{}}, fn {pid, sub}, {closing, keeping} ->
+        if sub.token in tokens do
+          {[pid | closing], keeping}
+        else
+          {closing, Map.put(keeping, pid, sub)}
+        end
+      end)
+
+    Enum.each(closing, fn pid -> send(pid, {:close, code, reason}) end)
+    %{s | subscribers: keeping}
+  end
+end
+
+defmodule Transport do
+  def serve(listener) do
+    {:ok, socket} = :gen_tcp.accept(listener)
+    {:ok, pid} =
+      Task.start(fn ->
+        receive do
+          :go -> handle(socket)
+        end
+      end)
+
+    :ok = :gen_tcp.controlling_process(socket, pid)
+    send(pid, :go)
+    serve(listener)
+  end
+
+  defp headers(socket, size, count) when count < 40 do
+    case :gen_tcp.recv(socket, 0, 5000) do
+      {:ok, :http_eoh} ->
+        size
+
+      {:ok, {:http_header, _, :"Content-Length", _, n}} ->
+        headers(socket, String.to_integer(n), count + 1)
+
+      {:ok, {:http_header, _, :Origin, _, _}} ->
+        raise "Browser clients disabled"
+
+      {:ok, {:http_header, _, _, _, _}} ->
+        headers(socket, size, count + 1)
+
+      _ ->
+        raise "Bad headers"
+    end
+  end
+
+  defp socket_headers(socket, headers) when map_size(headers) < 32 do
+    case :gen_tcp.recv(socket, 0, 5000) do
+      {:ok, :http_eoh} ->
+        headers
+
+      {:ok, {:http_header, _, key, _, v}} ->
+        socket_headers(socket, Map.put(headers, String.downcase(to_string(key)), v))
+
+      _ ->
+        raise "Bad upgrade"
+    end
+  end
+
+  @heartbeat_ms 15_000
+  @dead_after_ms 45_000
+  @max_frame 65_536
+
+  defp events(socket) do
+    headers = socket_headers(socket, %{})
+    auth = headers["authorization"] || ""
+    upgrade = String.downcase(headers["upgrade"] || "")
+
+    if upgrade != "websocket" or not is_nil(headers["origin"]) or
+         not String.starts_with?(auth, "Bearer ") do
+      raise "Bad upgrade"
+    end
+
+    token = String.replace_prefix(auth, "Bearer ", "")
+
+    case GenServer.call(Gebeta, {:subscribe, token, self()}) do
+      :denied ->
+        :denied
+
+      {:ok, expires} ->
+        accept =
+          :crypto.hash(:sha, headers["sec-websocket-key"] <> "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+          |> Base.encode64()
+
+        :ok = :inet.setopts(socket, packet: :raw, nodelay: true)
+
+        :ok =
+          :gen_tcp.send(socket, [
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
+            accept,
+            "\r\n\r\n"
+          ])
+
+        :ok = :inet.setopts(socket, active: true)
+        mode = if headers["x-gebeta-heartbeat"] == "1", do: :legacy, else: :modern
+        now = now_ms()
+        state = %{buffer: <<>>, last_seen: now, last_beat: now}
+
+        try do
+          event_loop(socket, mode, expires, state)
+        catch
+          :closed -> :ok
+        end
+    end
+  end
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
+
+  defp event_loop(socket, mode, expires, state) do
+    now = now_ms()
+    now_sec = System.system_time(:second)
+
+    cond do
+      now_sec >= expires ->
+        send_close(socket, 4001, "Sign in again")
+        :ok
+
+      mode == :modern and now - state.last_seen > @dead_after_ms ->
+        send_close(socket, 1001, "Idle")
+        :ok
+
+      true ->
+        wait =
+          max(0, min(state.last_beat + @heartbeat_ms - now, (expires - now_sec) * 1000))
+
+        state =
+          receive do
+            :changed ->
+              send_text(socket, "refresh")
+              state
+
+            {:close, code, reason} ->
+              send_close(socket, code, reason)
+              throw(:closed)
+
+            {:tcp, ^socket, data} ->
+              handle_tcp_data(socket, data, state)
+
+            {:tcp_closed, ^socket} ->
+              throw(:closed)
+
+            {:tcp_error, ^socket, _} ->
+              throw(:closed)
+          after
+            wait ->
+              if mode == :legacy,
+                do: send_text(socket, ""),
+                else: send_ping(socket, "hb")
+
+              %{state | last_beat: now_ms()}
+          end
+
+        event_loop(socket, mode, expires, state)
+    end
+  end
+
+  defp handle_tcp_data(socket, data, state) do
+    buffer = state.buffer <> data
+    if byte_size(buffer) > @max_frame, do: throw(:closed)
+    drain_frames(socket, %{state | buffer: buffer, last_seen: now_ms()})
+  end
+
+  defp drain_frames(socket, state) do
+    case parse_frame(state.buffer) do
+      :more ->
+        state
+
+      {:ok, opcode, payload, tail} ->
+        state = handle_frame(socket, opcode, payload, %{state | buffer: tail})
+        drain_frames(socket, state)
+    end
+  end
+
+  defp parse_frame(<<_fin::1, _rsv::3, opcode::4, masked::1, len::7, rest::binary>>) do
+    {payload_len, rest2} =
+      cond do
+        len < 126 ->
+          {len, rest}
+
+        len == 126 ->
+          case rest do
+            <<n::16, tail::binary>> -> {n, tail}
+            _ -> {:more, <<>>}
+          end
+
+        true ->
+          case rest do
+            <<n::64, tail::binary>> -> {n, tail}
+            _ -> {:more, <<>>}
+          end
+      end
+
+    cond do
+      payload_len == :more ->
+        :more
+
+      payload_len > @max_frame ->
+        throw(:closed)
+
+      true ->
+        {mask, rest3} =
+          if masked == 1 do
+            case rest2 do
+              <<m::binary-size(4), tail::binary>> -> {m, tail}
+              _ -> {nil, <<>>}
+            end
+          else
+            {nil, rest2}
+          end
+
+        cond do
+          masked == 1 and is_nil(mask) ->
+            :more
+
+          byte_size(rest3) < payload_len ->
+            :more
+
+          true ->
+            <<payload::binary-size(payload_len), tail::binary>> = rest3
+
+            payload =
+              if is_nil(mask), do: payload, else: unmask(payload, mask)
+
+            {:ok, opcode, payload, tail}
+        end
+    end
+  end
+
+  defp parse_frame(_), do: :more
+
+  defp handle_frame(socket, 0x9, payload, state) do
+    send_pong(socket, payload)
+    state
+  end
+
+  defp handle_frame(_socket, 0xA, _payload, state), do: state
+
+  defp handle_frame(socket, 0x8, payload, _state) do
+    code =
+      case payload do
+        <<c::16, _::binary>> when c in 1000..4999 -> c
+        _ -> 1000
+      end
+
+    send_close(socket, code, "")
+    throw(:closed)
+  end
+
+  defp handle_frame(_socket, _opcode, _payload, state), do: state
+
+  defp unmask(payload, <<m0, m1, m2, m3>>),
+    do: unmask(payload, {m0, m1, m2, m3}, 0, <<>>)
+
+  defp unmask(<<>>, _mask, _i, out), do: out
+
+  defp unmask(<<byte, rest::binary>>, {m0, m1, m2, m3} = mask, i, out) do
+    key =
+      case rem(i, 4) do
+        0 -> m0
+        1 -> m1
+        2 -> m2
+        _ -> m3
+      end
+
+    masked = Bitwise.bxor(byte, key)
+    unmask(rest, mask, i + 1, <<out::binary, masked>>)
+  end
+
+  defp send_frame(socket, opcode, payload) do
+    len = byte_size(payload)
+
+    header =
+      cond do
+        len < 126 -> <<1::1, 0::3, opcode::4, 0::1, len::7>>
+        len < 65_536 -> <<1::1, 0::3, opcode::4, 0::1, 126::7, len::16>>
+        true -> <<1::1, 0::3, opcode::4, 0::1, 127::7, len::64>>
+      end
+
+    :gen_tcp.send(socket, [header, payload])
+  end
+
+  defp send_text(socket, text), do: send_frame(socket, 1, text)
+  defp send_ping(socket, payload), do: send_frame(socket, 9, payload)
+  defp send_pong(socket, payload), do: send_frame(socket, 10, payload)
+
+  defp send_close(socket, code, reason) do
+    send_frame(socket, 8, <<code::16, reason::binary>>)
+    :ok
+  end
+
+  defp handle(socket) do
+    case :gen_tcp.recv(socket, 0, 5000) do
+      {:ok, {:http_request, :GET, {:abs_path, public_path = "/public/" <> _}, _}} ->
+        public_request(socket, public_path)
+
+      {:ok, {:http_request, :GET, {:abs_path, "/events"}, _}} ->
+        case events(socket) do
+          :denied ->
+            :gen_tcp.send(
+              socket,
+              "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            )
+
+          _ ->
+            :ok
+        end
+
+      {:ok, {:http_request, :POST, {:abs_path, "/rpc"}, _}} ->
+        rpc(socket)
+
+      _ ->
+        raise "Unknown route"
+    end
+  rescue
+    _ -> :gen_tcp.send(socket, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+  after
+    :gen_tcp.close(socket)
+  end
+
+  # Public, read-only website routes. They never expose admin RPCs or session data.
+  defp public_request(socket, raw) do
+    {path, query_string} =
+      case String.split(raw, "?", parts: 2) do
+        [p, q] -> {p, q}
+        [p] -> {p, ""}
+      end
+
+    case path do
+      "/public/menu" ->
+        table =
+          try do
+            URI.decode_query(query_string) |> Map.get("table", "") |> String.slice(0, 80)
+          rescue
+            _ -> ""
+          end
+
+        out = GenServer.call(Gebeta, {:public, %{op: "publicMenu", command: %{"table" => table}}}, 15_000)
+
+        if out["error"] do
+          send_json(socket, 503, %{error: "Menu temporarily unavailable"})
+        else
+          send_json(socket, 200, out)
+        end
+
+      "/public/media/" <> hash ->
+        if Regex.match?(~r/^[0-9a-f]{64}$/, hash) do
+          out = GenServer.call(Gebeta, {:public, %{op: "publicMedia", command: %{"hash" => hash}}}, 15_000)
+
+          case out do
+            %{"base64" => encoded, "mime" => mime} ->
+              case Base.decode64(encoded) do
+                {:ok, bytes} -> send_binary(socket, 200, mime, bytes)
+                :error -> send_json(socket, 404, %{error: "Image not found"})
+              end
+
+            _ ->
+              send_json(socket, 404, %{error: "Image not found"})
+          end
+        else
+          send_json(socket, 404, %{error: "Image not found"})
+        end
+
+      _ ->
+        send_json(socket, 404, %{error: "Not found"})
+    end
+  end
+
+  defp send_json(socket, status, value) do
+    body = JSON.encode!(value)
+
+    :gen_tcp.send(socket, [
+      "HTTP/1.1 #{status} #{status_text(status)}\r\nConnection: close\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: ",
+      Integer.to_string(byte_size(body)),
+      "\r\n\r\n",
+      body
+    ])
+  end
+
+  defp send_binary(socket, status, mime, bytes) do
+    mime = if mime in ["image/jpeg", "image/png", "image/webp"], do: mime, else: "application/octet-stream"
+
+    :gen_tcp.send(socket, [
+      "HTTP/1.1 #{status} #{status_text(status)}\r\nConnection: close\r\nContent-Type: #{mime}\r\nCache-Control: public, max-age=31536000, immutable\r\nX-Content-Type-Options: nosniff\r\nContent-Length: ",
+      Integer.to_string(byte_size(bytes)),
+      "\r\n\r\n",
+      bytes
+    ])
+  end
+
+  defp status_text(200), do: "OK"
+  defp status_text(404), do: "Not Found"
+  defp status_text(503), do: "Service Unavailable"
+  defp status_text(_), do: "Error"
+
+  defp rpc(socket) do
+    n = headers(socket, 0, 0)
+    true = n in 1..15_000_000
+    :ok = :inet.setopts(socket, packet: :raw)
+    {:ok, body} = :gen_tcp.recv(socket, n, 5000)
+    req = JSON.decode!(body)
+    true = is_map(req) and is_binary(req["op"]) and is_map(req["command"] || %{})
+    out = GenServer.call(Gebeta, req, 50_000) |> JSON.encode!()
+
+    :gen_tcp.send(socket, [
+      "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ",
+      Integer.to_string(byte_size(out)),
+      "\r\n\r\n",
+      out
+    ])
+  end
+end
+
+File.mkdir_p!("data")
+keypath = System.get_env("SG_KEY", "data/bridge.key")
+
+unless File.exists?(keypath),
+  do: File.write!(keypath, Base.url_encode64(:crypto.strong_rand_bytes(32)))
+
+{:ok, _} = Gebeta.start_link(File.read!(keypath))
+port = System.get_env("SG_PORT", "4488") |> String.to_integer()
+
+{:ok, listener} =
+  :gen_tcp.listen(port, [
+    :binary,
+    ip: {127, 0, 0, 1},
+    active: false,
+    packet: :http_bin,
+    reuseaddr: true
+  ])
+
+IO.puts("Gebeta Elixir backend on 127.0.0.1:#{port}")
+Transport.serve(listener)

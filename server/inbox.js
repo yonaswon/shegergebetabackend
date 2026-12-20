@@ -1,0 +1,571 @@
+// Build work from its authoritative source. An alert read receipt never closes a task.
+const { rights } = require("./inventory");
+
+function project(s, u, access, today) {
+  if (s.opsReplica) return s.inboxReplica || { items: [], alerts: [] };
+  const o = s.ops;
+  if (!o) return { items: [], alerts: [] };
+  const role = u.role,
+    user = u.user,
+    admin = role === "Admin",
+    can = (a) => admin || access.actions.includes(a),
+    audit = admin || (role === "Auditor" && can("dailyAudit")),
+    main = admin || role === "Main cashier",
+    butcher = admin || role === "Butcher cashier",
+    grants = rights(u),
+    items = [];
+
+  function put(kind, r, title, category, action, extra = {}) {
+    const row = typeof r === "string" ? { date: r } : r || {};
+    const id = row.id ?? row.date;
+    items.push({
+      key: kind + ":" + id,
+      kind,
+      id,
+      date: row.date,
+      title,
+      category,
+      action: action || null,
+      actor: row.actor,
+      state: row.state || row.status,
+      ...extra,
+    });
+  }
+
+  for(const x of s.sales.filter(x=>x.special&&(admin||x.actor===user&&role===x.terminal+" cashier"))){
+    const r=x.special
+    put("special",x,"Special discount #"+x.id+" · "+x.terminal,"Discounts",admin&&r.status==="Pending"?"reviewSpecial":null,{
+      amount:r.amount,state:r.status,mine:x.actor===user,done:r.status!=="Pending",reviewer:r.reviewedBy,note:r.response,
+      details:[x.table,x.name,"Bill ETB "+x.total/100,"Paid ETB "+r.paid/100,r.reason].filter(Boolean).join(" · ")
+    })
+  }
+  if(admin)for(const p of s.products.filter(p=>p.reviewRecipe))put("recipe",p,"Review converted recipe · "+p.name,"Stock","products",{done:false,state:"Review"})
+  function request(
+    kind,
+    r,
+    title,
+    category,
+    action,
+    pending,
+    allowed,
+    extra = {},
+  ) {
+    const mine =
+      r.actor === user && (!r.requestRole || r.requestRole === role);
+    if (!allowed && !mine) return;
+    put(kind, r, title, category, pending && allowed ? action : null, {
+      mine,
+      done: !pending,
+      reviewer:
+        r.reviewedBy || r.approvedBy || r.reviewer || r.receiver || undefined,
+      note: r.reviewNote || r.response || undefined,
+      ...extra,
+    });
+  }
+
+  const definitions = [
+    ["order", s.orders || [], "Purchase order", "Purchasing", "approveOrder", "Draft", "order"],
+    ["budget", s.budgets || [], "Budget", "Finance", "approveBudget", "Draft", "budget"],
+    ["leave", s.leaves || [], "Leave", "Staff", "reviewLeave", "Requested", "leave"],
+    ["penalty", s.penalties || [], "Penalty", "Staff", "approvePenalty", "Draft", "penalty"],
+    ["journal", (s.journals || []).filter((j) => j.manual), "Journal", "Finance", "post", "Draft", "draft"],
+    ["payroll", s.payroll || [], "Payroll", "Staff", "release", "Draft", "payroll"],
+  ];
+  for (const [kind, list, title, category, action, state, create] of definitions) {
+    for (const r of list) {
+      const own = r.actor === user;
+      if (own && !can(create)) continue;
+      if (
+        !own &&
+        !can(action) &&
+        !(kind === "journal" && can("reject"))
+      )
+        continue;
+      const decision = kind === "journal" && !can("post") ? "reject" : action;
+      request(
+        kind,
+        r,
+        title +
+          " #" +
+          r.id +
+          " · " +
+          (r.name || r.memo || r.supplier || r.period || ""),
+        category,
+        decision,
+        r.state === state,
+        !own && can(decision),
+        {
+          amount: r.amount ?? r.net ?? r.total,
+          details: [
+            r.type,
+            r.year,
+            r.from,
+            r.to,
+            r.period,
+            r.reason,
+            r.memo,
+            r.lines
+              ?.map((l) =>
+                Array.isArray(l)
+                  ? l[0] + " " + l[1] / 100
+                  : (l.name || l.item) + " · " + l.qty / 1000,
+              )
+              .join(", "),
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        },
+      );
+    }
+  }
+
+  for (const r of s.requests || []) {
+    if (grants[r.store] === "none") continue;
+    const item = (s.stock || []).find((x) => x.id === r.item);
+    const allowed =
+      can("transfer") &&
+      grants[r.store] === "write" &&
+      (s.stock || []).some(
+        (i) =>
+          i.name === r.name &&
+          i.store !== r.store &&
+          grants[i.store] === "write" &&
+          i.unit === item?.unit,
+      );
+    request(
+      "supply",
+      r,
+      r.store + " · " + r.name + " · " + r.qty / 1000,
+      "Stock",
+      "transfer",
+      r.state === "Requested",
+      allowed,
+      { item: r.item, qty: r.qty },
+    );
+  }
+
+  for (const r of o.transfers || []) {
+    const v2 = r.version === 2;
+    const active = v2 ? r.status === "Pending" : ["Disputed", "In transit"].includes(r.status);
+    const mine =
+      r.actor === user && (!r.requestRole || r.requestRole === role);
+    const canReceive =
+      (admin || (role === "Main cashier" && can("receiveCash"))) && active;
+    const label = v2 ? r.status : r.status === "Received" ? "Accepted" : r.status;
+    const details = [r.note || r.reason, v2 ? null : "Older workflow"].filter(Boolean).join(" · ");
+    if (canReceive)
+      put("transfer", r, "Butcher → Main #" + r.id, "Cash", v2 ? "acceptTransfer" : "receive", {
+        mine,
+        done: false,
+        state: label,
+        amount: r.amount,
+        details,
+        receiver: r.decidedBy || r.receiver,
+        legacyTransfer: !v2,
+      });
+    else if (mine && v2 && r.status === "Pending")
+      put("transfer", r, "Butcher → Main #" + r.id, "Cash", "cancelTransfer", {
+        mine: true,
+        done: false,
+        state: label,
+        amount: r.amount,
+        details,
+        canCancelOnly: true,
+      });
+    else if (mine && active && !v2 && r.status === "Disputed" && role === "Butcher cashier")
+      put("transfer", r, "Butcher → Main #" + r.id, "Cash", "opDrawer", {
+        mine: true,
+        done: false,
+        state: label,
+        amount: r.amount,
+        details,
+        receiver: r.receiver,
+      });
+    else if (mine)
+      put("transfer", r, "Butcher → Main #" + r.id, "Cash", null, {
+        mine: true,
+        done: !active,
+        state: label,
+        amount: r.amount,
+        details: mine && v2 && r.status === "Pending" ? "Waiting for Main cashier" : details,
+        receiver: r.decidedBy || r.receiver,
+      });
+    else if (!active && (main || butcher || audit))
+      put("transfer", r, "Butcher → Main #" + r.id, "Cash", null, {
+        done: true,
+        state: label,
+        amount: r.amount,
+        details,
+        receiver: r.decidedBy || r.receiver,
+      });
+  }
+
+  for (const r of o.differences || []) {
+    const assigned =
+      admin ||
+      (role === r.counter + " cashier" &&
+        can(r.counter === "Main" ? "dayOps" : "dispatchCash"));
+    if (!assigned && !audit) continue;
+    request(
+      "recount",
+      r,
+      r.counter + " cash difference",
+      "Cash",
+      "recount",
+      !r.resolved,
+      !r.resolved && assigned,
+      {
+        amount: r.expected,
+        details: r.reason + " · Presented ETB " + r.amount / 100,
+        counter: r.counter,
+        state: r.resolved ? "Corrected" : "Recount",
+      },
+    );
+  }
+
+  for (const r of o.reports || []) {
+    if (grants[r.store] === "none") continue;
+    if (
+      !(
+        audit ||
+        (r.store === "Bar" && role === "Bar") ||
+        (r.store === "Butcher" && role === "Butcher cashier")
+      )
+    )
+      continue;
+    request(
+      "waste",
+      r,
+      r.store + " · " + r.name + " · " + r.diff / 1000 + " " + r.unit,
+      "Stock",
+      "review",
+      r.status === "Pending",
+      r.status === "Pending" &&
+        audit &&
+        can("approveStock") &&
+        grants[r.store] === "write" &&
+        r.actor !== user,
+      {
+        details: [r.reason, r.notes].filter(Boolean).join(" · "),
+        amount: r.diff
+          ? Math.round((Math.abs(r.diff) * (r.cost || 0)) / 1000)
+          : undefined,
+      },
+    );
+  }
+
+  if (audit)
+    for (const t of o.shifts || [])
+      if (t.unverified)
+        request(
+          "return",
+          { ...t, date: t.date, state: "Unverified" },
+          "Automatic return · " + t.name,
+          "Cash",
+          "resolve",
+          true,
+          can("dailyAudit"),
+          {
+            amount: t.actual,
+            details:
+              "Shift #" +
+              t.id +
+              " · Expected ETB " +
+              (t.expectedReturn || 0) / 100,
+          },
+        );
+
+  for (const x of s.sales || []) {
+    if (!(x.assumed && !x.corrected && x.state === "Settled")) continue;
+    const businessDate = x.managedDate || x.date;
+    const day = (o.days || []).find((d) => d.date === businessDate);
+    if (!day || !["Closed", "Review"].includes(day.status)) continue;
+    if ((day.checks || {})[x.terminal + " cash"]) continue;
+    request(
+      "correct",
+      {
+        ...x,
+        id: x.id,
+        date: businessDate,
+        state: "Assumed cash",
+      },
+      "Correct assumed cash #" + x.id,
+      "Cash",
+      "correct",
+      true,
+      audit && can("dailyAudit") && x.actor !== user,
+      {
+        amount: x.due,
+        details: (x.terminal || "") + " · " + (x.name || x.table || ""),
+      },
+    );
+  }
+
+  for (const d of o.days || []) {
+    const checks = d.checks || {};
+    if (d.status === "Open") {
+      if (main && can("dayOps"))
+        put("day", d, "Close business day", "Operations", "ops");
+      continue;
+    }
+    if (audit && can("approveStock"))
+      for (const store of ["Bar", "Butcher"]) {
+        if (grants[store] === "none") continue;
+        const done = checks[store];
+        put(
+          "stock" + store,
+          d,
+          store + " stock audit",
+          "Stock",
+          done ? null : "opStock",
+          {
+            date: d.date,
+            done: !!done,
+            state: done ? "Completed" : "Pending",
+            reviewer: done?.user,
+          },
+        );
+      }
+    if (
+      butcher &&
+      can("submitCount") &&
+      grants.Butcher === "write" &&
+      !checks.Butcher &&
+      d.snapshot?.some((i) => i.store === "Butcher") &&
+      (!d.count ||
+        (o.reports || []).some(
+          (x) =>
+            x.batch === d.count && ["Rejected", "Recount"].includes(x.status),
+        ))
+    )
+      put("count", d, "Butcher closing count", "Stock", "opStock");
+    if (!audit) continue;
+    if (d.assignment?.to === user)
+      put(
+        "custody",
+        d,
+        "Accept Auditor custody",
+        "Cash",
+        "takeCustody",
+        { amount: d.assignment.amount, done: false, state: "Pending" },
+      );
+    if (d.status === "Audited")
+      put("closed", d, "Financial audit confirmed", "Cash", null, {
+        done: true,
+        state: "Audited",
+        amount: d.hold,
+        reviewer: d.admin,
+      });
+    for (const [account, amount] of d.reserved || []) {
+      const counter = account === 1010 ? "Main" : "Butcher";
+      const receipt = checks[counter + " cash"];
+      if (receipt) {
+        put(
+          "receive" + counter,
+          d,
+          counter + " cashier receipt",
+          "Cash",
+          null,
+          {
+            counter,
+            amount: receipt.amount ?? amount,
+            done: true,
+            state: "Accepted",
+            reviewer: receipt.user,
+            mine: receipt.user === user,
+          },
+        );
+        continue;
+      }
+      if (
+        !["Closed", "Review"].includes(d.status) ||
+        d.assignment ||
+        (d.owner && d.owner !== user)
+      )
+        continue;
+      const problem = (o.differences || []).some(
+        (x) => x.date === d.date && x.counter === counter && !x.resolved,
+      );
+      const allowed =
+        !problem &&
+        can("dailyAudit") &&
+        (!d.owner || d.owner === user);
+      put(
+        "receive" + counter,
+        d,
+        counter + " cashier receipt",
+        "Cash",
+        allowed ? "cash" : null,
+        {
+          counter,
+          amount,
+          done: false,
+          state: problem ? "Recount pending" : "Pending",
+        },
+      );
+    }
+    if (
+      ["Closed", "Review"].includes(d.status) &&
+      !d.assignment &&
+      (!d.owner || d.owner === user)
+    ) {
+      const mealReview=s.sales.some(x=>x.mealInfo&&x.date===d.date&&x.state!=="Cancelled")
+      const ready = ["Sales", "Bank", "Waiters", "Main cash", "Butcher cash",...(mealReview?["Employee allowances"]:[])].every(
+        (k) => checks[k],
+      );
+      const allowed =
+        ready && can("handover") && (!d.owner || d.owner === user);
+      put(
+        "finance",
+        d,
+        ready ? "Submit revenue handover" : mealReview&&!checks["Employee allowances"]?"Review employee allowances":"Financial review",
+        "Cash",
+        allowed ? "submit" : "opAudit",
+        {
+          amount: d.hold,
+          done: false,
+          state: ready ? "Ready" : "Pending",
+        },
+      );
+    }
+  }
+
+  if (audit) {
+    for (const e of o.late || [])
+      if (!e.resolved)
+        put(
+          "late",
+          { ...e, date: e.original.date },
+          "Late offline voucher · " + e.original.date,
+          "Cash",
+          "opAudit",
+          {
+            done: false,
+            state: "Review",
+            details: (e.original.action || "") + " · " + (e.original.key || ""),
+          },
+        );
+    for (const d of new Set([
+      ...(s.closed || []),
+      ...(s.sales || []).map((x) => x.date),
+    ])) {
+      if (d >= today || (o.days || []).some((x) => x.date === d)) continue;
+      const a = (o.archives || []).find((x) => x.date === d);
+      if (a?.status === "Audited") continue;
+      if (
+        a?.status === "Submitted"
+          ? admin && a.submittedBy !== user
+          : !a?.owner || a.owner === user
+      )
+        put(
+          "archive",
+          { date: d, state: a?.status || "Unaudited", owner: a?.owner },
+          "Historical financial review · " + d,
+          "Cash",
+          "opAudit",
+          { mine: a?.owner === user, done: false, date: d },
+        );
+    }
+  }
+
+  for (const h of o.handovers || []) {
+    const pending = ["Submitted", "Disputed"].includes(h.status);
+    const mine =
+      h.actor === user && (!h.requestRole || h.requestRole === role);
+    const canConfirm =
+      h.status === "Submitted" &&
+      admin &&
+      h.actor !== user &&
+      (h.parts || []).every((p) => p.bank || p.admin === user);
+    const canResubmit =
+      h.status === "Disputed" && !admin && h.actor === user && can("handover");
+    const reviewDispute =
+      h.status === "Disputed" && (admin || audit);
+    const allowed = canConfirm || canResubmit || reviewDispute;
+    if (!allowed && !mine) continue;
+    const action = canConfirm
+      ? "confirm"
+      : canResubmit
+        ? "submit"
+        : reviewDispute
+          ? "opAudit"
+          : null;
+    put(
+      "handover",
+      h,
+      h.status === "Disputed"
+        ? "Disputed revenue handover"
+        : "Revenue handover",
+      "Cash",
+      action,
+      {
+        mine,
+        done: !pending,
+        state: h.status,
+        amount: h.amount,
+        details: h.reason || h.notes,
+        reviewer: h.receiver,
+      },
+    );
+  }
+
+  const routine = (kind, title, rows, action) => {
+    if (rows.length)
+      put(kind, { date: today }, title + " · " + rows.length, "Routine", action);
+  };
+  if (can("settle"))
+    routine(
+      "payments",
+      "Pending payments",
+      (s.sales || []).filter(
+        (x) =>
+          x.state === "Pending" &&
+          (!role.endsWith("cashier") ||
+            role === x.terminal + " cashier"),
+      ),
+      "sales",
+    );
+  if (can("ticket"))
+    routine(
+      "tickets",
+      "Station tickets",
+      (s.tickets || []).filter(
+        (x) =>
+          require("./tickets").tracked(s.settings,x) && !["Handed over", "Cancelled"].includes(x.state) &&
+          (role !== "Bar" || x.station === "Bar") &&
+          (role !== "Chef" || x.station === "Kitchen"),
+      ),
+      "tickets",
+    );
+  if (can("receiveOrder"))
+    routine(
+      "deliveries",
+      "Orders awaiting delivery",
+      (s.orders || []).filter((x) =>
+        ["Approved", "Partially received"].includes(x.state),
+      ),
+      "orders",
+    );
+
+  const alerts = (o.alerts || [])
+    .filter(
+      (a) =>
+        a.who?.includes(role) ||
+        (a.person === user && (!a.forRole || a.forRole === role)),
+    )
+    .map(({ id, text, date, read }) => ({
+      id,
+      text,
+      date,
+      read:
+        Array.isArray(read) &&
+        (read.includes(user) || read.includes(user + "|" + role)),
+    }));
+  items.sort(
+    (a, b) =>
+      Number(b.category === "Cash") - Number(a.category === "Cash") ||
+      String(a.date || "").localeCompare(String(b.date || "")),
+  );
+  return { items, alerts };
+}
+module.exports = { project };

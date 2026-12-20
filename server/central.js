@@ -1,0 +1,273 @@
+function saleFields(p) {
+  if (!p) return null;
+  const {
+    id,
+    name,
+    price,
+    terminal,
+    station,
+    recipe,
+    active,
+    unit = "piece",
+  } = p;
+  return { id, name, price, terminal, station, recipe, active, unit,age:p.age,taxExempt:p.taxExempt,isService:p.isService };
+}
+// Private storage adapter launched and supervised by the Elixir backend.
+const { create, matches, accessOf } = require("./ledger");
+const menu = require("./menu");
+const store = create(process.env.SG_DB || "data/company.sqlite");
+async function fetchSiteInfo(rawUrl) {
+  const base = menu.normalizeSiteUrl(rawUrl);
+  if (!base) throw Error("Enter the website address first");
+  let response;
+  try {
+    response = await fetch(base + "/api/site-info", {
+      headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(6000),
+    });
+  } catch {
+    throw Error("Cannot reach the website at " + base + ". Start it or check the address.");
+  }
+  if (!response.ok) throw Error("The website answered with status " + response.status);
+  const body = await response.json().catch(() => null);
+  if (!body || typeof body.siteUrl !== "string") throw Error("That address is not the Sheger Gebeta website");
+  const siteUrl = menu.normalizeSiteUrl(body.siteUrl);
+  if (!siteUrl) throw Error("The website did not return a valid frontend address");
+  return {
+    siteUrl,
+    menuPath: typeof body.menuPath === "string" ? body.menuPath : "/menu",
+    checkedAt: new Date().toISOString(),
+  };
+}
+if (!process.env.SG_TEST_ROOT && !process.env.SG_DB && (!process.env.SG_PORT || process.env.SG_PORT === "4488")) {
+  if(require("node:fs").existsSync("data/wifi-server.json")) require("./wifi")();
+  else require("./usb-link")();
+}
+let pending = Buffer.alloc(0);
+async function dispatch({ op, user, command: c, version, platform, role }) {
+  let state = store.load();
+  c ||= {};
+  if (op === "publicMenu") return store.publicMenu(c.table || "");
+  if (op === "publicMedia") return store.publicMedia(c.hash || "");
+  if (op === "configured") return { setup: !state };
+  if (op === "attendanceAgent") return store.agent(c);
+  if (op === "setup") store.setup(user, c.password, !!process.env.SG_TEST_ROOT&&c.demo);
+  let u = store.load()?.users.find((x) => x.user === user && x.active);
+  if (!u || ((op === "login" || op === "setup") && !matches(u, c.password)))
+    throw Error("Check username or password");
+  const roleOptions=(u.roles||[u.role]).filter(r=>platform==="android"?!r.endsWith("cashier"):r!=="Bar");
+  if(!roleOptions.length) throw Error(platform==="android"?"Cashiers must sign in at a Windows terminal":"Bar accounts use Android only");
+  role=op==="switchRole"||op==="login"?c.role||roleOptions[0]:role||roleOptions[0];
+  if(!roleOptions.includes(role))throw Error("Role access revoked");
+  u={...u,role,roles:[role]};
+  if (op === "menuAssetPut") return store.menuAssetPut(user, role, c);
+  if (op === "menuAssetGet") return store.menuAssetGet(user, role, c);
+  if (op === "siteInfo") {
+    if (role !== "Admin") throw Error("Admin access required");
+    return fetchSiteInfo(c.url);
+  }
+  const today=require("./ledger").day();
+  if(["command","push"].includes(op)&&(c.action==="proof"||c.action==="settle"&&state.proofs?.some(p=>p.id===+c.proof&&p.state==="Simulated")))throw Error("Use a verified transfer");
+  if(op==="ptEvidence"){
+    const access=accessOf(state,role);
+    if(!(role==="Admin"||access.views.includes("ptcosts")||access.actions.includes("ptCost")||access.actions.includes("ptReverse")))throw Error("Permission denied");
+    return require("./pt").evidence(state,c.record,c.id,c.fileId);
+  }
+  if(op==="invoiceEvidence"){
+    const a=state.ops.invoiceReviews?.[c.date];
+    if(!(role==="Admin"||role==="Auditor"&&accessOf(state,role).actions.includes("dailyAudit")&&!state.ops.archives?.some(a=>a.date===c.date&&a.status==="Audited")&&!state.ops.days.some(a=>a.date===c.date&&require("./daily").complete(a)))||!a?.history.some(h=>h.hash===c.hash)||!/^[0-9a-f]{64}$/.test(c.hash))throw Error("No authorized invoice evidence");
+    return {pdf:state.ops.invoiceFiles[c.hash]};
+  }
+  if (["printers","printReceipt","printTest","parse"].includes(op)) {
+    if(role!=="Admin")throw Error("Admin access required");
+    if(op==="parse")return require("../desktop/parse")(c);
+    const printer=require("../desktop/printer");
+    if(op==="printers")return printer.list();
+    if(op==="printTest")return printer.printTest(c);
+    const sale=state.sales.find(x=>x.id===c.sale?.id);
+    if(!sale)throw Error("Saved receipt required");
+    return printer.printReceipt({sale,template:state.template,printer:c.printer,options:c.options});
+  }
+  if(op==="payproof"||op==="command"&&(c.action==="matchSpecial"||c.action==="employeeSale"||c.action==="collect"||c.action==="operations"&&c.op==="correct")&&c.provider){
+    const access=accessOf(state,role).actions;
+    if(!access.includes("fetchProof")&&!access.includes("dailyAudit"))throw Error("Permission denied");
+    if(op==="payproof")return require("./proofs").list(state.payproof,c,state.proofs);
+    if(!access.includes("settle")&&!(c.op==="correct"&&access.includes("dailyAudit")))throw Error("Permission denied");
+    const proof=await require("./proofs").lookup(state.payproof,c.provider);
+    if(String(proof.receiverId||"")!==String(c.receiverId||"")||proof.ref!==c.transferReference||proof.bank!==c.transferBank)throw Error("Transfer details changed. Refresh PayProof.");
+    store.run(user,c,false,proof,role);
+  }else if (op === "command") {
+    // Legacy interactive clients must pass the same rate and amount checks.
+    // Reviewed receipt imports have their own totals and a validated extraction.
+    if (c.action === "purchase" && !c.extractionId) c.pricingVersion = 1;
+    if(c.action==="collect"&&c.grouped){
+      if(c.provider||!Array.isArray(c.transfers)||c.transfers.length>30||!accessOf(state,role).actions.includes("settle"))throw Error("Choose up to 30 verified transfers");
+      if(c.transfers.length&&!accessOf(state,role).actions.includes("fetchProof"))throw Error("Permission denied");
+      const payments=[];for(let i=0;i<c.transfers.length;i+=4)payments.push(...await Promise.all(c.transfers.slice(i,i+4).map(t=>require("./proofs").lookup(state.payproof,t.provider))));
+      store.run(user,c,false,payments,role);return {...store.view(user,role),roleOptions};
+    }
+    if(c.action==="operations"&&c.op==="invoiceUpload"){
+      if(role!=="Auditor"||!accessOf(state,role).actions.includes("dailyAudit"))throw Error("Auditor required");
+      store.run(user,c,false,require("../desktop/parse")({base64:c.pdf}),role);
+      return {...store.view(user,role),roleOptions};
+    }
+    if(c.action==="settle"&&c.proof)throw Error("Use Payments to verify the transfer before connecting it");
+    if (c.action === "fetchProof") {
+      if (!accessOf(state, u.role).actions.includes("fetchProof"))
+        throw Error("Permission denied");
+      const proof = await require("./proofs").lookup(
+        state.payproof,
+        c.provider,
+      );
+      store.run(user, c, false, proof,role);
+    } else if (c.action === "extractReceipt") {
+      if (!accessOf(state, u.role).actions.includes("extractReceipt"))
+        throw Error("Permission denied");
+      if (!state.gemini) throw Error("Configure the receipt reader in Settings first");
+      const extracted = await require("./ocr").extract(state.gemini, c.image, c.mime || "image/jpeg");
+      store.run(user, c, false, null, role, extracted);
+    } else store.run(user,c,false,null,role);
+  }
+  if (op === "push") {
+    if (
+      !u.role.endsWith("cashier") ||
+      !["sale", "settle", "collect", "count", "waste"].includes(c.action)
+    )
+      throw Error("Invalid terminal command");
+    if(state.ops.days.length&&c.date&& (c.action==="sale"&&c.shift&&!state.ops.shifts.some(t=>t.id===c.shift&&!t.end&&t.waiter===+c.waiter)||c.date<today||state.ops.days.some(x=>x.date===c.date&&x.status!=="Open"))){
+      store.run(user,{action:"operations",op:"late",key:c.key,version:state.version,date:today,original:c},false,null,role);
+      return {review:true}
+    }
+    if (c.action === "sale") {
+      let previous = state.sales.find((x) => x.eventKey === c.key);
+      if (!previous) {
+        // A queued receipt was already paid and printed at the terminal price.
+        // Validate that every quoted product exists and has a sensible snapshot;
+        // the ledger records any difference from the current catalog for review.
+        if (
+          !Array.isArray(c.catalog) ||
+          c.catalog.length !== c.cart.length ||
+          !c.catalog.every(
+            (p) =>
+              p &&
+              state.products.some((row) => row.id === p.id) &&
+              Number.isSafeInteger(p.price) &&
+              p.price > 0,
+          )
+        )
+          throw Error("Offline receipt has an invalid catalog snapshot");
+      }
+    }
+    if(c.action==="collect"){
+      if(c.provider||c.close&&c.visit||!Array.isArray(c.saleKeys))throw Error("Shared close or bank payment requires connection");
+      c.ids=c.saleKeys.map(key=>{const row=state.sales.find(x=>x.eventKey===key);if(!row||!key)throw Error("Synchronize vouchers first");return row.id});
+    }
+    if (c.action === "settle") {
+      if(c.proof)throw Error("Use Payments to verify the transfer before connecting it");
+      let original = state.sales.find((x) => x.eventKey === c.saleKey);
+      if (!original) throw Error("Waiting for original sale");
+      c.id = original.id;
+    }
+    store.run(user, { ...c, version: store.load().version },false,null,role);
+  }
+  if (op === "version") return { version: state.version, day:today };
+  if (op === "replica") {
+    if (!u.role.endsWith("cashier"))
+      throw Error("Only cashier accounts can provision terminals");
+    const r = store.load(),
+      terminal = u.role.split(" ")[0];
+    r.mealReplica=require("./meals").project(r,today,role);
+    r.opsReplica=require("./operations").view(r,u,accessOf(r,role))||{days:r.ops.days.map(({date,status})=>({date,status})),shifts:[]};
+    r.inboxReplica=require("./inbox").project(r,u,accessOf(r,role),today);
+    delete r.ops;
+    r.proofEnabled = !!r.payproof;
+    delete r.payproof;
+    r.demo=false;r.proofs=r.proofs.map(p=>p.state==="Simulated"?{id:p.id,state:"Simulated"}:p);r.imports = [];delete r.paymentGroups;
+    r.suppliers = [];
+    r.orders = [];
+    r.bankAccounts = [];
+    r.bankLines = [];
+    r.budgets = [];
+    r.leaves = [];
+    r.penalties = [];
+    r.supplierReturns = [];
+    r.extractions = [];
+    delete r.gemini;
+    r.loans = [];
+    r.counts = [];
+    r.users = [u];
+    r.roles = { [u.role]: r.roles[u.role] };
+    r.syncedAt=new Date().toISOString();
+    const grants=require("./inventory").rights(u);
+    r.moves=r.moves.filter(m=>["read","write"].includes(grants[m.store]));
+    r.access = { [u.role]: accessOf(r, u.role) };
+    r.people = r.people.map(
+      ({ id, name, role, active, cash, meal, mealRates, code }) => ({code,
+        id,
+        name,
+        role,
+        active,
+        cash,
+        meal,
+        mealRates,
+      }),
+    );
+    r.products = r.products.filter((x) => x.terminal === terminal);
+    r.units = r.units || [];
+    r.packTrees = r.packTrees || [];
+    r.deliveryApps = r.deliveryApps || [];
+    r.batches = (r.batches || []).filter((b) => r.stock.some((i) => i.id === b.itemId));
+    // Only the private Windows ledger needs offline ingredient reserves.
+    const required=new Set(r.products.flatMap(p=>p.recipe.map(([id])=>id)));
+    r.stock=r.stock.filter(i=>required.has(i.id)||["read","write"].includes(grants[i.store])).map(i=>{
+      if(!["read","write"].includes(grants[i.store]))return {id:i.id,store:i.store,name:"Recipe ingredient",q:i.q,cost:0,unit:"unit"};
+      return grants.cost||grants.value?i:{...i,cost:0};
+    });
+    r.orders=[];
+    r.sharedVisits=require("./collections").project({...r,sales:r.sales.filter(x=>x.terminal!==terminal)});
+    r.cashEvents=[];r.openings=[];r.cashClosings=[];
+    r.saleHighWater=r.sales.at(-1)?.id||0;
+    r.sales = r.sales.filter((x) => x.terminal === terminal && (x.date===today||x.state==="Pending"));
+    r.tickets = [];
+    r.returns = r.returns.filter((x) => r.sales.some((y) => y.id === x.sale));
+    for (let k of [
+      "audit",
+      "attendance",
+      "attendanceConfig",
+      "attendanceMappings",
+      "attendanceGroups",
+      "attendanceShifts",
+      "attendanceAssignments",
+      "attendancePolicies",
+      "attendanceCorrections",
+      "attendanceHolidays",
+      "attendancePunches",
+      "attendanceDays",
+      "payroll",
+      "purchases",
+      "funds",
+      "requests",
+      "journals",
+    ])
+      r[k] = k === "attendanceConfig" || k.startsWith("attendance") && k !== "attendance" ? undefined : [];
+    return r;
+  }
+  return {...store.view(user,role,op==="inventory"?c:{}),roleOptions};
+}
+process.stdin.on("data", async (buf) => {
+  pending = Buffer.concat([pending, buf]);
+  while (pending.length >= 4 && pending.length >= 4 + pending.readUInt32BE()) {
+    let end = 4 + pending.readUInt32BE(),
+      result;
+    try {
+      result = await dispatch(JSON.parse(pending.subarray(4, end)));
+    } catch (e) {
+      result = { error: e.message };
+    }
+    pending = pending.subarray(end);
+    let data = Buffer.from(JSON.stringify(result)),
+      header = Buffer.alloc(4);
+    header.writeUInt32BE(data.length);
+    process.stdout.write(Buffer.concat([header, data]));
+  }
+});

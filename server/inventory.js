@@ -1,0 +1,238 @@
+const fifo = require("./fifo");
+const locations = ["Store", "Bar", "Kitchen", "Butcher"];
+const none = () => Object.fromEntries(locations.map((l) => [l, "none"]));
+function rights(user) {
+  return user.role === "Admin"
+    ? {
+        ...Object.fromEntries(locations.map((l) => [l, "write"])),
+        cost: true,
+        value: true,
+      }
+    : { ...none(), ...user.inventory };
+}
+function migrate(s, accessOf) {
+  if (s.inventoryVersion) return;
+  for (const user of s.users) {
+    const a = accessOf(s, user.role);
+    const canWrite = a.actions.some((x) =>
+      [
+        "stock",
+        "pack",
+        "transfer",
+        "waste",
+        "count",
+        "purchase",
+        "receiveOrder",
+        "supplierReturn",
+        "cancelPurchase",
+      ].includes(x),
+    );
+    const read =
+      canWrite ||
+      a.views.some((x) =>
+        ["stock", "request", "purchases", "close"].includes(x),
+      ) ||
+      a.actions.some((x) => ["request", "asset", "order"].includes(x));
+    user.inventory = none();
+    if (read && user.role !== "Admin") {
+      for (const loc of locations) {
+        if (
+          (user.role === "Bar" && loc !== "Bar") ||
+          (user.role === "Butcher cashier" && loc !== "Butcher")
+        )
+          continue;
+        user.inventory[loc] = canWrite ? "write" : "read";
+      }
+      user.inventory.cost = user.inventory.value =
+        a.views.includes("stock") && user.role !== "Butcher cashier";
+    }
+  }
+  const lines = new Map();
+  for (const i of s.stock) {
+    const key = JSON.stringify([i.name, i.store, i.unit]);
+    lines.set(key, lines.has(key) ? undefined : i.id);
+  }
+  for (const m of s.moves)
+    m.stockId ??= lines.get(JSON.stringify([m.item, m.store, m.unit]));
+  s.inventoryVersion = 1;
+}
+const typeOf = (action, n) =>
+  ({
+    purchase: "Purchase",
+    receiveOrder: "Purchase",
+    cancelPurchase: "Purchase reversal",
+    sale: "Sale",
+    cancelSale: "Cancelled sale",
+    transfer: n > 0 ? "Transfer in" : "Transfer out",
+    waste: "Waste",
+    count: "Count adjustment",
+    return: "Customer return",
+    refund: "Customer return",
+    supplierReturn: "Supplier return",
+  })[action] || "Unclassified";
+function menu(s, visible, role) {
+  const byId = new Map(s.stock.map((i) => [i.id, i]));
+  return s.products
+    .filter(
+      (p) =>
+        p.active !== false &&
+        !p.isService &&
+        (!role.endsWith("cashier") || p.terminal === role.split(" ")[0]),
+    )
+    .map((p) => {
+      const base = {
+        id: p.id,
+        name: p.name,
+        terminal: p.terminal,
+        unit: p.unit || "portion",
+      };
+      const need = new Map();
+      for (const [id, n] of p.recipe || [])
+        need.set(id, (need.get(id) || 0) + n);
+      if (!need.size || [...need].some(([id, n]) => !byId.has(id) || !(n > 0)))
+        return { ...base, status: "Recipe incomplete" };
+      if ([...need.keys()].some((id) => !visible.has(id)))
+        return { ...base, status: "Restricted" };
+      const ingredients = [...need]
+        .map(([id, required]) => {
+          const { name, q, unit, store } = byId.get(id);
+          return {
+            name,
+            q,
+            unit,
+            store,
+            required,
+            possible: Math.floor(q / required),
+          };
+        })
+        .sort((a, b) => a.possible - b.possible);
+      const portions = ingredients[0].possible;
+      return {
+        ...base,
+        ingredients,
+        portions,
+        limit: ingredients[0].name,
+        status: !portions ? "Unavailable" : portions <= 5 ? "Low" : "Available",
+      };
+    });
+}
+function query(s, u, day, params = {}) {
+  const access = rights(u),
+    stores = locations.filter((l) => ["read", "write"].includes(access[l]));
+  const stock = s.stock
+    .filter((i) => stores.includes(i.store))
+    .map(({ cost, batches, ...i }) => {
+      const minimum = i.minimum ?? 5000;
+      return {
+        ...i,
+        minimum,
+        status:
+          i.q <= 0 ? "Out of stock" : i.q <= minimum ? "Low" : "Available",
+        ...(access.cost ? { cost, ...fifo.project(s, { ...i, cost }, true) } : {}),
+        ...(access.value
+          ? { value: i.batchValue ?? Math.round((i.q * cost) / 1000) }
+          : {}),
+      };
+    });
+  const visible = new Set(stock.map((i) => i.id));
+  const lines = stock.filter(
+    (i) =>
+      (!params.store || params.store === i.store) &&
+      (!params.item || (params.item === i.name && params.unit === i.unit)),
+  );
+  const balances = new Map(
+    lines.map((i) => [
+      i.id,
+      {
+        stockId: i.id,
+        item: i.name,
+        store: i.store,
+        unit: i.unit,
+        opening: i.q,
+        closing: i.q,
+        in: 0,
+        out: 0,
+      },
+    ]),
+  );
+  const from = params.from || "",
+    to = params.to || day;
+  if (
+    from > to ||
+    [from, to].some(
+      (d) =>
+        d &&
+        (!/^\d{4}-\d\d-\d\d$/.test(d) ||
+          !Number.isFinite(Date.parse(d)) ||
+          !new Date(d).toISOString().startsWith(d)),
+    )
+  )
+    throw Error("Check date range");
+  const today = { in: Object.create(null), out: Object.create(null) },
+    actors = new Set(),
+    types = new Set(),
+    events = [];
+  for (const m of s.moves) {
+    if (!stores.includes(m.store)) continue;
+    if (m.date === day) {
+      const total = today[m.qty > 0 ? "in" : "out"];
+      total[m.unit] = (total[m.unit] || 0) + Math.abs(m.qty);
+    }
+    if (
+      !balances.has(m.stockId) &&
+      (m.stockId || params.item || (params.store && params.store !== m.store))
+    )
+      continue;
+    const type = m.type || "Unclassified";
+    actors.add(m.actor);
+    types.add(type);
+    const b = balances.get(m.stockId);
+    if (b && m.date >= from) b.opening -= m.qty;
+    if (m.date > to) {
+      if (b) b.closing -= m.qty;
+      continue;
+    }
+    if (m.date < from) continue;
+    if (b) b[m.qty > 0 ? "in" : "out"] += Math.abs(m.qty);
+    events.push({ ...m, type });
+  }
+  // Business-date balances include all actors and types, even when a filter hides rows.
+  events.sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id);
+  const offset = Math.max(0, Math.floor(+params.offset || 0)),
+    moves = [];
+  let count = 0;
+  for (const m of events) {
+    const b = balances.get(m.stockId);
+    if (b) {
+      m.balance = b.cursor ?? b.closing;
+      b.cursor = m.balance - m.qty;
+      m.previous = b.cursor;
+    }
+    if (
+      (params.actor && params.actor !== m.actor) ||
+      (params.type && params.type !== m.type)
+    )
+      continue;
+    if (count++ >= offset && moves.length < 50) moves.push(m);
+  }
+  for (const b of balances.values()) delete b.cursor;
+  return {
+    access,
+    stores,
+    stock,
+    today,
+    menu: menu(s, visible, u.role),
+    history: {
+      moves,
+      offset,
+      count,
+      actors: [...actors],
+      types: [...types],
+      balances: [...balances.values()].filter(
+        (b) => params.item || b.in || b.out,
+      ),
+    },
+    syncedAt: s.syncedAt || new Date().toISOString(),
+  };
+}
+module.exports = { locations, rights, none, migrate, query, typeOf };

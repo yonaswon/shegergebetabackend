@@ -1,0 +1,38 @@
+limit_req_zone $binary_remote_addr zone=sheger_rpc:2m rate=20r/s;
+server {
+    listen 80;
+    server_name shgergebeta.duckdns.org;
+    location ^~ /.well-known/acme-challenge/ { root /var/www/shegergebeta; }
+    location / { return 308 https://shgergebeta.duckdns.org$request_uri; }
+}
+server {
+    listen 443 ssl;
+    server_name shgergebeta.duckdns.org;
+    ssl_certificate /etc/letsencrypt/live/shgergebeta.duckdns.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/shgergebeta.duckdns.org/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    client_max_body_size 15m;
+    access_log off;
+    error_log /var/log/nginx/shegergebeta-error.log warn;
+    add_header X-Content-Type-Options nosniff always;
+    proxy_http_version 1.1;
+    proxy_read_timeout 75s;
+    proxy_connect_timeout 5s;
+    location = / { return 302 /public/menu; }
+    location = /rpc {
+        limit_req zone=sheger_rpc burst=80 nodelay;
+        limit_req_status 429;
+        add_header Cache-Control "no-store" always;
+        proxy_pass http://127.0.0.1:4498;
+    }
+    location = /events {
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+        proxy_pass http://127.0.0.1:4498;
+    }
+    location /public/ {
+        proxy_pass http://127.0.0.1:4498;
+    }
+    location / { return 404; }
+}

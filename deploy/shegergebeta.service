@@ -1,0 +1,34 @@
+[Unit]
+Description=Sheger Gebeta API and live updates
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=6
+
+[Service]
+Type=simple
+User=sheger
+Group=sheger
+WorkingDirectory=/opt/shegergebeta/current
+Environment=PATH=/opt/shegergebeta/runtime/node/bin:/opt/shegergebeta/runtime/otp/bin:/opt/shegergebeta/runtime/elixir/bin:/opt/shegergebeta/runtime/python/bin:/usr/bin:/bin
+Environment=SG_DB=/var/lib/shegergebeta/company.sqlite
+Environment=SG_KEY=/var/lib/shegergebeta/bridge.key
+Environment=SG_PORT=4498
+Environment=NODE_ENV=production
+Environment="ERL_FLAGS=+S 2:2"
+Environment=HOME=/var/lib/shegergebeta
+Environment=LANG=C.UTF-8
+Environment=TZ=Africa/Addis_Ababa
+EnvironmentFile=-/etc/shegergebeta/environment
+ExecStart=/opt/shegergebeta/runtime/elixir/bin/elixir server/gebeta.exs
+Restart=on-failure
+RestartSec=3
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/shegergebeta
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target
