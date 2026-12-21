@@ -1,5 +1,50 @@
 const quote = require("../desktop/ui/mealCalc");
+function migrateEligibility(s, plan) {
+  if (plan.eligibilityVersion === 2) return;
+  const flagged = (s.products || [])
+    .filter((p) => p.alcohol)
+    .map((p) => p.id);
+  if (plan.type === "daily") {
+    if (plan.legacy) {
+      const products = {};
+      for (const [id, rate] of Object.entries(plan.legacy))
+        products[id] = +rate || 0;
+      for (const id of flagged) products[id] = 0;
+      plan.products = products;
+      plan.categories = {};
+      plan.legacy = null;
+    } else {
+      const categories = {};
+      for (const c of s.categories || []) categories[c.id] = null;
+      const products = {};
+      for (const p of s.products || []) {
+        if (p.alcohol) products[p.id] = 0;
+        else if (!p.isService && !Object.hasOwn(categories, p.categoryId))
+          products[p.id] = null;
+      }
+      plan.products = products;
+      plan.categories = categories;
+      plan.legacy = null;
+    }
+  } else {
+    const products = { ...(plan.products || {}) };
+    for (const id of flagged) products[id] = 0;
+    plan.products = products;
+    plan.categories = { ...(plan.categories || {}) };
+    plan.legacy = null;
+  }
+  plan.eligibilityVersion = 2;
+}
 function init(s) {
+  for (const p of s.products || []) {
+    if(!s.productRulesVersion) p.alcohol ??=
+      !!p.age || /\b(beer|wine|whisky|whiskey|vodka|rum|gin)\b/i.test(p.name);
+    if (p.terminal === "Butcher" && p.unit === "kg") {
+      p.unit = "piece";
+      p.defaultQty = 1;
+      p.reviewRecipe = true;
+    }
+  }
   if (!s.allowancePlans) {
     s.allowancePlans = [];
     s.employeeAllowanceAssignments = [];
@@ -38,15 +83,7 @@ function init(s) {
       });
     }
   }
-  for (const p of s.products) {
-    p.alcohol ??=
-      !!p.age || /\b(beer|wine|whisky|whiskey|vodka|rum|gin)\b/i.test(p.name);
-    if (p.terminal === "Butcher" && p.unit === "kg") {
-      p.unit = "piece";
-      p.defaultQty = 1;
-      p.reviewRecipe = true;
-    }
-  }
+  for (const plan of s.allowancePlans) migrateEligibility(s, plan);
 }
 function account(s, p, date) {
   const assignment = s.employeeAllowanceAssignments.findLast(
@@ -184,21 +221,25 @@ function configure({ s, c, d, add, money, find, check, notify }) {
     percent: single ? rate(c.percent) : 100,
     products: {},
     categories: {},
-    legacy: single ? null : old?.legacy || null,
+    legacy: null,
+    eligibilityVersion: 2,
   };
-  if (single) {
-    for (const k of ["products", "categories"])
-      for (const [id, v] of Object.entries(c[k] || {})) {
-        const item = find(s[k], id);
-        fields[k][item.id] = v === "" ? null : rate(v);
-      }
-    check(
-      Object.keys(fields.products).length +
-        Object.keys(fields.categories).length,
-      "Choose eligible products or categories",
-    );
-  }
+  for (const k of ["products", "categories"])
+    for (const [id, v] of Object.entries(c[k] || {})) {
+      const item = find(s[k], id);
+      fields[k][item.id] =
+        v === "" || v === null || v === undefined ? null : rate(v);
+    }
+  check(
+    Object.keys(fields.products).length +
+      Object.keys(fields.categories).length,
+    "Choose eligible products or categories",
+  );
   const plan = old ? Object.assign(old, fields) : add(s.allowancePlans, fields);
+  if (old) {
+    delete plan.legacyAll;
+    delete plan.excludedProducts;
+  }
   add(s.allowancePlanVersions, {
     planId: plan.id,
     time,

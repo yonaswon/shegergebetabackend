@@ -77,7 +77,7 @@ function menu(s, visible, role) {
       (p) =>
         p.active !== false &&
         !p.isService &&
-        (!role.endsWith("cashier") || p.terminal === role.split(" ")[0]),
+        (!role.endsWith("cashier") || p.terminal==="Both" || p.terminal === role.split(" ")[0]),
     )
     .map((p) => {
       const base = {

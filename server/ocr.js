@@ -101,16 +101,90 @@ function normalizeExtraction(raw) {
     needsReview: true,
   };
 }
+function parseJsonText(text) {
+  const cleaned = String(text || "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  if (!cleaned) throw Error("Receipt reader returned no content");
+  try {
+    return normalizeExtraction(JSON.parse(cleaned));
+  } catch (e) {
+    if (e && /did not return|no content/i.test(e.message)) throw e;
+    const start = cleaned.indexOf("{");
+    const end = cleaned.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      try {
+        return normalizeExtraction(JSON.parse(cleaned.slice(start, end + 1)));
+      } catch {}
+    }
+    throw Error("Receipt reader returned invalid JSON");
+  }
+}
 function parseModelText(body) {
   const text = body?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
   if (!text) throw Error("Receipt reader returned no content");
-  let parsed;
-  try {
-    parsed = JSON.parse(text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, ""));
-  } catch {
-    throw Error("Receipt reader returned invalid JSON");
+  return parseJsonText(text);
+}
+function parseOpenRouterText(body) {
+  const content = body?.choices?.[0]?.message?.content;
+  const text =
+    typeof content === "string"
+      ? content
+      : Array.isArray(content)
+        ? content.map((part) => (typeof part === "string" ? part : part?.text || "")).join("")
+        : "";
+  if (!text) {
+    const reason = body?.error?.message || body?.error || "";
+    throw Error("Receipt reader returned no content" + (reason ? ": " + String(reason).slice(0, 160) : ""));
   }
-  return normalizeExtraction(parsed);
+  return parseJsonText(text);
+}
+const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
+const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/";
+const DEFAULT_MODELS = {
+  gemini: "gemini-2.5-flash-lite",
+  openrouter: "google/gemini-2.5-flash-lite",
+};
+function providerOf(config) {
+  return config?.provider === "openrouter" ? "openrouter" : "gemini";
+}
+function modelOf(config) {
+  const provider = config?.provider === "openrouter" ? "openrouter" : "gemini";
+  const model = String(config?.model || DEFAULT_MODELS[provider]).trim();
+  if (provider !== "openrouter") return model;
+  return model.includes("/") ? model : /^gemini/i.test(model) ? "google/" + model : model;
+}
+/**
+ * Old clients (and earlier saved settings) could store an OpenRouter key while
+ * the provider still said Gemini. The key/secret itself is the source of truth.
+ */
+function effectiveConfig(config, token) {
+  let provider = providerOf(config);
+  if (/^sk-or-/.test(token)) provider = "openrouter";
+  let model = String(config?.model || DEFAULT_MODELS[provider]).trim();
+  if (provider === "openrouter" && !model.includes("/") && /^gemini/i.test(model))
+    model = "google/" + model;
+  return { provider, model };
+}
+async function requestJson(response, service) {
+  if (!response.ok) {
+    const detail = await response.text().catch(() => "");
+    let message = detail;
+    try {
+      const parsed = JSON.parse(detail);
+      message = parsed?.error?.message || parsed?.message || detail;
+    } catch {}
+    throw Error(
+      service +
+        " request failed (" +
+        response.status +
+        ")" +
+        (message ? ": " + String(message).slice(0, 200) : ""),
+    );
+  }
+  return response.json();
 }
 async function extract(config, imageBase64, mime) {
   if (!config || !config.secret) throw Error("Configure the receipt reader first");
@@ -120,9 +194,38 @@ async function extract(config, imageBase64, mime) {
   const allowed = ["image/jpeg", "image/png", "image/webp"];
   if (!allowed.includes(mime)) throw Error("Use a JPEG, PNG or WebP receipt photo");
   const token = protect(config.secret, true);
-  const model = config.model || "gemini-2.5-flash-lite";
+  const { provider, model } = effectiveConfig(config, token);
+  if (provider === "openrouter") {
+    const response = await fetch(OPENROUTER_URL, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer " + token,
+        "HTTP-Referer": "https://shgergebeta.duckdns.org",
+        "X-Title": "Sheger Gebeta",
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0,
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "image_url",
+                image_url: { url: "data:" + mime + ";base64," + imageBase64 },
+              },
+              { type: "text", text: PROMPT },
+            ],
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(60000),
+    });
+    return parseOpenRouterText(await requestJson(response, "OpenRouter"));
+  }
   const response = await fetch(
-    "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(token),
+    GEMINI_URL + encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(token),
     {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -133,10 +236,18 @@ async function extract(config, imageBase64, mime) {
       signal: AbortSignal.timeout(40000),
     },
   );
-  if (!response.ok) {
-    const detail = await response.text().catch(() => "");
-    throw Error("Receipt reader request failed (" + response.status + ")" + (detail ? ": " + detail.slice(0, 160) : ""));
-  }
-  return parseModelText(await response.json());
+  return parseModelText(await requestJson(response, "Receipt reader"));
 }
-module.exports = { PROMPT, normalizeExtraction, parseModelText, extract, cents };
+module.exports = {
+  PROMPT,
+  normalizeExtraction,
+  parseJsonText,
+  parseModelText,
+  parseOpenRouterText,
+  extract,
+  providerOf,
+  modelOf,
+  effectiveConfig,
+  DEFAULT_MODELS,
+  cents,
+};

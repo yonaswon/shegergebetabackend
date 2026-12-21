@@ -97,6 +97,8 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
     if(String(proof.receiverId||"")!==String(c.receiverId||"")||proof.ref!==c.transferReference||proof.bank!==c.transferBank)throw Error("Transfer details changed. Refresh PayProof.");
     store.run(user,c,false,proof,role);
   }else if (op === "command") {
+    if(c.catalog) throw Error("Use terminal sync for queued receipts");
+    if(c.action==="product" && c.catalogVersion!==2) throw Error("Update Sheger Gebeta before editing products.");
     // Legacy interactive clients must pass the same rate and amount checks.
     // Reviewed receipt imports have their own totals and a validated extraction.
     if (c.action === "purchase" && !c.extractionId) c.pricingVersion = 1;
@@ -212,7 +214,8 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
         mealRates,
       }),
     );
-    r.products = r.products.filter((x) => x.terminal === terminal);
+    r.products = r.products.filter(x => x.terminal === terminal || x.terminal==="Both");
+    delete r.previousRecipes; delete r.materials; delete r.codeHistory; delete r.catalogWarnings;
     r.units = r.units || [];
     r.packTrees = r.packTrees || [];
     r.deliveryApps = r.deliveryApps || [];

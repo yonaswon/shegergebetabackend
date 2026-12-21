@@ -1,5 +1,6 @@
 const collections=require("./collections");
 const menu = require("./menu");
+const productsV2 = require("./product-rules");
 const inventory = require("./inventory");
 const units = require("./units");
 const fifo = require("./fifo");
@@ -624,7 +625,7 @@ function create(file) {
     "pragma journal_mode=WAL; pragma busy_timeout=5000; create table if not exists snapshots (id integer primary key, body text); create table if not exists commands(id text primary key, actor text, version integer)",
   );
   db.exec("CREATE TABLE IF NOT EXISTS meal_exceptions(time TEXT, date TEXT, actor TEXT, target INTEGER, detail TEXT)");
-  const upgrading=file!==":memory:" && !!db.prepare("select 1 from snapshots where id=1 and (json_extract(body,'$.allowancePlans') is null or json_extract(body,'$.inventoryVersion') is null or json_extract(body,'$.collectionsVersion') is null or json_extract(body,'$.pt') is null or (json_extract(body,'$.ops') is null and json_extract(body,'$.opsReplica') is null))").get();
+  const upgrading=file!==":memory:" && !!db.prepare("select 1 from snapshots where id=1 and (json_extract(body,'$.allowancePlans') is null or (json_extract(body,'$.productRulesVersion') is null and json_extract(body,'$.baseline') is null) or json_extract(body,'$.inventoryVersion') is null or json_extract(body,'$.collectionsVersion') is null or json_extract(body,'$.pt') is null or (json_extract(body,'$.ops') is null and json_extract(body,'$.opsReplica') is null))").get();
   if (upgrading) {
     if(db.prepare("select 1 from sqlite_master where type='table' and name='outbox'").get()&&db.prepare("select 1 from outbox limit 1").get())throw Error("Synchronize outstanding receipts before migrating allowances");
     db.prepare("VACUUM INTO ?").run(file+".before-inventory-"+Date.now()+".sqlite");
@@ -708,7 +709,9 @@ function create(file) {
       collections.init(state);operations.init(state);pt.init(state);require('./meals').init(state);
       units.init(state);fifo.init(state);delivery.init(state);attendance.init(state);
       // Persist migrated table QR keys immediately so two reads never return different keys.
-      if (tableKeysMissing) save(state);
+      const migrated=productsV2.migrate(state);
+      if(migrated && upgrading) state.version++;
+      if (migrated || tableKeysMissing) save(state);
     }
     return state;
   }
@@ -1117,10 +1120,13 @@ function create(file) {
         if (s[field]) {
           const code = Number(s[field]);
           check(
-            Number.isInteger(code) &&
+              Number.isInteger(code) &&
               /^1\d{3}$/.test(String(code)) &&
               s.accounts[code] &&
-              !reservedPurchasePaymentAccounts().has(code),
+              !reservedPurchasePaymentAccounts().has(code) &&
+              code !== +(supplierCredit ? s.purchasePaymentAccount || 0 : s.supplierCreditAccount || 0) &&
+              s.accounts[code] ===
+                (supplierCredit ? "Supplier credits receivable" : "Purchase payment clearing"),
             "Purchase payment account is invalid",
           );
           return code;
@@ -1139,7 +1145,9 @@ function create(file) {
         if (
           Number.isInteger(explicit) &&
           /^1\d{3}$/.test(String(explicit)) &&
-          s.accounts[explicit]
+          s.accounts[explicit] &&
+          explicit === Number(s.purchasePaymentAccount) &&
+          s.accounts[explicit] === "Purchase payment clearing"
         )
           return explicit;
         check(b.state !== "Paid", "Review this historical payment before reversing it");
@@ -1167,23 +1175,14 @@ function create(file) {
             "Choose matching item and unit at another location");
           return found;
         }
-        const rate = units.buyingRate(source);
-        return add(s.stock, {
-          store: location, name: source.name, unit: source.unit, q: 0,
-          aliases: [...(source.aliases || [])], packs: structuredClone(source.packs || []),
-          packTree: source.packTree, defaultPack: source.defaultPack,
-          allowDecimal: source.allowDecimal, buyingUnit: rate.unit,
-          buyingPriceExact: rate.priceCents, buyingPriceFactor: rate.factor,
-          buyingPrice: source.buyingPrice ?? source.cost ?? 0,
-          cost: source.buyingPrice ?? source.cost ?? 0,
-        });
+        return productsV2.at(s,source,location);
       };
       const receivePurchaseLines = (input, ref, supplier, serverPriced = false) => {
         let allocations = [],
           net = 0;
         for (const row of input) {
-          const source = find(s.stock, row.item);
-          writable(source.store);
+          const source = productsV2.source(s,row.item);
+          if(source.store) writable(source.store);
           const line = baseQty(source, row);
           let priceData = null;
           let amount = serverPriced ? 0 : lineAmount(row);
@@ -2349,14 +2348,18 @@ function create(file) {
         case "stock": {
           need("stock");
           let item = name(c.name),
-            store = name(c.store),
+            store = c.store ? name(c.store) : null,
             unit = name(c.unit);
-          check(["Store", "Bar", "Kitchen", "Butcher"].includes(store));
+          if(store) check(inventory.locations.includes(store));
+          else {
+            check(inventory.locations.some(loc=>rights[loc]==="write"),"Permission denied for inventory");
+            check(!s.materials.some(m=>m.name.toLowerCase()===item.toLowerCase()),"Material already exists");
+          }
           check(
             !s.stock.some((x) => x.name === item && x.store === store),
             "Location already has this item",
           );
-          writable(store);
+          if (store) writable(store);
           const buyingUnit = String(c.buyingUnit || unit).trim() || unit;
           const draft = { name: item, unit, packs: [], defaultPack: null, packTree: null };
           if (c.packTree) units.applyPackTree(s, draft, c.packTree);
@@ -2370,7 +2373,7 @@ function create(file) {
             buyingPriceCents,
             buyingUnit,
           );
-          add(s.stock, {
+          const definition = {
             name: item,
             store,
             unit,
@@ -2392,13 +2395,17 @@ function create(file) {
               c.allowDecimal,
               units.defaultAllowDecimal(s, unit),
             ),
-          });
+          };
+          productsV2.link(s,definition);
+          if(store) add(s.stock,definition);
           break;
         }
         case "materialUpdate": {
           need("stock");
-          const i = find(s.stock, c.item);
-          writable(i.store);
+          const i = productsV2.source(s,c.item);
+          if(i.store) writable(i.store);
+          for(const row of s.stock.filter(row=>row.materialId===i.materialId)) writable(row.store);
+          check(inventory.locations.some(loc=>rights[loc]==="write"),"Permission denied");
           if (c.aliases !== undefined)
             i.aliases = String(c.aliases || "")
               .split(",")
@@ -2419,13 +2426,16 @@ function create(file) {
           }
           if (c.allowDecimal !== undefined)
             i.allowDecimal = units.parseAllowDecimal(c.allowDecimal, i.allowDecimal !== false);
-          detail = i.name + " · " + i.store;
+          productsV2.syncDefinition(s,i,["aliases","packTree","packs","defaultPack","allowDecimal"]);
+          detail = i.name;
           break;
         }
         case "materialPrice": {
           need("stock");
-          const i = find(s.stock, c.item);
-          writable(i.store);
+          const i = productsV2.source(s,c.item);
+          if(i.store) writable(i.store);
+          for(const row of s.stock.filter(row=>row.materialId===i.materialId)) writable(row.store);
+          check(inventory.locations.some(loc=>rights[loc]==="write"),"Permission denied");
           const buyingUnit = String(c.buyingUnit || i.unit).trim() || i.unit;
           units.setBuyingPrice(
             s,
@@ -2433,8 +2443,9 @@ function create(file) {
             money(c.buyingPrice, true),
             buyingUnit,
           );
-          fifo.refreshItem(s, i);
-          detail = i.name + " · " + i.store;
+          productsV2.syncDefinition(s,i,["buyingPrice","buyingUnit","buyingPriceExact","buyingPriceFactor"]);
+          for(const row of s.stock.filter(row=>row.materialId===i.materialId)) fifo.refreshItem(s,row);
+          detail = i.name;
           break;
         }
         case "unitCatalog": {
@@ -2540,6 +2551,7 @@ function create(file) {
             "Duplicate supplier reference",
           );
           if(c.action==="asset"){
+            check(c.pricingVersion == null, "Versioned pricing is only supported for inventory purchases");
             const tag=name(c.tag).toUpperCase(),net=lineAmount(c),vat=0;
             const lifeMonths=Number(c.lifeMonths||60);
             const salvage=money(c.salvage||0,true);
@@ -2558,10 +2570,27 @@ function create(file) {
             input.length && input.length <= 100,
             "Choose up to 100 allocations",
           );
+          check(
+            c.pricingVersion == null || c.pricingVersion === 1,
+            "Unsupported purchase pricing version",
+          );
+          const hasOverride = input.some(
+            (row) => row.overridePrice !== undefined && row.overridePrice !== null && row.overridePrice !== "",
+          );
+          check(
+            !hasOverride || c.pricingVersion === 1,
+            "Price overrides require pricingVersion 1",
+          );
+          check(
+            !c.extractionId || (!hasOverride && c.pricingVersion == null),
+            "Receipt imports keep their extracted prices",
+          );
           // Older authorized clients and receipt imports supplied line totals.
           // Omitting the version must never grant permission to set prices.
-          const serverPriced = !canAct("purchasePriceOverride") ||
-            c.pricingVersion != null || input.some(row => row.overridePrice != null || row.amount == null);
+          const serverPriced = !c.extractionId &&
+            (!canAct("purchasePriceOverride") ||
+              c.pricingVersion === 1 ||
+              input.some(row => row.amount == null));
           const posted = receivePurchaseLines(input, ref, supplier, serverPriced);
           const allocations = posted.allocations,
             net = posted.net,
@@ -2729,7 +2758,7 @@ function create(file) {
           const seen = new Set();
           let lines = [], net = 0, vat = 0;
           for (const row of input) {
-            const i = find(s.stock, row.item);
+            const i = productsV2.source(s,row.item);
             check(!seen.has(i.id), "Combine repeated materials in the order");
             seen.add(i.id);
             const pack = row.pack ? find(i.packs || [], row.pack) : null;
@@ -2804,7 +2833,9 @@ function create(file) {
             check(!used.has(idx), "Combine repeated order lines");
             used.add(idx);
             const l = o.lines[idx];
-            const i = find(s.stock, l.item);
+            const refMaterial=productsV2.source(s,l.item);
+            const i = l.item<0?destItem(refMaterial,{store:row.store}):refMaterial;
+            if(l.item<0){l.item=i.id;l.store=i.store}
             const q = qtyFor(i, row.qty);
             const remaining = l.qty - l.receivedQty;
             check(q <= remaining, "Quantity exceeds the outstanding order");
@@ -3015,28 +3046,18 @@ function create(file) {
           break;
         }
         case "product": {
-          check(
-            ["Kitchen", "Bar", "Butcher"].includes(c.station) &&
-              ["Main", "Butcher"].includes(c.terminal),
-            "Check station and counter",
-          );
           const service=!!c.isService, defaultQty=Number(c.defaultQty??1),age=Number(c.age||0);
+          const existingProduct = c.id ? find(s.products, c.id) : null;
+          const station=productsV2.route(c.terminal,c.station);
+          check(!c.id || !c.revision || existingProduct.revision===+c.revision,"Product changed. Reopen it before saving.");
+          check(c.terminal==="Main"||!service,"Services require Main");
+          check(!c.unit || c.unit==="piece","Use whole portions and set weight in the recipe");
           check(Number.isInteger(age)&&age>=0&&age<=99,"Check age limit");
-          check(c.terminal!=="Butcher"||(!service&&Number.isInteger(defaultQty)),"Butcher requires a recipe and whole portions");check(defaultQty>0&&defaultQty<=1000&&(c.unit==="kg"? /^\d+(\.\d{1,3})?$/.test(String(defaultQty)):Number.isInteger(defaultQty)),"Invalid default quantity");
+          check(Number.isInteger(defaultQty)&&defaultQty>0&&defaultQty<=1000,"Use whole portions");
           check(!c.image||(/^data:image\/jpeg;base64,[a-zA-Z0-9+/=]+$/.test(c.image)&&c.image.length<20000),"Invalid image");
           check(!c.color||/^#[a-f0-9]{6}$/i.test(c.color));
-          let recipe = service?[]:c.recipe.map(([id, q, unit]) => {
-            const item = find(s.stock, id);
-            return [
-              item.id,
-              unit ? (qtyFor(item, q), units.toBaseMilli(s, item, q, unit)) : qtyFor(item, q),
-            ];
-          });
-          check(service||recipe.length, "Add ingredients");
-          check(
-            new Set(recipe.map(([id]) => id)).size === recipe.length,
-            "Combine repeated recipe lines",
-          );
+          const {recipe,recipeInputs}=service?{recipe:[],recipeInputs:[]}:
+            productsV2.recipe(s,c,station,loc=>admin || ["read","write"].includes(rights[loc]));
           const group =
             c.categoryId === "new"
               ? add(s.categories, categoryFields({ name: c.newCategory }))
@@ -3047,9 +3068,7 @@ function create(file) {
                 (group.scope === "Both" || group.scope === c.terminal)),
             "Choose an active category for this counter",
           );
-          const sku = String(c.sku || "")
-              .trim()
-              .toUpperCase(),
+          const sku = existingProduct?.sku || productsV2.code(s),
             barcode = String(c.barcode || "").trim();
           for (const key of [sku, barcode].filter(Boolean)) {
             check(
@@ -3064,7 +3083,7 @@ function create(file) {
               "SKU or barcode already in use",
             );
           }
-          const existingProduct = c.id ? find(s.products, c.id) : null;
+          check(!barcode||barcode!==sku,"SKU or barcode already in use");
           const menuData = menu.menuFields(c, existingProduct);
           check(
             !menuData.menuImage ||
@@ -3082,18 +3101,15 @@ function create(file) {
               .trim()
               .slice(0, 200),
             favorite: !!c.favorite, isService:service, age, defaultQty, image:c.image||"",color:c.color||"",description:String(c.description||"").trim().slice(0,500),comment:String(c.comment||"").trim().slice(0,500),taxExempt:!!c.taxExempt,
-            unit: c.terminal!=="Butcher"&&c.unit==="kg"?"kg":"piece",alcohol:!!c.alcohol,reviewRecipe:false,
-            price: money(c.price),
-            station: name(c.station),
-            terminal: name(c.terminal),
-            recipe,
-            cratePack: c.cratePack
-              ? +String(c.cratePack).split(":").pop()
-              : null,
+            unit:"piece", reviewRecipe:false,
+            price:money(c.price),station,terminal:c.terminal,recipe,recipeInputs,
+            revision:(existingProduct?.revision||0)+1,
+            cratePack:existingProduct?.cratePack??null,
             active: c.active !== false,
           };
           if (c.id) {
             let old = existingProduct;
+            productsV2.remember(s,old);
             detail = JSON.stringify(old);
             Object.assign(old, fields);
           } else add(s.products, fields);
@@ -3264,18 +3280,14 @@ function create(file) {
             id = Math.max(s.saleHighWater||0,s.sales.at(-1)?.id || 0) + 1;
           const quotedCatalog = Array.isArray(c.catalog) ? c.catalog : null;
           for (let [pid, n] of c.cart) {
-            let p = find(s.products, pid);
+            const current = find(s.products,pid);
+            const quoted = quotedCatalog?.find(x=>+x.id===+pid);
+            const p = productsV2.versionFor(s,current,quoted);
             check(
-              (p.active || quotedCatalog) &&
-                p.terminal === terminal &&
-                (terminal!=="Butcher"&&p.unit === "kg"
-                  ? typeof n === "number" && /^\d+(\.\d{1,3})?$/.test(String(n))
-                  : Number.isInteger(n)) &&
-                n > 0 &&
-                n <= 1000,
+              (current.active || quoted) && (p.terminal===terminal||p.terminal==="Both") &&
+              (quoted && p.unit==="kg" ? typeof n==="number" && /^\d+(\.\d{1,3})?$/.test(String(n)) : Number.isInteger(n)) && n>0 && n<=1000,
               "Product is not available for this counter",
             );
-            const quoted = quotedCatalog?.find((x) => +x.id === +p.id);
             check(
               !quoted ||
                 (Number.isSafeInteger(quoted.price) && quoted.price > 0),
@@ -3296,7 +3308,7 @@ function create(file) {
               return { item, q: scaled, value: taken.value, store: i.store, layers: taken.layers };
             });
             const amount = Math.round((unitPrice * Math.round(n * 1000)) / 1000);
-            priceVariance += amount - Math.round((p.price * Math.round(n * 1000)) / 1000);
+            priceVariance += amount - Math.round((current.price * Math.round(n * 1000)) / 1000);
             const note = String(c.notes?.[pid] || "")
               .trim()
               .slice(0, 150);
@@ -3310,20 +3322,15 @@ function create(file) {
               note,
               name: p.name,
               price: unitPrice,
-              catalogPrice: p.price,
+              catalogPrice: current.price,
               n,
               station: p.station,
               used,
             });
-            if(!p.isService) for (let station of new Set([
-              p.station,
-              ...used
-                .map((x) => find(s.stock, x.item).store)
-                .filter((v) => ["Kitchen", "Bar", "Butcher"].includes(v)),
-            ]))
+            if (!p.isService && ["Kitchen","Bar"].includes(p.station))
               add(s.tickets, {
                 sale: id,
-                station,
+                station:p.station,
                 name: p.name,
                 n,
                 waiter: waiter.name,
@@ -3568,10 +3575,34 @@ function create(file) {
         }
         case "configureGemini": {
           authorize();
-          check(/^[A-Za-z0-9_-]{20,}$/.test(c.secret || ""), "Enter the Google AI Studio API key");
-          const model = String(c.model || "gemini-2.5-flash-lite").trim();
-          check(/^[a-z0-9.-]{3,60}$/.test(model), "Check the model name");
-          s.gemini = { model, secret: require("./proofs").protect(c.secret) };
+          const secret = String(c.secret || "").trim();
+          const keyLooksOpenRouter = /^sk-or-/.test(secret);
+          let provider = String(c.provider || "").trim().toLowerCase();
+          if (!["", "gemini", "openrouter"].includes(provider))
+            throw Error("Choose a receipt reader provider");
+          if (!provider) provider = keyLooksOpenRouter ? "openrouter" : "gemini";
+          if (provider === "gemini" && keyLooksOpenRouter) provider = "openrouter";
+          if (provider === "openrouter")
+            check(
+              /^sk-or-(?:v1-)?[A-Za-z0-9_-]{16,}$/.test(secret),
+              "Enter an OpenRouter API key (starts with sk-or-)",
+            );
+          else
+            check(/^[A-Za-z0-9_-]{20,}$/.test(secret), "Enter the Google AI Studio API key");
+          const defaultModel =
+            provider === "openrouter" ? "google/gemini-2.5-flash-lite" : "gemini-2.5-flash-lite";
+          let model = String(c.model || defaultModel).trim();
+          if (provider === "openrouter" && !model.includes("/") && /^gemini/i.test(model))
+            model = "google/" + model;
+          check(
+            /^[A-Za-z0-9][A-Za-z0-9._:/@-]{2,119}$/.test(model),
+            "Check the model name",
+          );
+          s.gemini = {
+            provider,
+            model,
+            secret: require("./proofs").protect(secret),
+          };
           break;
         }
         case "disableGemini":
@@ -3631,8 +3662,9 @@ function create(file) {
         }
         case "configureProof": {
           authorize();
+          const secret = String(c.secret || "").trim();
           check(
-            /^mk_live_[A-Za-z0-9_-]+$/.test(c.secret) &&
+            /^mk_live_[A-Za-z0-9_-]+$/.test(secret) &&
               (c.bank==="COMPANY" || /^\d{6,30}$/.test(c.account)) &&
               ["COMPANY","CBE", "CBEBIRR", "BOA", "TELEBIRR", "AWASH", "DASHEN"].includes(
                 c.bank,
@@ -3642,7 +3674,7 @@ function create(file) {
           s.payproof = {
             bank: c.bank,
             account: c.account,
-            secret: require("./proofs").protect(c.secret),
+            secret: require("./proofs").protect(secret),
           };
           for (let p of s.proofs)
             if (p.state === "Verified") p.state = "Review";
@@ -3820,7 +3852,7 @@ function create(file) {
                   Math.abs(rawQty - rq) < 1e-6,
                   "This return quantity cannot be represented in recipe units",
                 );
-                const value = Math.round((z.value * nMilli) / lineMilli);
+                const value = Math.round(z.value*(prior+nMilli)/lineMilli) - Math.round(z.value*prior/lineMilli);
                 if (rq > 0) {
                   const returnedStock = find(s.stock, z.item);
                   movement(z.item, rq, "Sealed return · sale #" + x.id);
@@ -3978,12 +4010,15 @@ function create(file) {
           const costRows = [];
           for (const l of r.lines || [])
             for (const z of l.restock || []) costRows.push(z);
+          const barGross=r.lines.filter(l=>l.station==="Bar").reduce((total,l)=>total+l.gross,0);
+          const grossReturned=r.lines.reduce((total,l)=>total+l.gross,0);
+          const beverageNet=grossReturned?Math.round((amount-tax)*barGross/grossReturned):0;
           const staffReversal=r.lines.reduce((a,l)=>a+(l.staffCost||0),0)
           if(x.mealInfo)x.restored=(x.restored||0)+r.lines.reduce((a,l)=>a+l.restored,0)
           if (amount || cost)
             journal("Cash refund · sale #" + x.id + " · return #" + r.id, [
               [x.tender === "delivery" ? 1070 : x.drawer, -amount],
-              [4010, amount - tax],
+              [4010, beverageNet], [4000, amount - tax - beverageNet],
               [2010, tax],
               ...stockLinesByStore(costRows),
               [5000, -cost+staffReversal],[5040,-staffReversal],
@@ -4309,7 +4344,7 @@ function create(file) {
       hasView("pos", "products", "categories") ||
       hasAction("sale", "product", "category", "mergeCategory")
     ) {
-      out.products = s.products.filter(p=>!u.role.endsWith("cashier")||p.terminal===u.role.split(" ")[0]);
+      out.products = s.products.filter(p=>!u.role.endsWith("cashier")||p.terminal==="Both"||p.terminal===u.role.split(" ")[0]);
       out.categories = s.categories;
       const amounts=new Map(s.stock.map(i=>[i.id,i.q]));
       out.lowPortions={};out.sellable=Object.fromEntries(out.products.map(p=>{
@@ -4334,10 +4369,20 @@ function create(file) {
       out.views.push("stock");
       out.inventory=summary;
     }
-    if(inv.stores.length||hasView("stock","request","purchases","products","close")||hasAction("purchase","request","order"))out.stock=stock;
+    if(inv.stores.length||hasView("stock","request","purchases","products","close")||hasAction("purchase","request","order")){
+      out.materials = (s.materials||[]).filter(m=>inv.stores.some(loc=>inv.access[loc]==="write") && !stock.some(i=>i.materialId===m.materialId)).map(m=>{
+        const {buyingPrice,buyingPriceExact,buyingPriceFactor,buyingUnit,...basic}=m;
+        return admin || inv.access.cost || hasAction("materialPrice")?m:basic;
+      });
+      out.stock=stock.map(item=>{
+        if(admin||inv.access.cost||hasAction("materialPrice"))return item;
+        const {buyingPriceExact,buyingPriceFactor,...projected}=item;
+        return projected;
+      });
+    }
     if(out.products){
       out.availability=Object.fromEntries(stock.map(i=>[i.id,{name:i.name,q:i.q,unit:i.unit}]));
-      out.products=out.products.map(p=>p.recipe.some(([id])=>!out.availability[id])?{...p,recipe:[],restrictedRecipe:true}:p);
+      out.products=out.products.map(p=>p.recipe.some(([id])=>!out.availability[id])?{...p,recipe:[],recipeInputs:[],restrictedRecipe:true}:p);
     }
     if(["Admin","Finance & Accounting","Auditor"].includes(u.role)){
       out.butcherPortions=s.sales.filter(x=>x.terminal==="Butcher"&&x.state!=="Cancelled"&&x.lines.every(l=>l.unit!=="kg")).flatMap(x=>x.lines.map(l=>({
@@ -4405,6 +4450,7 @@ function create(file) {
       out.supplierCreditAccount = s.supplierCreditAccount || null;
     }
     out.geminiEnabled = !!s.gemini;
+    out.geminiProvider = s.gemini?.provider || (s.gemini ? "gemini" : "");
     out.geminiModel = s.gemini?.model || "";
     if (hasView("purchases") || hasAction("extractReceipt", "purchase"))
       out.extractions = s.extractions || [];

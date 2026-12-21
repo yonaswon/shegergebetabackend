@@ -1,5 +1,45 @@
 const { spawnSync } = require("node:child_process");
-function protect(value, decrypt = false) {
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const PREFIX = "sgc1.";
+let cachedKey = null;
+let cachedKeyPath = "";
+
+function keyPath() {
+  if (process.env.SG_CREDENTIAL_KEY_FILE) return path.resolve(process.env.SG_CREDENTIAL_KEY_FILE);
+  if (process.env.SG_KEY) return path.resolve(process.env.SG_KEY);
+  const root = process.env.SG_TEST_ROOT
+    ? process.env.SG_TEST_ROOT
+    : process.env.SG_DB
+      ? path.dirname(path.resolve(process.env.SG_DB))
+      : path.join(process.cwd(), "data");
+  return path.join(root, "bridge.key");
+}
+
+function credentialKey() {
+  const file = keyPath();
+  if (cachedKey && cachedKeyPath === file) return cachedKey;
+  let raw = "";
+  try {
+    raw = fs.readFileSync(file, "utf8").trim();
+  } catch {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      raw = crypto.randomBytes(32).toString("base64url");
+      fs.writeFileSync(file, raw, { mode: 0o600, flag: "wx" });
+    } catch {
+      raw = fs.readFileSync(file, "utf8").trim();
+    }
+  }
+  if (!raw) throw Error("Credential protection key is empty");
+  cachedKey = crypto.createHash("sha256").update("shegergebeta-credential-v1\0").update(raw).digest();
+  cachedKeyPath = file;
+  return cachedKey;
+}
+
+function windowsDpapi(value, decrypt) {
   const operation = decrypt
     ? `[Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($v),$null,'CurrentUser'))`
     : `[Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($v),$null,'CurrentUser'))`;
@@ -15,6 +55,46 @@ function protect(value, decrypt = false) {
   if (x.status !== 0 || !x.stdout)
     throw Error("Windows credential protection failed");
   return x.stdout;
+}
+
+/**
+ * Encrypt credentials for storage with a server-local AES-256-GCM key.
+ * The key file is derived from the pairing key when present, so it works on
+ * both the Linux server and Windows workstations without DPAPI/PowerShell.
+ * Legacy Windows DPAPI values remain readable on Windows.
+ */
+function protect(value, decrypt = false) {
+  const text = String(value ?? "");
+  if (decrypt && text.startsWith(PREFIX)) {
+    try {
+      const [iv, tag, data] = text.slice(PREFIX.length).split(".");
+      if (!iv || !tag || !data) throw Error("invalid envelope");
+      const decipher = crypto.createDecipheriv(
+        "aes-256-gcm",
+        credentialKey(),
+        Buffer.from(iv, "base64url"),
+      );
+      decipher.setAuthTag(Buffer.from(tag, "base64url"));
+      return Buffer.concat([
+        decipher.update(Buffer.from(data, "base64url")),
+        decipher.final(),
+      ]).toString("utf8");
+    } catch {
+      throw Error("Stored credential could not be decrypted on this server. Set it again in Settings.");
+    }
+  }
+  if (decrypt) {
+    if (process.platform === "win32") return windowsDpapi(text, true);
+    throw Error("Stored credential was protected on another server. Set it again in Settings.");
+  }
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", credentialKey(), iv);
+  const data = Buffer.concat([cipher.update(text, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return (
+    PREFIX +
+    [iv.toString("base64url"), tag.toString("base64url"), data.toString("base64url")].join(".")
+  );
 }
 function normalize(data, bank, account) {
   const v = data.verification || {};

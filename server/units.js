@@ -361,7 +361,7 @@ function applyPackTree(s, material, treeId) {
 }
 
 function reapplyTree(s, tree) {
-  for (const item of s.stock || []) {
+  for (const item of [...(s.stock||[]),...(s.materials||[])]) {
     if (+item.packTree !== tree.id) continue;
     const oldPacks = item.packs || [];
     const crateLabel = oldPacks.find((p) => p.id === +item.defaultPack)?.label;
