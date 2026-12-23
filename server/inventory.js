@@ -1,14 +1,39 @@
 const fifo = require("./fifo");
 const locations = ["Store", "Bar", "Kitchen", "Butcher"];
 const none = () => Object.fromEntries(locations.map((l) => [l, "none"]));
-function rights(user) {
-  return user.role === "Admin"
-    ? {
-        ...Object.fromEntries(locations.map((l) => [l, "write"])),
-        cost: true,
-        value: true,
+function rights(user, state = null) {
+  if (user.role === "Admin")
+    return {
+      ...Object.fromEntries(locations.map((l) => [l, "write"])),
+      cost: true,
+      value: true,
+    };
+  const base = { ...none(), ...user.inventory };
+  if (state?.rolePermissions?.[user.role]) {
+    const keys = state.rolePermissions[user.role];
+    const fromRole = { ...none() };
+    let anyLocation = false;
+    for (const loc of locations) {
+      const lower = loc.toLowerCase();
+      if (keys.includes(`inventory.location.${lower}.write`)) { fromRole[loc] = "write"; anyLocation = true; }
+      else if (keys.includes(`inventory.location.${lower}.read`)) { fromRole[loc] = "read"; anyLocation = true; }
+    }
+    const explicit = user.inventory && (
+      locations.some((loc) => user.inventory[loc] && user.inventory[loc] !== "none") ||
+      user.inventory.cost || user.inventory.value
+    );
+    if (anyLocation && !explicit) {
+      base.cost = keys.includes("inventory.materials.cost.view");
+      base.value = keys.includes("inventory.materials.value.view");
+      return { ...base, ...fromRole };
+    }
+    if (anyLocation) {
+      for (const loc of locations) {
+        if (!base[loc] || base[loc] === "none") base[loc] = fromRole[loc];
       }
-    : { ...none(), ...user.inventory };
+    }
+  }
+  return base;
 }
 function migrate(s, accessOf) {
   if (s.inventoryVersion) return;
@@ -117,7 +142,7 @@ function menu(s, visible, role) {
     });
 }
 function query(s, u, day, params = {}) {
-  const access = rights(u),
+  const access = rights(u, s),
     stores = locations.filter((l) => ["read", "write"].includes(access[l]));
   const stock = s.stock
     .filter((i) => stores.includes(i.store))

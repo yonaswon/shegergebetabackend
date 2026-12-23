@@ -121,14 +121,17 @@ function account(s, p, date) {
     ),
   };
 }
-function project(s, date, role, assign = false) {
+function project(s, date, role, assign = false, access = null) {
   const admin = role === "Admin",
-    pos = role.endsWith("cashier");
+    pos = role.endsWith("cashier"),
+    custom = s?.roleMeta?.[role]?.builtin === false;
+  const canAssign = admin || assign || (access?.permissions || []).includes("allowances.assign") || (custom && (s.rolePermissions?.[role] || []).includes("allowances.assign"));
+  const canManagePlans = admin || (access?.permissions || []).includes("allowances.plan.manage") || (custom && (s.rolePermissions?.[role] || []).includes("allowances.plan.manage"));
   return {
     day: date,
     accounts: s.people.filter((p) => p.active).map((p) => account(s, p, date)),
-    plans: admin || (role === "HR" && assign) ? s.allowancePlans : undefined,
-    assignments: admin ? s.employeeAllowanceAssignments : undefined,
+    plans: canAssign || canManagePlans ? s.allowancePlans : undefined,
+    assignments: canAssign || canManagePlans ? s.employeeAllowanceAssignments : undefined,
     history: s.sales
       .filter((x) => x.mealInfo && (!pos || x.terminal + " cashier" === role))
       .map(
@@ -270,6 +273,7 @@ function checkout({
       amount: l.amount,
     })),
     c.chosen,
+    s.categories || [],
   );
   check(
     p.active &&

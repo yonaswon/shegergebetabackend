@@ -9,10 +9,11 @@ function project(s, u, access, today) {
     user = u.user,
     admin = role === "Admin",
     can = (a) => admin || access.actions.includes(a),
-    audit = admin || (role === "Auditor" && can("dailyAudit")),
-    main = admin || role === "Main cashier",
-    butcher = admin || role === "Butcher cashier",
-    grants = rights(u),
+    audit = admin || can("dailyAudit"),
+    customRole = !["Admin","Finance & Accounting","Main cashier","Butcher cashier","Bar","Chef","F&B","Stock","Purchaser","HR","Auditor","Waiter"].includes(role),
+    main = admin || role === "Main cashier" || (customRole && (can("receiveCash") || can("dayOps"))),
+    butcher = admin || role === "Butcher cashier" || (customRole && (can("dispatchCash") || can("submitCount"))),
+    grants = rights(u,s),
     items = [];
 
   function put(kind, r, title, category, action, extra = {}) {
@@ -32,7 +33,20 @@ function project(s, u, access, today) {
     });
   }
 
-  for(const x of s.sales.filter(x=>x.special&&(admin||x.actor===user&&role===x.terminal+" cashier"))){
+  for(const q of s.deliveryLinks||[]){
+    if(!admin&&q.actor!==user)continue;
+    const pending=q.status==="Under review";
+    put("deliveryReview",q,"Delivery settlement · "+q.name,"Delivery",admin&&pending?"deliveryReview":null,
+     {amount:q.amount,mine:q.actor===user,done:!pending,details:q.paidDate+" · "+q.ref+" · Expected "+q.due/100+" · Difference "+(q.due-q.amount)/100,reviewer:q.reviewer,note:q.reason});
+  }
+  for(const q of s.purchaseReviews||[]){
+    if(!admin&&q.actor!==user)continue;
+    const pending=q.state==="Pending";
+    const supplier=s.suppliers.find(x=>x.id===+q.draft?.supplierId)?.name||q.draft?.supplier||q.analysis?.supplier?.name;
+    put("purchaseReview",q,q.kind==="Attachment"?"Review invoice · purchase #"+q.purchaseId:q.kind==="Request"?"Purchase request #"+q.id:"Review purchase #"+q.id,"Stock",admin&&pending?"purchaseReview":null,
+      {amount:q.draft?.requested??q.amount,mine:!admin&&q.actor===user,done:!pending,details:[supplier,q.conflict?"Duplicate · "+q.conflict:q.reason].filter(Boolean).join(" · "),reviewer:q.reviewedBy});
+  }
+  for(const x of s.sales.filter(x=>x.special&&(admin||x.actor===user&&(role===x.terminal+" cashier"||customRole||can("reviewSpecial"))))){
     const r=x.special
     put("special",x,"Special discount #"+x.id+" · "+x.terminal,"Discounts",admin&&r.status==="Pending"?"reviewSpecial":null,{
       amount:r.amount,state:r.status,mine:x.actor===user,done:r.status!=="Pending",reviewer:r.reviewedBy,note:r.response,

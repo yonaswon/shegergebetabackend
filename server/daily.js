@@ -129,7 +129,7 @@ function apply(ctx, day, alert, post, record) {
   const { s, c, d, today, u, user, check, canAct, money, verified } = ctx;
   const o = s.ops,
     admin = u.role === "Admin",
-    auditor = u.role === "Auditor" && canAct("dailyAudit");
+    auditor = !admin && canAct("dailyAudit");
   const time = new Date().toISOString(),
     reason = String(c.reason || "").trim();
   if (["sendReserve", "receiveReserve"].includes(c.op)) {
@@ -151,8 +151,7 @@ function apply(ctx, day, alert, post, record) {
     } else {
       const amount = money(c.amount);
       check(
-        u.role === "Main cashier" &&
-          canAct("receiveCash") &&
+        canAct("receiveCash") &&
           amount <= r.sent - r.received,
         "Check pending delivery",
       );

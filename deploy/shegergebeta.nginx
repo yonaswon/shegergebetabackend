@@ -31,6 +31,22 @@ server {
         proxy_buffering off;
         proxy_pass http://127.0.0.1:4498;
     }
+    location = /sms-source {
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+        proxy_pass http://127.0.0.1:4498;
+    }
+    location = /cenet-source {
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+        proxy_pass http://127.0.0.1:4498;
+    }
     location /public/ {
         proxy_pass http://127.0.0.1:4498;
     }

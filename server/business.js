@@ -1,0 +1,123 @@
+const hour = 3600000;
+function dateAt(ms = Date.now(), cutoff = 6) {
+  return new Date(ms + (3 - cutoff) * hour).toISOString().slice(0, 10);
+}
+const start = (date, cutoff = 6) =>
+  Date.parse(date + "T00:00:00Z") + (cutoff - 3) * hour;
+function split(from, to, cutoff = 6) {
+  const result = [];
+  for (let t = from; t < to;) {
+    const date = dateAt(t, cutoff),
+      end = Math.min(to, start(date, cutoff) + 24 * hour);
+    result.push({ date, minutes: (end - t) / 60000 });
+    t = end;
+  }
+  return result;
+}
+function scheduled(s, now = Date.now()) {
+  const { resolveShift } = require("./attendance");
+  const result = [];
+  for (const person of s.people.filter(
+    (p) => p.active && p.role === "Waiter",
+  )) {
+    for (const day of [dateAt(now, 0), dateAt(now - 24 * hour, 0)]) {
+      const shift = resolveShift(s, person.id, day)?.shift;
+      const wd = new Date(day).getUTCDay();
+      for (const seg of shift?.segments || []) {
+        if (!seg.days.includes(wd)) continue;
+        const from = Date.parse(day + "T" + seg.start + ":00+03:00");
+        let to = Date.parse(day + "T" + seg.end + ":00+03:00");
+        if (to <= from) to += 24 * hour;
+        if (from <= now && now < to) result.push(person.id);
+      }
+    }
+  }
+  return [...new Set(result)];
+}
+function open(s, date) {
+  if (!s.dailyConfig) return;
+  if (s.opsReplica) {
+    if (!s.opsReplica.days.some((x) => x.date === date))
+      s.opsReplica.days.push({ date, status: "Open", auto: true });
+    return;
+  }
+  const o = s.ops;
+  const current = o.days.find((d) => d.date === date);
+  if (current?.status === "Open" && date >= s.dailyConfig.since) {
+    current.dailyV2 = false;
+    current.automaticSales = true;
+  }
+  const balance = (a) =>
+    s.journals
+      .filter((j) => j.state === "Posted")
+      .flatMap((j) => j.lines)
+      .reduce((n, [id, v]) => (id === a ? n + v : n), 0);
+  const opening = balance(1010),
+    butcher = balance(1020);
+  // The boundary closes the reporting period, never a physical count or handover.
+  for (const old of o.days.filter(
+    (x) => x.date < date && x.status === "Open" && x.automaticSales,
+  )) {
+    Object.assign(old, {
+      status: "Closed",
+      closedBy: "System",
+      closed: new Date(start(date, s.dailyConfig.cutoff)).toISOString(),
+      auto: true,
+      expected: [opening, butcher],
+      diff: [0, 0],
+      hold: 0,
+      reserved: [
+        [1010, 0],
+        [1020, 0],
+      ],
+      snapshot: s.stock
+        .filter((i) => ["Bar", "Butcher"].includes(i.store))
+        .map(({ id, q, cost, store, name, unit }) => ({
+          id,
+          q,
+          cost,
+          store,
+          name,
+          unit,
+        })),
+    });
+  }
+  if (current) return;
+  o.days.push({
+    id: o.days.length + 1,
+    date,
+    status: "Open",
+    auto: true,
+    automaticSales: true,
+    dailyV2: false,
+    actor: "System",
+    opening,
+    butcher,
+    previous: [opening, butcher],
+    differences: [0, 0],
+    workingCash: o.workingCash ?? o.settings.target,
+    target: o.settings.target,
+    opened: new Date(start(date, s.dailyConfig.cutoff)).toISOString(),
+    settings: { ...o.settings },
+    checks: {},
+    history: [],
+  });
+}
+function cutoffAt(cfg, ms) {
+  if (!cfg?.cutoffs?.length) return cfg?.cutoff ?? 6;
+  return (
+    cfg.cutoffs.findLast((item) => item.at <= ms)?.value ?? cfg.cutoffs[0].value
+  );
+}
+function businessDate(cfg, ms = Date.now()) {
+  return dateAt(ms, cutoffAt(cfg, ms));
+}
+module.exports = {
+  dateAt,
+  start,
+  scheduled,
+  split,
+  open,
+  cutoffAt,
+  businessDate,
+};

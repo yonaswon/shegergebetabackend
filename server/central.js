@@ -44,9 +44,22 @@ if (!process.env.SG_TEST_ROOT && !process.env.SG_DB && (!process.env.SG_PORT || 
   else require("./usb-link")();
 }
 let pending = Buffer.alloc(0);
+let smsPendingEnqueued = false;
+function smsStore() {
+  const mod = require("./sms");
+  if (!smsPendingEnqueued) {
+    smsPendingEnqueued = true;
+    try { mod.enqueuePendingEnrichment({ inferredOnly: true, limit: 250 }); } catch {}
+  }
+  return mod;
+}
 async function dispatch({ op, user, command: c, version, platform, role }) {
   let state = store.load();
   c ||= {};
+  if(op==="cenet")return store.receipts.receive(state,c);
+  if (op === "smsSourceAuth") return smsStore().authSource(c.token);
+  if (op === "smsSourceTouch") return smsStore().touchSource(c.token);
+  if (op === "smsIngest") return smsStore().ingest(c.token, c);
   if (op === "publicMenu") return store.publicMenu(c.table || "");
   if (op === "publicMedia") return store.publicMedia(c.hash || "");
   if (op === "configured") return { setup: !state };
@@ -55,18 +68,58 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   let u = store.load()?.users.find((x) => x.user === user && x.active);
   if (!u || ((op === "login" || op === "setup") && !matches(u, c.password)))
     throw Error("Check username or password");
-  const roleOptions=(u.roles||[u.role]).filter(r=>platform==="android"?!r.endsWith("cashier"):r!=="Bar");
-  if(!roleOptions.length) throw Error(platform==="android"?"Cashiers must sign in at a Windows terminal":"Bar accounts use Android only");
+  const rolePlatforms=(r)=>{
+    const metaPlatforms=state?.roleMeta?.[r]?.platforms;
+    if(Array.isArray(metaPlatforms)&&metaPlatforms.length)return metaPlatforms;
+    if(r==="Bar")return ["android"];
+    if(r.endsWith("cashier"))return ["windows"];
+    return ["windows","android"];
+  };
+  const roleOptions=(u.roles||[u.role]).filter(r=>rolePlatforms(r).includes(platform));
+  if(!roleOptions.length) throw Error(platform==="android"?"This role is available on Windows only":"This role is available on Android only");
   role=op==="switchRole"||op==="login"?c.role||roleOptions[0]:role||roleOptions[0];
   if(!roleOptions.includes(role))throw Error("Role access revoked");
   u={...u,role,roles:[role]};
+  const accessKeys=()=>accessOf(state,role).permissions||[];
+  if (op === "smsSourceRegister") {
+    if (!smsStore().permissionAllowed({ role, permissionKeys: accessKeys() }, "bank_sms.source.manage")) throw Error("Permission denied");
+    return smsStore().registerSource({ user, role, platform, command: c });
+  }
+  if (op === "smsSourceStatus") return smsStore().sourceStatus({ user, role, command: c });
+  if (op === "smsSourceRevoke") {
+    if (c.id !== undefined && !smsStore().permissionAllowed({ role, permissionKeys: accessKeys() }, "bank_sms.source.manage") && !smsStore().permissionAllowed({ role, permissionKeys: accessKeys() }, "bank_sms.sources.revoke_any")) throw Error("Permission denied");
+    return smsStore().revokeSource({ user, role, command: c });
+  }
+  if (op === "smsList") return smsStore().listMessages({ user, role, command: c, permissionKeys: accessKeys() });
+  if (op === "smsMessage") return smsStore().getMessage({ user, role, command: c, permissionKeys: accessKeys() });
+  if (op === "smsEnrich") return smsStore().requestEnrich({ user, role, command: c, permissionKeys: accessKeys() });
+  if (op==="purchaseFile"){
+    const access=accessOf(state,role);
+    const admin=role==="Admin";
+    if(!admin&&!access.actions.some(a=>["purchase","purchaseDoc"].includes(a)))throw Error("Permission denied");
+    return store.purchaseFile(user,admin,c);
+  }
   if (op === "menuAssetPut") return store.menuAssetPut(user, role, c);
   if (op === "menuAssetGet") return store.menuAssetGet(user, role, c);
   if (op === "siteInfo") {
     if (role !== "Admin") throw Error("Admin access required");
     return fetchSiteInfo(c.url);
   }
-  const today=require("./ledger").day();
+  const today=require("./business").dateAt(Date.now(),state.dailyConfig?.cutoff);
+  if(op==="payproof"&&c.daily){
+    if(c.daily==="employees"){
+      if(role!=="Admin")throw Error("Administrator required");
+      return {employees:await require("./transfer-feed").employees(state.payproof)}
+    }
+    if(!state.dailyConfig||!(role==="Admin"||role.endsWith("cashier")||accessKeys().includes("sales.daily.report")))throw Error("Permission denied");
+    const feed=require("./transfer-feed");
+    const missed=Object.keys(state.transferFeed||{}).find(d=>d<today&&Object.values(state.transferFeed[d]).some(x=>x.failed&&Date.now()-x.checked>60000));
+    if(missed)feed.refresh(store,state,missed).catch(()=>{});
+    const yesterday=require("./business").dateAt(Date.now()-86400000,state.dailyConfig.cutoff);
+    if(yesterday>=state.dailyConfig.since&&(!state.transferFeed?.[yesterday]||Object.values(state.transferFeed[yesterday]).some(x=>x.checked<require("./business").start(today,state.dailyConfig.cutoff))))feed.refresh(store,state,yesterday).catch(()=>{});
+    feed.refresh(store,state,today).catch(()=>{});
+    return {daily:store.view(user,role).dailySales,day:today,version:state.version};
+  }
   if(["command","push"].includes(op)&&(c.action==="proof"||c.action==="settle"&&state.proofs?.some(p=>p.id===+c.proof&&p.state==="Simulated")))throw Error("Use a verified transfer");
   if(op==="ptEvidence"){
     const access=accessOf(state,role);
@@ -101,7 +154,13 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
     if(c.action==="product" && c.catalogVersion!==2) throw Error("Update Sheger Gebeta before editing products.");
     // Legacy interactive clients must pass the same rate and amount checks.
     // Reviewed receipt imports have their own totals and a validated extraction.
-    if (c.action === "purchase" && !c.extractionId) c.pricingVersion = 1;
+    if(c.action==="purchase"){
+      if(c.purchaseVersion!==3 && (role!=="Admin"||c.extractionId))throw Error("Update the app and use Record purchase for receipt review.");
+      if(c.invoice==="Invoice"&&c.allocations?.some(x=>x.overridePrice!=null))throw Error("Invoices use saved material prices");
+      c.pricingVersion=1;
+    }
+    if(c.action==="purchaseDoc"&&c.kind==="Invoice")throw Error("Use the invoice attachment review screen.");
+    if(c.action==="extractReceipt")throw Error("Update the app and use Record purchase to read invoices.");
     if(c.action==="collect"&&c.grouped){
       if(c.provider||!Array.isArray(c.transfers)||c.transfers.length>30||!accessOf(state,role).actions.includes("settle"))throw Error("Choose up to 30 verified transfers");
       if(c.transfers.length&&!accessOf(state,role).actions.includes("fetchProof"))throw Error("Permission denied");
@@ -109,7 +168,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       store.run(user,c,false,payments,role);return {...store.view(user,role),roleOptions};
     }
     if(c.action==="operations"&&c.op==="invoiceUpload"){
-      if(role!=="Auditor"||!accessOf(state,role).actions.includes("dailyAudit"))throw Error("Auditor required");
+      if(!accessOf(state,role).actions.includes("dailyAudit"))throw Error("Auditor required");
       store.run(user,c,false,require("../desktop/parse")({base64:c.pdf}),role);
       return {...store.view(user,role),roleOptions};
     }
@@ -178,7 +237,13 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       throw Error("Only cashier accounts can provision terminals");
     const r = store.load(),
       terminal = u.role.split(" ")[0];
-    r.mealReplica=require("./meals").project(r,today,role);
+    if(r.dailyConfig){
+      const view=store.view(user,role);
+      r.mealReplica=view.meals;
+      r.dailyReplica=view.dailySales;
+      r.dailyConfig={cutoff:r.dailyConfig.cutoff};
+      delete r.transferFeed;delete r.deliveryLinks;
+    }else r.mealReplica=require("./meals").project(r,today,role);
     r.opsReplica=require("./operations").view(r,u,accessOf(r,role))||{days:r.ops.days.map(({date,status})=>({date,status})),shifts:[]};
     r.inboxReplica=require("./inbox").project(r,u,accessOf(r,role),today);
     delete r.ops;
@@ -200,7 +265,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
     r.users = [u];
     r.roles = { [u.role]: r.roles[u.role] };
     r.syncedAt=new Date().toISOString();
-    const grants=require("./inventory").rights(u);
+    const grants=require("./inventory").rights(u, r);
     r.moves=r.moves.filter(m=>["read","write"].includes(grants[m.store]));
     r.access = { [u.role]: accessOf(r, u.role) };
     r.people = r.people.map(
@@ -248,6 +313,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       "attendanceDays",
       "payroll",
       "purchases",
+      "purchaseReviews",
       "funds",
       "requests",
       "journals",

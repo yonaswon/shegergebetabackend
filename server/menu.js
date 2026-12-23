@@ -176,7 +176,8 @@ function publicMenu(s, rawTableKey = "", assetLookup = null) {
   const key = String(rawTableKey || "").trim().toLowerCase();
   const table = key ? (s.tables || []).find((t) => t.publicKey === key) : null;
   const tableStatus = !key ? "none" : !table ? "unknown" : table.active === false ? "inactive" : "ok";
-  const categories = (s.categories || [])
+  const separate = (s.settings?.menuCategoryMode || "product") === "separate";
+  const categories = (separate ? s.menuCategories || [] : s.categories || [])
     .filter((category) => category.active !== false)
     .slice()
     .sort((a, b) => a.position - b.position || a.name.localeCompare(b.name));
@@ -184,7 +185,8 @@ function publicMenu(s, rawTableKey = "", assetLookup = null) {
   const products = [];
   for (const p of s.products || []) {
     if (p.active === false || p.menuVisible === false) continue;
-    if (!categoryIds.has(p.categoryId)) continue;
+    const menuCategoryId = separate ? p.menuCategoryId : p.categoryId;
+    if (menuCategoryId == null || !categoryIds.has(menuCategoryId)) continue;
     const name = cleanText(p.menuName, 100) || String(p.name || "").trim();
     if (!name) continue;
     const description = cleanText(p.menuDescription, 320);
@@ -192,7 +194,7 @@ function publicMenu(s, rawTableKey = "", assetLookup = null) {
     const asset = hash && assetLookup ? assetLookup(hash) : null;
     products.push({
       id: p.id,
-      categoryId: p.categoryId,
+      categoryId: menuCategoryId,
       name,
       description,
       price: p.price,
@@ -229,7 +231,29 @@ function menuFields(input, existing) {
     : existing?.menuDescription || "";
   let menuImage = has("menuImage") ? String(input.menuImage || "") : existing?.menuImage || "";
   if (menuImage) check(!!imageHash(menuImage), "Invalid menu image reference");
-  return { menuVisible: visible, menuName, menuDescription, menuImage };
+  const rawMenuCategory = has("menuCategoryId")
+    ? input.menuCategoryId
+    : existing?.menuCategoryId;
+  const menuCategoryId =
+    rawMenuCategory === "" ||
+    rawMenuCategory === null ||
+    rawMenuCategory === undefined ||
+    rawMenuCategory === "0" ||
+    rawMenuCategory === 0
+      ? null
+      : Number(rawMenuCategory);
+  if (menuCategoryId !== null)
+    check(
+      Number.isSafeInteger(menuCategoryId) && menuCategoryId > 0,
+      "Choose a valid menu category",
+    );
+  return {
+    menuVisible: visible,
+    menuName,
+    menuDescription,
+    menuImage,
+    menuCategoryId,
+  };
 }
 
 function check(value, message) {

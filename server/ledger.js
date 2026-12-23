@@ -6,6 +6,7 @@ const units = require("./units");
 const fifo = require("./fifo");
 const delivery = require("./delivery");
 const attendance = require("./attendance");
+const permissions = require("./permissions");
 const { DatabaseSync } = require("node:sqlite");
 const {
   randomBytes,
@@ -447,13 +448,75 @@ function defaultAccess(role) {
   return access;
 }
 const nonPosViews = () => VIEW_KEYS.filter((v) => v !== "pos");
+const PERMISSION_SCHEMA = 1;
+const BUILTIN_ROLE_NAMES = new Set(Object.keys(roles));
+const ROLE_PURPOSE = {
+  Admin: "Company dashboard, accounting, people and settings",
+  "Finance & Accounting": "Finance, ledger, reports and reconciliation",
+  "Main cashier": "Main counter point of sale and collections",
+  "Butcher cashier": "Butcher counter point of sale and collections",
+  Bar: "Bar station tickets and requests",
+  Chef: "Kitchen station tickets",
+  "F&B": "Food and beverage operations",
+  Stock: "Stock balances, transfers and requests",
+  Purchaser: "Purchasing, suppliers and purchase orders",
+  HR: "Employees, leave, penalties and payroll",
+  Auditor: "Daily audit, custody and stock verification",
+  Waiter: "Mobile inbox and service requests",
+};
+function validRoleName(value) {
+  const label = String(value ?? "").trim().replace(/\s+/g, " ");
+  check(label.length >= 2 && label.length <= 40, "Role name must be 2–40 characters");
+  check(!/[<>"'`\\\u0000-\u001f]/.test(label), "Role name contains invalid characters");
+  return label;
+}
+function normalizePermissionInput(input) {
+  check(Array.isArray(input), "Permissions required");
+  const unknown = input.filter((k) => !permissions.isKnown(k));
+  check(!unknown.length, "Unknown permission: " + String(unknown[0]));
+  const expanded = permissions.expandDependencies(input);
+  const blocked = expanded.filter((k) => permissions.get(k)?.adminOnly);
+  check(!blocked.length, "That permission can only be used by Admin: " + String(blocked[0]));
+  const set = new Set(expanded);
+  return permissions.allKeys().filter((k) => set.has(k));
+}
+function validateRolePlatforms(value, permissionKeys) {
+  const derived = permissions.platformsForPermissions(permissionKeys);
+  if (value === undefined || value === null) return derived;
+  check(
+    Array.isArray(value) && value.length && value.every((p) => ["windows", "android"].includes(p)),
+    "Choose valid platforms",
+  );
+  const out = [...new Set(value)];
+  if (permissionKeys.some((k) => k.startsWith("pos."))) check(out.includes("windows"), "POS permissions require Windows");
+  return out;
+}
+function permissionMetaFor(role, extra = {}) {
+  const builtin = BUILTIN_ROLE_NAMES.has(role);
+  return {
+    builtin,
+    description: extra.description || ROLE_PURPOSE[role] || "Custom role",
+    platforms: extra.platforms || permissions.BUILTIN_PLATFORMS[role] || ["windows", "android"],
+    createdAt: extra.createdAt || null,
+    updatedAt: extra.updatedAt || null,
+    createdBy: extra.createdBy || null,
+  };
+}
+function adminPermissions() {
+  return permissions.allKeys();
+}
 function normalizeAccess(s) {
   s.access ||= {};
   s.roles ||= {};
+  s.rolePermissions ||= {};
+  s.roleMeta ||= {};
   const from = s.accessSchema || 1;
+  const migrating = !s.permissionSchema;
   for (const role of Object.keys(s.roles)) {
     if (role === "Admin") {
+      s.rolePermissions[role] = adminPermissions();
       s.access[role] = { views: nonPosViews(), actions: [...ACTION_KEYS] };
+      s.roleMeta[role] = permissionMetaFor(role, { ...s.roleMeta[role], builtin: true, platforms: ["windows", "android"] });
       continue;
     }
     let cur = s.access[role];
@@ -467,22 +530,59 @@ function normalizeAccess(s) {
       if (from < 6) cur = extendAccess(role, cur, ACCESS_EXTENSIONS_V6);
       if (!s.attendanceAccessMigrated) cur = extendAccess(role, cur, ACCESS_EXTENSIONS_V7);
     }
-    // POS is a cashier-only workspace; never carry it on another role.
-    if (!role.endsWith("cashier"))
+    // POS belongs to roles explicitly allowed to use the Point of Sale.
+    // Built-in compatibility keeps POS off non-cashier roles until new
+    // permission-based custom roles explicitly receive pos permissions.
+    if (BUILTIN_ROLE_NAMES.has(role) && !role.endsWith("cashier"))
       cur = { ...cur, views: cur.views.filter((v) => v !== "pos") };
-    s.access[role] = cur;
+    let keys = s.rolePermissions[role];
+    if (!Array.isArray(keys)) {
+      keys = permissions.permissionsFromLegacy(cur.views, cur.actions, role);
+    } else {
+      keys = permissions.expandDependencies(keys.filter((k) => permissions.isKnown(k)));
+      if (!keys.length && migrating && cur.views.length === 0 && cur.actions.length === 0) keys = [];
+    }
+    // Keep legacy views/actions exact so existing clients and tests retain
+    // their saved role capabilities.
+    const derived = permissions.deriveLegacyPermissions(keys);
+    s.rolePermissions[role] = keys;
+    s.access[role] = { views: derived.views, actions: derived.actions };
+    const existingMeta = s.roleMeta[role] || {};
+    s.roleMeta[role] = permissionMetaFor(role, {
+      ...existingMeta,
+      builtin: BUILTIN_ROLE_NAMES.has(role),
+      platforms: existingMeta.platforms || permissions.BUILTIN_PLATFORMS[role] || ["windows", "android"],
+    });
   }
+  // Remove stale role metadata and permission lists.
+  for (const map of [s.access, s.rolePermissions, s.roleMeta])
+    for (const role of Object.keys(map))
+      if (!Object.hasOwn(s.roles, role)) delete map[role];
   s.accessSchema = ACCESS_SCHEMA;
+  s.permissionSchema = PERMISSION_SCHEMA;
   s.attendanceAccessMigrated = true;
-  for (const role of Object.keys(s.access))
-    if (!Object.hasOwn(s.roles, role)) delete s.access[role];
   return s.access;
 }
 function accessOf(s, role) {
   const all = normalizeAccess(s);
   if (role === "Admin")
-    return { views: nonPosViews(), actions: [...ACTION_KEYS] };
-  return all[role] || { views: [], actions: [] };
+    return {
+      views: nonPosViews(),
+      actions: [...ACTION_KEYS],
+      permissions: adminPermissions(),
+      traits: permissions.traitsFor(adminPermissions(), role),
+      platforms: ["windows", "android"],
+    };
+  const legacy = all[role];
+  if (!legacy) return { views: [], actions: [], permissions: [], traits: {}, platforms: [] };
+  const keys = s.rolePermissions?.[role] || [];
+  return {
+    views: legacy.views,
+    actions: legacy.actions,
+    permissions: keys,
+    traits: permissions.traitsFor(keys, role),
+    platforms: s.roleMeta?.[role]?.platforms || ["windows", "android"],
+  };
 }
 // Kept for clients that still read the old module-permission list.
 function legacyTokens(access) {
@@ -620,6 +720,12 @@ function matches(u, pw) {
   );
 }
 function create(file) {
+  const business=require('./business'),dailySales=require('./daily-sales');
+  const day=()=>business.dateAt(Date.now(),loadCutoff());
+  function loadCutoff(){
+    const row=db.prepare("select json_extract(body,'$.dailyConfig.cutoff') as cutoff,json_extract(body,'$.dailyConfig.pendingCutoff.at') as pending from snapshots where id=1").get();
+    return row?.pending&&row.pending<=Date.now()?6:row?.cutoff??6
+  }
   const db = new DatabaseSync(file);
   db.exec(
     "pragma journal_mode=WAL; pragma busy_timeout=5000; create table if not exists snapshots (id integer primary key, body text); create table if not exists commands(id text primary key, actor text, version integer)",
@@ -630,6 +736,7 @@ function create(file) {
     if(db.prepare("select 1 from sqlite_master where type='table' and name='outbox'").get()&&db.prepare("select 1 from outbox limit 1").get())throw Error("Synchronize outstanding receipts before migrating allowances");
     db.prepare("VACUUM INTO ?").run(file+".before-inventory-"+Date.now()+".sqlite");
   }
+  const receipts=require("./receipts")(db);
   function load() {
     const state = JSON.parse(
       db.prepare("select body from snapshots where id=1").get()?.body || "null",
@@ -659,6 +766,17 @@ function create(file) {
       }
     }
     if (state) {
+      let menuMigrated = false;
+      if (state.menuCategoryVersion !== 1) {
+        state.settings ||= {};
+        if (!["product", "separate"].includes(state.settings.menuCategoryMode))
+          state.settings.menuCategoryMode = "product";
+        state.menuCategories ||= [];
+        for (const product of state.products || [])
+          if (product.menuCategoryId === undefined) product.menuCategoryId = null;
+        state.menuCategoryVersion = 1;
+        menuMigrated = true;
+      }
       for (const k of [
         "customers",
         "suppliers",
@@ -708,10 +826,15 @@ function create(file) {
       }
       collections.init(state);operations.init(state);pt.init(state);require('./meals').init(state);
       units.init(state);fifo.init(state);delivery.init(state);attendance.init(state);
+      if(state.dailyConfig?.pendingCutoff?.at<=Date.now()){state.dailyConfig.cutoff=state.dailyConfig.pendingCutoff.value;delete state.dailyConfig.pendingCutoff}
+      if(state.dailyConfig)business.open(state,business.dateAt(Date.now(),state.dailyConfig.cutoff));
+      const cashMigrated = state.dailyConfig
+        ? dailySales.migrateCash(state, business.dateAt(Date.now(), state.dailyConfig.cutoff))
+        : false;
       // Persist migrated table QR keys immediately so two reads never return different keys.
       const migrated=productsV2.migrate(state);
       if(migrated && upgrading) state.version++;
-      if (migrated || tableKeysMissing) save(state);
+      if (migrated || tableKeysMissing || cashMigrated || menuMigrated) save(state);
     }
     return state;
   }
@@ -726,6 +849,8 @@ function create(file) {
     check(!load(), "Already configured");
     let s = {
       inventoryVersion: 1,
+      menuCategoryVersion: 1,
+      menuCategories: [],
       version: 1,
       accounts: { ...accounts },
       roles: structuredClone(roles),
@@ -740,8 +865,21 @@ function create(file) {
         cap: 5,
         daily: 20,
         offlineHours: 24,
+        menuCategoryMode: "product",
       },
       accessSchema: ACCESS_SCHEMA,
+      permissionSchema: PERMISSION_SCHEMA,
+      rolePermissions: Object.fromEntries(
+        Object.keys(roles).map((r) => [
+          r,
+          r === "Admin"
+            ? adminPermissions()
+            : permissions.permissionsFromLegacy(defaultAccess(r).views, defaultAccess(r).actions, r),
+        ]),
+      ),
+      roleMeta: Object.fromEntries(
+        Object.keys(roles).map((r) => [r, permissionMetaFor(r, { builtin: true })]),
+      ),
       access: Object.fromEntries(
         Object.keys(roles).map((r) => [
           r,
@@ -974,6 +1112,7 @@ function create(file) {
   db.exec(
     "create table if not exists menu_assets(hash text primary key, mime text, bytes blob, width integer, height integer, size integer, created_at text)",
   );
+  const files=require("./purchase-reader").storage(db,load);
   function queue() {
     return db.prepare("select * from outbox order by sequence").all();
   }
@@ -1002,9 +1141,11 @@ function create(file) {
       const admin = u.role === "Admin",
         access = accessOf(s, u.role),
         canAct = (a) => admin || access.actions.includes(a),
+        canPerm = (k) => admin || (access.permissions || []).includes(k),
+        requirePerm = (k) => check(canPerm(k), "Permission denied: " + (permissions.get(k)?.label || k) + " (" + k + ")"),
         need = () => {};
       const capability=({specialSale:'sale',matchSpecial:'settle',employeeSale:'sale',collect:"settle",declarePayment:"settle",moveVisit:"settle",closeVisit:"settle",openDay:"close",assignVisit:"settle",replenish:"replace",materialUpdate:"stock"})[c.action]||c.action;
-      check(c.action==="operations"||canAct(capability), "Permission denied: " + (ACTION_DEFS[c.action] || c.action));
+      check(c.action==="dailySales"||c.action==="operations"||canAct(capability), "Permission denied: " + (ACTION_DEFS[c.action] || c.action));
       const d = c.date || day();
       check(
         /^\d{4}-\d\d-\d\d$/.test(d) &&
@@ -1278,7 +1419,7 @@ function create(file) {
         }
         return { allocations, net, vat: 0 };
       };
-      const rights=inventory.rights(u);
+      const rights=inventory.rights(u,s);
       const writable=loc=>check(rights[loc]==="write","Permission denied for inventory "+loc);
       const movement = (id, n, reason, reference, other) => {
         let i = find(s.stock, id);
@@ -1330,20 +1471,61 @@ function create(file) {
             position > 0,
           "Invalid category options",
         );
+        const current = input.id ? find(s.categories, input.id) : null;
+        const rawParent =
+          input.parentId !== undefined ? input.parentId : current?.parentId;
+        let parentId = null;
+        if (rawParent !== null && rawParent !== undefined && rawParent !== "" && +rawParent !== 0) {
+          const parent = find(s.categories, rawParent);
+          let cursor = parent.id,
+            seen = new Set();
+          while (cursor) {
+            check(
+              !current || cursor !== current.id,
+              "Category cannot be placed inside itself or a subcategory",
+            );
+            check(!seen.has(cursor), "Circular category hierarchy");
+            seen.add(cursor);
+            cursor = s.categories.find((g) => g.id === cursor)?.parentId || null;
+          }
+          check(
+            parent.scope === "Both" || parent.scope === scope,
+            "Subcategory counter must fit its parent category",
+          );
+          check(
+            parent.active || input.active === false,
+            "Parent category is archived",
+          );
+          parentId = parent.id;
+        }
         return {
           name: label,
           scope,
           color,
           position,
           active: input.active !== false,
+          parentId,
         };
       };
       const cashEvent=(kind,fields)=>add(s.cashEvents,{kind,time:new Date().toISOString(),...fields});
+      if(s.dailyConfig){
+        if(c.action==="operations"&&["open","close","issue","finish","pay"].includes(c.op)||["deliverySettle","matchSpecial"].includes(c.action))throw Error("Use Daily sales");
+        if(["sale","specialSale","employeeSale"].includes(c.action))check(!c.provider,"Record transfers through daily totals");
+      }
       operations.guard(s,c,d,day(),u);
       if(["settle","cancelSale"].includes(c.action))check(!s.sales.find(x=>x.id===+c.id)?.grouped,"Review payment allocations first");
-      switch (c.action) {
+      const purchasing = require("./purchase-flow");
+      const flow = c.action==="purchase" && c.purchaseVersion===3
+        ? purchasing.prepare({s,c,user,role:u.role,admin,d,find,add,files,writable,money,movement,stockAccount,journal}) : null;
+      if(flow?.post)c={action:"purchase",date:d,version:c.version,key:c.key,...flow.post};
+      if(flow&&!flow.post)detail=flow.detail;
+      else switch (c.action) {
+        case "dailySales":
+          check(!enqueue&&d===day(),"Use current business day online");
+          dailySales.apply({s,c,d,u,admin,check,find,add,journal,balance,money,requirePerm});
+          detail=c.op;break;
         case "mealPlan":case "assignMeals":
-          check((admin||u.role==="HR"&&c.action==="assignMeals")&&!enqueue&&d===day(),"Allowance administration requires online access");
+          check((admin||(c.action==="assignMeals"&&canAct("assignMeals")))&&!enqueue&&d===day(),"Allowance administration requires online access");
           require("./meals").configure({s,c,d,add,money,find,check,notify:operations.notify});break;
         case "operations":
           check(!enqueue,"Online only");
@@ -1352,15 +1534,31 @@ function create(file) {
           check(!enqueue,"PT entries require a connection");
           detail=pt.apply({action:c.action,s,c,d,today:day(),user,role:u.role,admin,check,find,add,journal,balance,money,name});break;
         case "deliveryApp": {
-          check(admin, "Permission denied");
+          check(admin || canAct("deliveryApp"), "Permission denied");
           const nameText = name(c.name);
-          if (c.id) {
-            const app = find(s.deliveryApps, c.id);
-            app.name = nameText;
-            app.code = String(c.code || "").trim().slice(0, 40);
-            app.notes = String(c.notes || "").trim().slice(0, 200);
-            app.active = c.active !== false;
-            detail = app.name;
+          const existing = c.id ? find(s.deliveryApps, c.id) : null;
+          const markup =
+            c.markup === undefined ? existing?.markup || 0 : +c.markup;
+          const commission =
+            c.commission === undefined
+              ? existing?.commission || 0
+              : +c.commission;
+          check(
+            [markup, commission].every(
+              (x) => Number.isFinite(x) && x >= 0,
+            ) &&
+              markup <= 1000 &&
+              commission < 100,
+            "Check markup and commission percentages",
+          );
+          if (existing) {
+            existing.name = nameText;
+            existing.code = String(c.code || "").trim().slice(0, 40);
+            existing.notes = String(c.notes || "").trim().slice(0, 200);
+            existing.active = c.active !== false;
+            existing.markup = markup;
+            existing.commission = commission;
+            detail = existing.name;
           } else {
             check(
               !s.deliveryApps.some((a) => a.name.toLowerCase() === nameText.toLowerCase()),
@@ -1371,6 +1569,8 @@ function create(file) {
               code: String(c.code || "").trim().slice(0, 40),
               notes: String(c.notes || "").trim().slice(0, 200),
               active: true,
+              markup,
+              commission,
             });
             detail = app.name;
           }
@@ -1411,6 +1611,17 @@ function create(file) {
           const assigned=[...new Set([c.role,...(c.roles||[])])];
           check(assigned.every(r=>Object.hasOwn(s.roles,r)));
           let values = { user: id, role: c.role, roles:assigned, active: c.active !== false };
+          if(s.dailyConfig&&c.employeeId!==undefined){
+            const person=c.employeeId?find(s.people,c.employeeId):null;
+            check(!person||!s.users.some(a=>a.user!==id&&a.employeeId===person.id),"Employee already has an account");
+            if(person){
+              check(!person.cash||assigned.includes("Waiter"),"Return working money before changing roles");
+              person.role=assigned.includes("Waiter")?"Waiter":c.role;
+            }
+            values.employeeId=person?.id||null;
+            delete s.dailyConfig.waiters[id];
+            if(person&&assigned.includes("Waiter"))s.dailyConfig.waiters[id]=person.id;
+          }
           if(c.inventory!==undefined){
             const grants=inventory.none();
             for(const loc of inventory.locations){
@@ -1429,8 +1640,103 @@ function create(file) {
         }
         case "role": {
           authorize();
-          check(c.role !== "Admin" && Object.hasOwn(s.roles, c.role));
           normalizeAccess(s);
+          const now = new Date().toISOString();
+          if (["create", "duplicate", "update", "rename", "delete"].includes(c.op)) {
+            if (c.op === "create" || c.op === "duplicate") {
+              const roleName = validRoleName(c.name || c.role);
+              check(roleName !== "Admin", "Admin role is protected");
+              check(
+                !Object.keys(s.roles).some((r) => r.toLowerCase() === roleName.toLowerCase()),
+                "Role already exists",
+              );
+              let inputs = Array.isArray(c.permissions) ? c.permissions : [];
+              if (c.op === "duplicate") {
+                const source = c.copyFrom || c.fromRole || "";
+                check(Object.hasOwn(s.roles, source), "Copy-from role not found");
+                if (!Array.isArray(c.permissions)) inputs = [...(s.rolePermissions[source] || [])];
+              } else if (c.copyFrom) {
+                check(Object.hasOwn(s.roles, c.copyFrom), "Copy-from role not found");
+                inputs = [...new Set([...(s.rolePermissions[c.copyFrom] || []), ...inputs])];
+              }
+              const perms = normalizePermissionInput(inputs);
+              const platforms = validateRolePlatforms(c.platforms, perms);
+              s.roles[roleName] = [];
+              s.rolePermissions[roleName] = perms;
+              s.roleMeta[roleName] = {
+                builtin: false,
+                description: String(c.description || "").trim().slice(0, 240),
+                platforms,
+                createdAt: now,
+                updatedAt: now,
+                createdBy: user,
+              };
+              s.access[roleName] = permissions.deriveLegacyPermissions(perms);
+              detail = `created role ${roleName} · ${perms.length} permissions`;
+              break;
+            }
+            if (c.op === "update") {
+              const roleName = validRoleName(c.role || c.name);
+              check(roleName !== "Admin" && Object.hasOwn(s.roles, roleName), "Role not found");
+              let perms = s.rolePermissions[roleName] || [];
+              if (Array.isArray(c.permissions)) perms = normalizePermissionInput(c.permissions);
+              else if (c.copyFrom) {
+                check(Object.hasOwn(s.roles, c.copyFrom), "Copy-from role not found");
+                perms = [...(s.rolePermissions[c.copyFrom] || [])];
+              } else perms = normalizePermissionInput(perms);
+              const meta = s.roleMeta[roleName] || permissionMetaFor(roleName);
+              const platforms = validateRolePlatforms(
+                c.platforms !== undefined ? c.platforms : meta.platforms,
+                perms,
+              );
+              s.rolePermissions[roleName] = perms;
+              s.roleMeta[roleName] = {
+                ...meta,
+                builtin: BUILTIN_ROLE_NAMES.has(roleName),
+                description: c.description !== undefined ? String(c.description).trim().slice(0, 240) : (meta.description || ""),
+                platforms,
+                updatedAt: now,
+              };
+              s.access[roleName] = permissions.deriveLegacyPermissions(perms);
+              const derived = permissions.deriveLegacyPermissions(perms);
+              detail = `${perms.length} permissions · ${derived.views.length} views, ${derived.actions.length} actions`;
+              break;
+            }
+            if (c.op === "rename") {
+              const oldName = validRoleName(c.role);
+              const newName = validRoleName(c.name);
+              check(!BUILTIN_ROLE_NAMES.has(oldName), "Default roles cannot be renamed");
+              check(Object.hasOwn(s.roles, oldName), "Role not found");
+              check(newName !== "Admin" && !Object.hasOwn(s.roles, newName), "Role already exists");
+              check(!s.users.some((x) => (x.roles || [x.role]).includes(oldName)), "Reassign users before renaming this role");
+              s.roles[newName] = s.roles[oldName];
+              delete s.roles[oldName];
+              s.rolePermissions[newName] = s.rolePermissions[oldName];
+              delete s.rolePermissions[oldName];
+              s.roleMeta[newName] = { ...s.roleMeta[oldName], updatedAt: now };
+              delete s.roleMeta[oldName];
+              if (s.denied?.[oldName]) { s.denied[newName] = s.denied[oldName]; delete s.denied[oldName]; }
+              s.access[newName] = permissions.deriveLegacyPermissions(s.rolePermissions[newName]);
+              delete s.access[oldName];
+              detail = `renamed role ${oldName} to ${newName}`;
+              break;
+            }
+            if (c.op === "delete") {
+              const roleName = validRoleName(c.role);
+              check(!BUILTIN_ROLE_NAMES.has(roleName), "Default roles cannot be deleted");
+              check(Object.hasOwn(s.roles, roleName), "Role not found");
+              check(!s.users.some((x) => (x.roles || [x.role]).includes(roleName)), "Reassign users before deleting this role");
+              delete s.roles[roleName];
+              delete s.rolePermissions[roleName];
+              delete s.roleMeta[roleName];
+              delete s.access[roleName];
+              if (s.denied) delete s.denied[roleName];
+              detail = `deleted role ${roleName}`;
+              break;
+            }
+          }
+          // Legacy role editor API: {role, views, actions} or {role, permissions, denied}
+          check(c.role !== "Admin" && Object.hasOwn(s.roles, c.role));
           let next;
           if (Array.isArray(c.views) || Array.isArray(c.actions)) {
             check(
@@ -1480,6 +1786,17 @@ function create(file) {
             s.denied ||= {};
             s.denied[c.role] = c.denied || [];
           }
+          const preserved = (s.rolePermissions[c.role] || []).filter((k) => {
+            const def = permissions.get(k);
+            return def && !def.legacy.views.length && !def.legacy.actions.length;
+          });
+          const converted = permissions.permissionsFromLegacy(next.views, next.actions);
+          const merged = permissions.allKeys().filter((k) => new Set([...converted, ...preserved]).has(k));
+          s.rolePermissions[c.role] = merged;
+          s.roleMeta[c.role] = permissionMetaFor(c.role, {
+            ...s.roleMeta[c.role],
+            builtin: BUILTIN_ROLE_NAMES.has(c.role),
+          });
           s.access[c.role] = next;
           detail =
             next.views.length + " views, " + next.actions.length + " actions";
@@ -1513,9 +1830,18 @@ function create(file) {
           };
           if (c.id) {
             const current = find(s.customers, c.id);
+            const changed = (keys) => keys.some((k) => (current[k] ?? "") !== (fields[k] ?? ""));
+            if (changed(["name", "phone", "email", "address", "notes"])) requirePerm("customers.edit.basic");
+            if ((current.tin ?? "") !== fields.tin) requirePerm("customers.edit.tax");
+            if ((current.creditLimit ?? 0) !== fields.creditLimit) requirePerm("customers.edit.credit");
+            if (!!current.active !== !!fields.active)
+              requirePerm(fields.active ? "customers.activate" : "customers.deactivate");
             detail = JSON.stringify(current);
             Object.assign(current, fields);
-          } else add(s.customers, fields);
+          } else {
+            requirePerm("customers.create");
+            add(s.customers, fields);
+          }
           break;
         }
         case "supplier": {
@@ -1525,7 +1851,7 @@ function create(file) {
           if (email) check(/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email), "Check email address");
           const tin = String(c.tin || "").trim();
           check(!tin || /^\d{10}$/.test(tin), "Use the ten digit supplier TIN");
-          const terms = Number(c.termsDays || 0);
+          const terms = Number(c.termsDays ?? (c.id?find(s.suppliers,c.id).termsDays:0) ?? 0);
           check(Number.isInteger(terms) && terms >= 0 && terms <= 180, "Payment terms must be 0–180 days");
           check(
             !s.suppliers.some(
@@ -1543,6 +1869,7 @@ function create(file) {
             phone,
             email,
             termsDays: terms,
+            ...(Array.isArray(c.materialIds)?{materialIds:[...new Set(c.materialIds.map(id=>{check(s.materials.some(m=>m.materialId===+id),"Check supplier material");return +id}))]}:{}),
             address: String(c.address || "").trim().slice(0, 240),
             category: String(c.category || "").trim().slice(0, 80),
             notes: String(c.notes || "").trim().slice(0, 300),
@@ -1550,9 +1877,21 @@ function create(file) {
           };
           if (c.id) {
             const current = find(s.suppliers, c.id);
+            const changed = (keys) => keys.some((k) => (current[k] ?? "") !== (fields[k] ?? ""));
+            if (changed(["name", "phone", "email", "address", "category", "notes"])) requirePerm("suppliers.edit.basic");
+            if ((current.tin ?? "") !== fields.tin) requirePerm("suppliers.edit.tax");
+            if ((current.termsDays ?? 0) !== fields.termsDays) requirePerm("suppliers.edit.terms");
+            if (fields.materialIds !== undefined && JSON.stringify(current.materialIds || []) !== JSON.stringify(fields.materialIds || [])) {
+              requirePerm("suppliers.edit.materials");
+            }
+            if (!!current.active !== !!fields.active)
+              requirePerm(fields.active ? "suppliers.activate" : "suppliers.deactivate");
             detail = JSON.stringify(current);
             Object.assign(current, fields);
-          } else add(s.suppliers, fields);
+          } else {
+            requirePerm("suppliers.create");
+            add(s.suppliers, fields);
+          }
           break;
         }
         case "bankAccount": {
@@ -1775,11 +2114,11 @@ function create(file) {
             const prevQty = prev.reduce((n, l) => n + l.qty, 0);
             const prevNet = prev.reduce((n, l) => n + l.net, 0);
             const prevVat = prev.reduce((n, l) => n + l.vat, 0);
-            const remainingQty = a.qty - prevQty;
+            const remainingQty = Math.min(a.qty,a.correctedQty??a.qty) - prevQty;
             check(q <= remainingQty, "Return quantity exceeds the quantity still on this bill");
             const remNet = a.net - prevNet, remVat = (a.vat || 0) - prevVat;
             let net, vat;
-            if (q === remainingQty) {
+            if (q === a.qty-prevQty) {
               net = remNet;
               vat = remVat;
             } else {
@@ -1844,6 +2183,7 @@ function create(file) {
             controlAccounts.push(+s.purchasePaymentAccount);
           if (s.supplierCreditAccount)
             controlAccounts.push(+s.supplierCreditAccount);
+          if(s.paymentDifferenceAccount)controlAccounts.push(+s.paymentDifferenceAccount);
           check(
             c.lines.every((l) => !controlAccounts.includes(+l[0])),
             "Use the source workflow for control accounts",
@@ -1926,10 +2266,10 @@ function create(file) {
             code,
             name: name(c.name),
             role: name(c.role),
-            salary: money(c.salary, true),
-            meal: money(c.meal, true),
+            salary: c.salary === undefined ? (prior?.salary || 0) : money(c.salary, true),
+            meal: c.meal === undefined ? (prior?.meal || 0) : money(c.meal, true),
             active: c.active !== false,
-            mealRates: {},
+            mealRates: prior?.mealRates ? { ...prior.mealRates } : {},
             phone: txt(c.phone, prior?.phone || "", 40),
             email,
             tin,
@@ -1958,7 +2298,23 @@ function create(file) {
             check(Number.isInteger(+rate) && +rate >= 0 && +rate <= 100);
             fields.mealRates[id] = +rate;
           }
+          if (c.mealRates !== undefined) {
+            // Explicit meal-rate update replaces the previous map.
+            fields.mealRates = {};
+            for (let [id, rate] of Object.entries(c.mealRates || {})) {
+              find(s.products, id);
+              check(Number.isInteger(+rate) && +rate >= 0 && +rate <= 100);
+              fields.mealRates[id] = +rate;
+            }
+          }
           if (prior) {
+            const changed = (keys) => keys.some((k) => JSON.stringify(prior[k] ?? null) !== JSON.stringify(fields[k] ?? null));
+            if (changed(["code", "name", "role", "phone", "email", "tin", "pensionNo", "department", "startDate", "contractType", "contractEnd", "bankName", "bankAccount", "address", "emergencyName", "emergencyPhone", "leaveDays", "notes"])) {
+              requirePerm("employees.edit.basic");
+            }
+            if (changed(["salary", "meal", "mealRates", "pensionable"])) requirePerm("employees.edit.compensation");
+            if (!!prior.active !== !!fields.active)
+              requirePerm(fields.active ? "employees.activate" : "employees.deactivate");
             check(
               !prior.cash || (fields.active && fields.role === prior.role),
               "Settle cash first",
@@ -1966,6 +2322,7 @@ function create(file) {
             detail = JSON.stringify(prior);
             Object.assign(prior, fields);
           } else {
+            requirePerm("employees.create");
             add(s.people, { ...fields, cash: 0 });
             s.penalties ||= [];
             s.leaves ||= [];
@@ -2540,6 +2897,7 @@ function create(file) {
           let supplier = supplierRec.name,
             tin = supplierRec.tin || String(c.tin || "").trim();
           const supplierId = supplierRec.id;
+          if(invoice==="Invoice"&&!flow)purchasing.assertUnique(s,purchasing.identity(s,{ref,tin,supplierId}));
           check(
             !s.purchases.some(
               (x) =>
@@ -2641,7 +2999,20 @@ function create(file) {
             extraction.postedBy = user;
             extraction.postedAt = new Date().toISOString();
           }
+          flow?.after(batch);
+          const variance=flow?.payment?.difference||0;
+          if(variance){
+            let code=s.paymentDifferenceAccount;
+            if(!code){
+              code=2060;
+              while(s.accounts[code])code++;
+              s.paymentDifferenceAccount=code;
+              s.accounts[code]="Purchase payment differences";
+            }
+            batch.differenceAccount=code;
+          }
           const paid = paidPurchaseJournal("Purchase · " + supplier + " " + ref, [
+            ...(variance?[[batch.differenceAccount,variance]]:[]),
             ...stockLinesByStore(
               allocations.map((a) => ({ store: a.store, value: a.net })),
             ),
@@ -2663,6 +3034,15 @@ function create(file) {
           const b = find(s.purchases, c.id);
           check(b.state !== "Reversed", "Reversed purchases cannot take documents");
           const kind = String(c.kind || "Other");
+          if(c.fileId){
+            const f=files.read(c.fileId,user,admin);
+            check(["Other","Withholding","Other payment"].includes(f.kind),"Use the invoice review form");
+            if(!admin)for(const row of b.allocations||[])writable(row.store);
+            b.documents||=[];
+            check(b.documents.length<20,"Maximum 20 documents");
+            if(!b.documents.some(x=>x.fileId===f.id))b.documents.push({id:b.documents.length+1,fileId:f.id,kind:f.kind,mime:f.mime,hash:f.hash,fileName:f.fileName,bytes:f.size,actor:user,at:new Date().toISOString()});
+            break;
+          }
           check(
             ["Invoice", "Withholding", "Other payment", "Other"].includes(kind),
             "Choose a document type",
@@ -2723,6 +3103,7 @@ function create(file) {
             else i.cost = row.priorCost;
             fifo.refreshItem(s, i);
           }
+          for(const q of s.purchaseReviews||[])if(q.purchaseId===b.id&&q.state==="Pending")q.state="Cancelled";
           b.state = "Reversed";
           b.reversedBy = user;
           b.reason = detail;
@@ -2738,7 +3119,8 @@ function create(file) {
           const reversal = journal("Reverse purchase " + b.ref + " · " + detail, [
             ...reverseStock,
             [1090, -b.vat],
-            [settlementAccount, b.net + b.vat],
+            ...(b.payment?.difference?[[b.differenceAccount,-b.payment.difference]]:[]),
+            [settlementAccount, b.payment?.actual??(b.net + b.vat)],
           ]);
           b.reversedJournalId = reversal.id;
           break;
@@ -2813,6 +3195,7 @@ function create(file) {
           const o = find(s.orders, c.id);
           check(["Approved", "Partially received"].includes(o.state), "Only an approved purchase order can be received");
           const ref = purchaseRef(c.invoice, c.ref);
+          if(c.invoice==="Invoice")purchasing.assertUnique(s,purchasing.identity(s,{ref,supplierId:o.supplierId,tin:o.tin}));
           check(
             !s.purchases.some(
               (x) =>
@@ -2981,6 +3364,77 @@ function create(file) {
         case "count":
         case "waste": {
           need("stock");
+          if (c.kind === "add" || c.kind === "decrease") {
+            check(admin, "Administrator required");
+            const add = c.kind === "add";
+            let i = c.item ? find(s.stock, c.item) : null;
+            if (i && c.store && i.store !== name(c.store)) i = null;
+            const store = c.store ? name(c.store) : i?.store;
+            check(
+              store && inventory.locations.includes(store),
+              "Choose a valid inventory location",
+            );
+            writable(store);
+            if (!i) {
+              const material =
+                c.materialId != null
+                  ? (s.materials || []).find((m) => m.materialId === +c.materialId) ||
+                    s.stock.find((x) => x.materialId === +c.materialId)
+                  : null;
+              check(material, add ? "Choose a material" : "Select stock at this location");
+              i = add
+                ? destItem(material, { store })
+                : s.stock.find(
+                    (x) => x.materialId === material.materialId && x.store === store,
+                  );
+              check(i, "No stock at this location for " + material.name);
+            }
+            const { q } = baseQty(i, { qty: c.qty, pack: c.pack });
+            const delta = add ? q : -q;
+            if (!add) check(i.q >= q, "Insufficient " + i.name + " at " + i.store);
+            const reason = name(c.reason);
+            const reference =
+              String(c.reference || "").trim().slice(0, 120) ||
+              (add ? "Manual add" : "Stock adjustment");
+            movement(i.id, delta, reason, reference);
+            const mv = s.moves.at(-1);
+            if (mv) mv.type = add ? "Manual add" : "Stock adjustment";
+            if (add) {
+              const unitCost = i.cost || i.buyingPrice || 0;
+              const value = Math.round((delta * unitCost) / 1000);
+              fifo.receive(s, i, delta, value, "Manual add", d);
+              if (value)
+                journal(
+                  "Manual stock add · " +
+                    i.name +
+                    " · " +
+                    i.store +
+                    " · " +
+                    reason,
+                  [
+                    [stockAccount(i.store), value],
+                    [5060, -value],
+                  ],
+                );
+            } else {
+              const consumed = fifo.consume(s, i, -delta);
+              if (consumed.value)
+                journal(
+                  "Stock decrease · " +
+                    i.name +
+                    " · " +
+                    i.store +
+                    " · " +
+                    reason,
+                  [
+                    [stockAccount(i.store), -consumed.value],
+                    [5060, consumed.value],
+                  ],
+                );
+            }
+            detail = i.name + " · " + delta / 1000 + " " + i.unit + " · " + i.store;
+            break;
+          }
           let i = find(s.stock, c.item);
           writable(i.store);
           let q =
@@ -3007,6 +3461,35 @@ function create(file) {
           let fields = categoryFields(c);
           if (c.id) {
             const current = find(s.categories, c.id);
+            if ((current.name || "") !== (fields.name || "")) requirePerm("categories.edit.basic");
+            if ((current.scope || "Both") !== (fields.scope || "Both")) requirePerm("categories.edit.scope");
+            if ((current.parentId || null) !== (fields.parentId || null)) requirePerm("categories.edit.basic");
+            if (!!current.active !== !!fields.active)
+              requirePerm(fields.active ? "categories.activate" : "categories.archive");
+            const descendants = [];
+            for (const g of s.categories) {
+              if (g.id === current.id) continue;
+              let cursor = g.parentId,
+                seen = new Set();
+              while (cursor && !seen.has(cursor)) {
+                if (cursor === current.id) {
+                  descendants.push(g);
+                  break;
+                }
+                seen.add(cursor);
+                cursor = s.categories.find((x) => x.id === cursor)?.parentId || null;
+              }
+            }
+            for (const g of descendants) {
+              check(
+                fields.active || !g.active,
+                "Archive or move active subcategories first",
+              );
+              check(
+                fields.scope === "Both" || fields.scope === g.scope,
+                "Subcategory counter does not fit this category scope",
+              );
+            }
             for (const p of s.products.filter(
               (p) => p.categoryId === current.id,
             )) {
@@ -3021,9 +3504,11 @@ function create(file) {
             detail = JSON.stringify({ before: { ...current }, after: fields });
             Object.assign(current, fields);
           } else {
+            requirePerm("categories.create");
             add(s.categories, fields);
             detail = fields.name;
           }
+          if (s.dailyConfig) dailySales.validateConfig(s);
           break;
         }
         case "mergeCategory": {
@@ -3032,6 +3517,10 @@ function create(file) {
           check(
             from.id !== to.id && to.active && from.active,
             "Choose another active category",
+          );
+          check(
+            !s.categories.some((g) => g.parentId === from.id),
+            "Move or merge subcategories before merging this category",
           );
           for (const p of s.products.filter((p) => p.categoryId === from.id)) {
             check(
@@ -3042,12 +3531,18 @@ function create(file) {
             p.category = to.name;
           }
           from.active = false;
-          detail = from.name + " → " + to.name;
+          detail = from.name + " -> " + to.name;
+          if (s.dailyConfig) dailySales.validateConfig(s);
           break;
         }
         case "product": {
           const service=!!c.isService, defaultQty=Number(c.defaultQty??1),age=Number(c.age||0);
           const existingProduct = c.id ? find(s.products, c.id) : null;
+          if (
+            existingProduct &&
+            c.menuImage !== undefined &&
+            (c.menuImage || "") !== (existingProduct.menuImage || "")
+          ) requirePerm("products.edit.menu_image");
           const station=productsV2.route(c.terminal,c.station);
           check(!c.id || !c.revision || existingProduct.revision===+c.revision,"Product changed. Reopen it before saving.");
           check(c.terminal==="Main"||!service,"Services require Main");
@@ -3058,6 +3553,7 @@ function create(file) {
           check(!c.color||/^#[a-f0-9]{6}$/i.test(c.color));
           const {recipe,recipeInputs}=service?{recipe:[],recipeInputs:[]}:
             productsV2.recipe(s,c,station,loc=>admin || ["read","write"].includes(rights[loc]));
+          if (c.categoryId === "new") requirePerm("categories.create");
           const group =
             c.categoryId === "new"
               ? add(s.categories, categoryFields({ name: c.newCategory }))
@@ -3085,6 +3581,11 @@ function create(file) {
           }
           check(!barcode||barcode!==sku,"SKU or barcode already in use");
           const menuData = menu.menuFields(c, existingProduct);
+          if (menuData.menuCategoryId != null)
+            check(
+              (s.menuCategories || []).some((g) => g.id === menuData.menuCategoryId),
+              "Choose a valid menu category",
+            );
           check(
             !menuData.menuImage ||
               !!db.prepare("select 1 from menu_assets where hash=?").get(menuData.menuImage),
@@ -3109,16 +3610,129 @@ function create(file) {
           };
           if (c.id) {
             let old = existingProduct;
+            const changed = (keys) => keys.some((k) => JSON.stringify(old?.[k] ?? null) !== JSON.stringify(fields[k] ?? null));
+            if (changed(["name", "categoryId", "sku", "barcode", "aliases", "description", "comment", "favorite", "color", "image"])) {
+              requirePerm("products.edit.basic");
+            }
+            if ((old?.price ?? 0) !== fields.price) requirePerm("products.edit.price");
+            if (!!old?.taxExempt !== !!fields.taxExempt) requirePerm("products.edit.tax");
+            if (changed(["terminal", "station", "isService", "age", "defaultQty"])) requirePerm("products.edit.settings");
+            if (JSON.stringify(old?.recipe || []) !== JSON.stringify(fields.recipe || []) ||
+                JSON.stringify(old?.recipeInputs || []) !== JSON.stringify(fields.recipeInputs || [])) {
+              requirePerm("products.edit.recipe");
+            }
+            if (changed(["menuVisible", "menuName", "menuDescription", "menuCategoryId"])) requirePerm("products.edit.menu_listing");
+            if ((old?.menuImage || "") !== (fields.menuImage || "")) requirePerm("products.edit.menu_image");
+            if (!!old?.active !== !!fields.active)
+              requirePerm(fields.active ? "products.activate" : "products.archive");
             productsV2.remember(s,old);
             detail = JSON.stringify(old);
             Object.assign(old, fields);
-          } else add(s.products, fields);
+          } else {
+            requirePerm("products.create");
+            add(s.products, fields);
+          }
+          if (s.dailyConfig) dailySales.validateConfig(s);
           break;
         }
         case "menuSettings": {
           check(admin, "Admin access required");
+          if (c.op === "menuCategory") {
+            const label = name(c.name).slice(0, 60);
+            s.menuCategories ||= [];
+            const current = c.id ? find(s.menuCategories, c.id) : null;
+            check(
+              !s.menuCategories.some(
+                (x) =>
+                  x !== current &&
+                  x.name.normalize("NFKC").toLowerCase() ===
+                    label.normalize("NFKC").toLowerCase(),
+              ),
+              "Menu category name already in use",
+            );
+            const position =
+              c.position === undefined || c.position === "" || c.position === null
+                ? current?.position ??
+                  s.menuCategories.reduce((m, x) => Math.max(m, +x.position || 0), 0) + 1
+                : Number(c.position);
+            check(
+              Number.isInteger(position) && position > 0,
+              "Check menu category display order",
+            );
+            const active =
+              c.active === undefined ? current?.active !== false : !!c.active;
+            if (current) Object.assign(current, { name: label, position, active });
+            else
+              s.menuCategories.push({
+                id: s.menuCategories.reduce((m, x) => Math.max(m, +x.id || 0), 0) + 1,
+                name: label,
+                position,
+                active,
+              });
+            detail = label;
+            break;
+          }
+          if (c.op === "menuCategoryRemove") {
+            const current = find(s.menuCategories, c.id);
+            for (const p of s.products || [])
+              if (p.menuCategoryId === current.id) p.menuCategoryId = null;
+            s.menuCategories = s.menuCategories.filter((x) => x.id !== current.id);
+            detail = current.name;
+            break;
+          }
+          if (c.op === "menuAssign") {
+            const category = find(s.menuCategories, c.category);
+            const ids = [
+              ...new Set((Array.isArray(c.products) ? c.products : []).map(Number)),
+            ];
+            const selected = new Set(ids);
+            for (const id of ids) {
+              const product = find(s.products, id);
+              product.menuCategoryId = category.id;
+            }
+            for (const p of s.products || [])
+              if (p.menuCategoryId === category.id && !selected.has(p.id))
+                p.menuCategoryId = null;
+            detail = category.name + " - " + ids.length + " products";
+            break;
+          }
+          if (c.op) throw Error("Unknown menu operation");
+          const mode =
+            c.categoryMode === undefined
+              ? s.settings?.menuCategoryMode || "product"
+              : c.categoryMode;
+          check(
+            ["product", "separate"].includes(mode),
+            "Choose a menu category mode",
+          );
           s.menuSite = menu.normalizeSettings(c, s.menuSite || {});
-          detail = s.menuSite.siteUrl + " · " + s.menuSite.poster.paper + " · " + s.menuSite.poster.qrSizeMm + " mm";
+          s.settings = { ...(s.settings || {}), menuCategoryMode: mode };
+          if (mode === "separate") {
+            s.menuCategories ||= [];
+            if (!s.menuCategories.length && (s.categories || []).length) {
+              s.menuCategories = s.categories.map((g) => ({
+                id: g.id,
+                name: g.name,
+                position: g.position || 1,
+                active: g.active !== false,
+              }));
+              for (const p of s.products || [])
+                if (
+                  p.menuCategoryId == null &&
+                  s.menuCategories.some((m) => m.id === p.categoryId)
+                )
+                  p.menuCategoryId = p.categoryId;
+            }
+          }
+          detail =
+            s.menuSite.siteUrl +
+            " - " +
+            mode +
+            " - " +
+            s.menuSite.poster.paper +
+            " - " +
+            s.menuSite.poster.qrSizeMm +
+            " mm";
           break;
         }
         case "receiptSettings": {
@@ -3236,6 +3850,7 @@ function create(file) {
         case "specialSale":
         case "employeeSale":
         case "sale": {
+          const simple=!!s.dailyConfig&&(!c.catalog||c.dailyVersion===1);
           const special=c.action==="specialSale"
           if(special)check(!enqueue&&d===day()&&!c.catalog&&canAct("discount")&&canAct("settle")&&!+c.discount,"Online special discount permission required")
           const meal=c.action==="employeeSale";
@@ -3254,6 +3869,7 @@ function create(file) {
             : null;
           if (deliveryApp) {
             check(deliveryApp.active !== false, "Delivery app is inactive");
+            if(simple)check(terminal==="Main"&&!meal&&!special,"Use Main cashier for delivery");
             c.invoice = "Invoice";
             c.service = "Delivery";
             c.table = "";
@@ -3267,7 +3883,7 @@ function create(file) {
             meal || deliveryApp || (waiter.active && waiter.role === "Waiter"),
             "Choose active waiter",
           );
-          check(["Invoice", "Non-invoice"].includes(c.invoice));
+          if(!simple)check(["Invoice", "Non-invoice"].includes(c.invoice));
           check(
             Array.isArray(c.cart) &&
               new Set(c.cart.map((row) => +row[0])).size === c.cart.length,
@@ -3293,7 +3909,8 @@ function create(file) {
                 (Number.isSafeInteger(quoted.price) && quoted.price > 0),
               "Check offline price snapshot",
             );
-            const unitPrice = quoted ? quoted.price : p.price;
+            const basePrice = quoted ? quoted.price : p.price;
+            const unitPrice = simple&&deliveryApp?Math.round(basePrice*(100+(deliveryApp.markup||0))/100):basePrice;
             check(!p.age||Number(c.ageConfirmed?.[pid])===p.age,"Confirm minimum age before sale");
             let used = p.recipe.map(([item, q]) => {
               const scaled = Math.round(q * n);
@@ -3323,6 +3940,7 @@ function create(file) {
               name: p.name,
               price: unitPrice,
               catalogPrice: current.price,
+              buyingValue:simple?Math.round((require("./staff-prices").price(s,current)??0)*n):undefined,
               n,
               station: p.station,
               used,
@@ -3348,7 +3966,8 @@ function create(file) {
               });
           }
           check(total > 0, "Empty order");
-          const payment=meal?require("./meals").checkout({s,c,d,lines,total,check,find,verified,money,add,id}):null;
+          const payment=meal?require(simple?"./staff-prices":"./meals").checkout({s,c,d,lines,total,check,find,verified,money,add,id}):null;
+          if(simple&&meal)total=lines.reduce((n,l)=>n+l.amount,0);
           const covered=payment?.mealInfo.covered||0;
           let discount = money(c.discount || 0, true),
             discountReason = "";
@@ -3371,12 +3990,12 @@ function create(file) {
           const requested=special?money(c.requested):0
           let due = total - covered - discount-requested;
           if(special)check(due>=0&&due===c.expectedDue&&money(c.paid,true)===due,"Review paid amount and requested discount")
-          const visit=meal?{mode:"employee"}:deliveryApp?{mode:"delivery"}:collections.attach(s,c,d,check);
+          const visit=simple?{mode:meal?"employee":deliveryApp?"delivery":"daily"}:meal?{mode:"employee"}:deliveryApp?{mode:"delivery"}:collections.attach(s,c,d,check);
           const mode=visit.mode;
           const workflow=s.opsReplica||s.ops;
           const shift=deliveryApp?null:operations.active(workflow,waiter.id);
           if(!deliveryApp&&workflow.days.length&&mode==="float")check(shift&&shift.date===d&&(!c.shift||shift.id===c.shift),"Issue working money to this waiter first");
-          check(meal||deliveryApp||["float","closing","collection"].includes(mode),"Invalid workflow");
+          check(simple||meal||deliveryApp||["float","closing","collection"].includes(mode),"Invalid workflow");
           if(!special&&!deliveryApp&&mode==="float"){
             waiter.cash-=due;
             cashEvent("Drawer handover",{sale:id,waiter:waiter.id,amount:-due,drawer});
@@ -3413,11 +4032,13 @@ function create(file) {
             waiter: waiter.id,
             name: waiter.name,
             employee: +c.employee || null,
-            invoice: deliveryApp ? "Invoice" : c.invoice,
+            invoice:simple?undefined:deliveryApp ? "Invoice" : c.invoice,
+            dailyVersion:simple?1:undefined,
+            deliveryMarkup:deliveryApp?.markup,deliveryCommission:deliveryApp?.commission,
             tender: deliveryApp ? "delivery" : undefined,
             deliveryAppId: deliveryApp ? deliveryApp.id : undefined,
             deliveryApp: deliveryApp ? deliveryApp.name : undefined,
-            deliveryDue: deliveryApp ? due : undefined,
+            deliveryDue: deliveryApp ? due-(simple?Math.round(due*(deliveryApp.commission||0)/100):0) : undefined,
             deliverySettled: deliveryApp ? 0 : undefined,
             lines,
             total,
@@ -3435,7 +4056,7 @@ function create(file) {
             bank: 0,
             tip: 0,
             refundedAmount: 0,
-            state: deliveryApp || !(due && !special) ? "Settled" : "Pending",...payment,
+            state: simple || deliveryApp || !(due && !special) ? "Settled" : "Pending",...payment,
             ...(special?{cash:due,settledAt:new Date().toISOString(),special:{status:"Pending",amount:requested,paid:due,reason:name(c.discountReason).slice(0,160)}}:{}),
             code:
               s.sales.filter(
@@ -3468,10 +4089,10 @@ function create(file) {
                 cogsByStore[acct] = (cogsByStore[acct] || 0) + z.value;
               }
             let j = journal("Sale #" + id + " · " + waiter.name, [
-              [drawer, meal||special?sale.cash:deliveryApp?0:mode==="float"?due:0],[1050,meal?sale.bank:0],
+              [drawer, simple?(deliveryApp?0:due):meal||special?sale.cash:deliveryApp?0:mode==="float"?due:0],[1050,meal?sale.bank:0],
               [1030, !special&&!deliveryApp&&mode==="float"?-due:0],
-              [1070, deliveryApp ? due : 0],
-              [1060, deliveryApp ? 0 : meal ? due-(payment?.cash||0)-(payment?.bank||0) : special?0:due],
+              [1070, deliveryApp ? sale.deliveryDue : 0], [5050,deliveryApp?due-sale.deliveryDue:0],
+              [1060, simple||deliveryApp ? 0 : meal ? due-(payment?.cash||0)-(payment?.bank||0) : special?0:due],
               [4000, -net + drink],
               [4010, -drink],
               [2010, -tax],
@@ -3492,7 +4113,7 @@ function create(file) {
             "Wrong counter",
           );
           check(
-            (x.state==="Pending"||x.tender==="delivery"&&x.state==="Settled"&&!(x.deliverySettled||0)||x.mealInfo&&x.state==="Settled"&&x.date===d&&!x.bank&&!s.returns.some(r=>r.sale===x.id)) && !dateLocked(s,x.date) && (x.journal||x.mealInfo&&!x.due&&!x.cost),
+            (x.dailyVersion&&x.mode==="daily"&&!x.special&&x.date===d&&x.state==="Settled"&&!s.returns.some(r=>r.sale===x.id)||x.state==="Pending"||x.tender==="delivery"&&x.state==="Settled"&&!(x.deliverySettled||0)||x.mealInfo&&x.state==="Settled"&&x.date===d&&!x.bank&&!s.returns.some(r=>r.sale===x.id)) && !dateLocked(s,x.date) && (x.journal||x.mealInfo&&!x.due&&!x.cost),
             "Only pending open sales can be cancelled",
           );
           let tickets = s.tickets.filter((t) => t.sale === x.id);
@@ -3582,12 +4203,13 @@ function create(file) {
             throw Error("Choose a receipt reader provider");
           if (!provider) provider = keyLooksOpenRouter ? "openrouter" : "gemini";
           if (provider === "gemini" && keyLooksOpenRouter) provider = "openrouter";
-          if (provider === "openrouter")
+          const reuse=!secret&&s.gemini?.secret&&provider===s.gemini.provider;
+          if (!reuse && provider === "openrouter")
             check(
               /^sk-or-(?:v1-)?[A-Za-z0-9_-]{16,}$/.test(secret),
               "Enter an OpenRouter API key (starts with sk-or-)",
             );
-          else
+          else if(!reuse)
             check(/^[A-Za-z0-9_-]{20,}$/.test(secret), "Enter the Google AI Studio API key");
           const defaultModel =
             provider === "openrouter" ? "google/gemini-2.5-flash-lite" : "gemini-2.5-flash-lite";
@@ -3598,10 +4220,12 @@ function create(file) {
             /^[A-Za-z0-9][A-Za-z0-9._:/@-]{2,119}$/.test(model),
             "Check the model name",
           );
+          const agentModel=String(c.agentModel||s.gemini?.agentModel||require("./purchase-reader").defaultAgent).trim();
+          check(/^[A-Za-z0-9][A-Za-z0-9._:/@-]{2,119}$/.test(agentModel),"Check the matching model");
           s.gemini = {
             provider,
-            model,
-            secret: require("./proofs").protect(secret),
+            model,agentModel,
+            secret: reuse?s.gemini.secret:require("./proofs").protect(secret),
           };
           break;
         }
@@ -3628,6 +4252,12 @@ function create(file) {
             restored.users.some((x) => x.user === user && x.active && (x.roles || [x.role]).includes("Admin")),
             "Backup does not contain your active Admin account",
           );
+          for(const f of restored.purchaseFiles||[]){
+            const bytes=Buffer.from(f.data,"base64");
+            check(bytes.length<=4000000&&require("node:crypto").createHash("sha256").update(bytes).digest("hex")===f.hash,"Damaged purchase document");
+            db.prepare("INSERT OR REPLACE INTO purchase_files VALUES (?,?,?,?,?,?,?,?,?,?)").run(f.id,f.owner,f.kind,f.mime,f.filename,f.hash,bytes,f.status,f.result,f.created);
+          }
+          delete restored.purchaseFiles;
           const restoredAssets = Array.isArray(restored.menuAssets) ? restored.menuAssets : [];
           delete restored.menuAssets;
           const oldVersion = s.version || 1;
@@ -4025,7 +4655,7 @@ function create(file) {
             ]);
           if(x.mealInfo&&amount)cashEvent("Employee refund",{sale:x.id,employee:x.employee,amount:-amount,drawer:x.drawer});
           r.state = "Refunded";
-          r.refundedBy = user;
+          r.businessDate=d; r.refundAmount=amount; r.refundedBy = user;
           r.refundedAt = new Date().toISOString();
           x.refundedAmount = (x.refundedAmount || 0) + amount;
           x.refundedTax = (x.refundedTax || 0) + tax;
@@ -4146,7 +4776,7 @@ function create(file) {
         let event = { ...c, date: d };
         if (c.action === "sale"){
           const saved=s.sales.find(x=>x.eventKey===c.key);
-          event.paymentMode=saved.mode;event.shift=saved.shift;
+          event.dailyVersion=saved.dailyVersion;event.paymentMode=saved.mode;event.shift=saved.shift;
           if(saved.visit===c.key)event.newVisit=true;
           else if(saved.visit)event.visit=saved.visit;
         }
@@ -4167,6 +4797,7 @@ function create(file) {
         operations.notify(s.ops,[],(ACTION_DEFS[c.action]||c.action)+" #"+row.id+" · "+row.state,d)
         Object.assign(s.ops.alerts.at(-1),{person:row.actor,forRole:row.requestRole})
       }
+      if(s.dailyConfig&&["product","category","mergeCategory","productV2"].includes(c.action))require("./staff-prices").validate(s,s.dailyConfig);
       s.version++;
       add(s.audit, {
         time: new Date().toISOString(),
@@ -4194,9 +4825,12 @@ function create(file) {
             createdAt: asset.created_at,
             data: Buffer.from(asset.bytes).toString("base64"),
           }));
+        const savedDocs=new Set([...s.purchases,...(s.purchaseReviews||[])].flatMap(x=>[x.invoiceId,...(x.documents||[]).map(f=>f.fileId)]).filter(Boolean));
+        const docQuery=db.prepare("SELECT * FROM purchase_files WHERE id=?");
+        const purchaseFiles=[...savedDocs].map(id=>docQuery.get(id)).filter(Boolean).map(({bytes,...row})=>({...row,data:Buffer.from(bytes).toString("base64")}));
         const info = writeEncryptedBackup(
           file,
-          menuAssets.length ? { ...s, menuAssets } : s,
+          {...s,menuAssets,purchaseFiles},
           backupPassphrase,
         );
         s.backups ||= [];
@@ -4248,7 +4882,9 @@ function create(file) {
       hasView = (...list) =>
         admin || list.some((x) => access.views.includes(x)),
       hasAction = (...list) =>
-        admin || list.some((x) => access.actions.includes(x));
+        admin || list.some((x) => access.actions.includes(x)),
+      hasPerm = (...list) =>
+        admin || list.some((x) => (access.permissions || []).includes(x));
     let out = {
       day: day(),
       template: s.template,
@@ -4257,12 +4893,16 @@ function create(file) {
       closed: s.closed,
       periods: s.periods || [],
       permissions,
+      permissionKeys: access.permissions || [],
       views: access.views,
       actions: access.actions,
+      roleTraits: access.traits || {},
+      rolePlatforms: access.platforms || [],
       role: u.role,
       user,
       demo: s.demo,
     };
+    const roleBuiltin = s.roleMeta?.[u.role]?.builtin !== false;
     const fullPeople = hasView("employees", "attendance", "payroll") ||
       hasAction("person", "employeeDoc", "punch", "payroll", "release");
     if (admin) {
@@ -4271,8 +4911,14 @@ function create(file) {
       out.viewOptions = VIEW_DEFS;
       out.actionOptions = ACTION_DEFS;
       out.adminOnly = [...ADMIN_ONLY];
+      out.permissionCatalog = require("./permissions").PERMISSIONS;
+      out.permissionCategories = require("./permissions").CATEGORIES;
+      out.rolePermissions = s.rolePermissions;
+      out.roleMeta = s.roleMeta;
+      out.permissionSchema = s.permissionSchema;
       out.backups = s.backups || [];
-      out.users = s.users.map(({ user, active, role, roles,inventory }) => ({
+      out.users = s.users.map(({ user, active, role, roles,inventory,employeeId }) => ({
+        employeeId,
         inventory,
         roles: roles || [role],
         user,
@@ -4306,8 +4952,8 @@ function create(file) {
       hasView("pos", "funds", "close", "leaves", "penalties") ||
       hasAction("sale", "fund", "replace", "tip", "loan", "repay", "leave", "reviewLeave", "penalty", "approvePenalty")
     )
-      out.people = s.people.map((p) =>
-        fullPeople
+      out.people = s.people.map((p) => {
+        let row = fullPeople
           ? p
           : {
               id: p.id,
@@ -4319,8 +4965,13 @@ function create(file) {
               meal: p.meal,
               mealRates: p.mealRates,
               leaveDays: p.leaveDays || 0,
-            },
-      );
+            };
+        if (!admin && !roleBuiltin && !hasPerm("employees.compensation.view")) {
+          const { salary, meal, mealRates, ...basic } = row;
+          row = basic;
+        }
+        return row;
+      });
     if (
       hasView("pos", "sales", "overview", "funds", "bank", "refund", "close", "payroll", "taxes", "customers", "aging", "bankrec") ||
       hasAction("sale", "settle", "cancelSale", "refund", "replace", "tip")
@@ -4346,6 +4997,8 @@ function create(file) {
     ) {
       out.products = s.products.filter(p=>!u.role.endsWith("cashier")||p.terminal==="Both"||p.terminal===u.role.split(" ")[0]);
       out.categories = s.categories;
+      out.menuCategories = s.menuCategories || [];
+      out.menuCategoryMode = s.settings?.menuCategoryMode || "product";
       const amounts=new Map(s.stock.map(i=>[i.id,i.q]));
       out.lowPortions={};out.sellable=Object.fromEntries(out.products.map(p=>{
         const needs=new Map();
@@ -4369,13 +5022,14 @@ function create(file) {
       out.views.push("stock");
       out.inventory=summary;
     }
-    if(inv.stores.length||hasView("stock","request","purchases","products","close")||hasAction("purchase","request","order")){
+    if(inv.stores.length||hasView("stock","request","purchases","products","close")||hasAction("purchase","request","order")||hasPerm("inventory.materials.view")){
+      const canSeeCost = admin || inv.access.cost || hasAction("materialPrice") || hasPerm("inventory.materials.cost.view");
       out.materials = (s.materials||[]).filter(m=>inv.stores.some(loc=>inv.access[loc]==="write") && !stock.some(i=>i.materialId===m.materialId)).map(m=>{
         const {buyingPrice,buyingPriceExact,buyingPriceFactor,buyingUnit,...basic}=m;
-        return admin || inv.access.cost || hasAction("materialPrice")?m:basic;
+        return canSeeCost?m:basic;
       });
       out.stock=stock.map(item=>{
-        if(admin||inv.access.cost||hasAction("materialPrice"))return item;
+        if(canSeeCost)return item;
         const {buyingPriceExact,buyingPriceFactor,...projected}=item;
         return projected;
       });
@@ -4395,10 +5049,10 @@ function create(file) {
     }
     if(!admin&&out.sales)for(const sale of out.sales){
       for(const line of sale.lines||[]){
-        delete line.used;
+        delete line.used; if(!hasPerm("sales.daily.report")&&!inv.access.cost)delete line.buyingValue;
         if(!inv.access.cost){delete line.cost;delete line.staffCost}
       }
-      if(!inv.access.cost){delete sale.cost;delete sale.staffCost;for(const l of sale.lines)delete l.staffCost}
+      if(!inv.access.cost){if(!hasPerm("sales.daily.report"))delete sale.cost;delete sale.staffCost;for(const l of sale.lines)delete l.staffCost}
     }
     if(hasView("stock","request")||hasAction("request","transfer","count","waste"))
       out.requests=s.requests.filter(x=>inv.stores.includes(x.store));
@@ -4449,6 +5103,8 @@ function create(file) {
       out.purchasePaymentAccount = s.purchasePaymentAccount || null;
       out.supplierCreditAccount = s.supplierCreditAccount || null;
     }
+    if(hasAction("purchase","purchaseDoc"))out.purchaseReviews=(s.purchaseReviews||[]).filter(q=>admin||q.actor===user);
+    out.agentModel=s.gemini?.agentModel||require("./purchase-reader").defaultAgent;
     out.geminiEnabled = !!s.gemini;
     out.geminiProvider = s.gemini?.provider || (s.gemini ? "gemini" : "");
     out.geminiModel = s.gemini?.model || "";
@@ -4494,8 +5150,16 @@ function create(file) {
       }
     }
     if(hasView("funds","close")){out.cashEvents=s.cashEvents;out.openings=s.openings;out.cashClosings=s.cashClosings||[];out.drawers={Main:balanceView(1010),Butcher:balanceView(1020)}}
-    if(["Admin","Finance & Accounting","HR","Auditor","Main cashier","Butcher cashier"].includes(u.role))out.meals=s.mealReplica||require("./meals").project(s,out.day,u.role,hasAction("assignMeals"));
+    if(["Admin","Finance & Accounting","HR","Auditor","Main cashier","Butcher cashier"].includes(u.role)||hasView("meals")||hasPerm("allowances.view")||hasAction("assignMeals"))out.meals=s.mealReplica||require("./meals").project(s,out.day,u.role,hasAction("assignMeals"),access);
       out.operations=operations.view(s,u,access);
+      if(s.dailyConfig&&out.operations?.invoiceDays){
+        for(const d of Object.keys(out.operations.invoiceDays)){
+          if(d<s.dailyConfig.since)continue;
+          const invoice=receipts.summary(d);
+          const sold=s.sales.filter(x=>x.date===d&&x.state!=="Cancelled").reduce((n,x)=>n+x.due,0);
+          out.operations.invoiceDays[d]={cenet:true,...invoice,sold,other:sold-invoice.amount};
+        }
+      }
     if (hasView("ptcosts", "cashflow") || hasAction("ptCost", "ptDeposit", "ptReverse", "ptCategory"))
       out.pt = pt.project(s, out.day);
     out.inbox=require("./inbox").project(s,u,access,out.day);
@@ -4507,13 +5171,14 @@ function create(file) {
       hasView("delivery", "pos", "sales", "opAudit") ||
       hasAction("sale", "deliverySettle", "dailyAudit")
     )
-      out.delivery = delivery.project(s, u.role);
+      out.delivery = delivery.project(s, u.role, access);
     if(hasAction("dailyAudit")){out.proofEnabled=!!s.payproof;out.proofs=s.proofs.filter(p=>s.demo||p.state!=="Simulated")}
-    if(u.role==="Auditor"&&out.operations){
+    if((u.role==="Auditor"||hasAction("dailyAudit"))&&out.operations){
       const dates=new Set([out.day,...out.operations.days.map(a=>a.date),...out.operations.historical.map(a=>a.date)])
       for(const field of ["sales","butcherPortions","visits","cashEvents","cashClosings","openings"])if(out[field])out[field]=out[field].filter(x=>dates.has(x.date))
       for(const field of ["vouchers","drawer","shifts","events","cashEvents","transfers","handovers","custody","moves"])if(out.operations[field])out.operations[field]=out.operations[field].filter(x=>dates.has(x.date))
     }
+    out.dailySales=dailySales.project(s,u,out,admin||hasPerm("sales.daily.report"),receipts,balanceView);
     function balanceView(account){return s.journals.filter(j=>j.state==="Posted").flatMap(j=>j.lines).reduce((n,[a,v])=>n+(a===account?v:0),0)}
     return out;
   }
@@ -4526,7 +5191,12 @@ function create(file) {
       u = { ...u, role };
     }
     const access = accessOf(s, u.role);
-    check(u.role === "Admin" || access.actions.includes("product"), "Permission denied");
+    check(
+      u.role === "Admin" ||
+        (access.permissions || []).some((k) => ["products.create", "products.edit.menu_image"].includes(k)) ||
+        access.actions.includes("product"),
+      "Permission denied",
+    );
     return u;
   }
   function menuAssetGet(user, role, c) {
@@ -4602,11 +5272,39 @@ function create(file) {
   }
   return {
     load,
+    receipts,
+    recordFeed(date,terminal,id,rows){
+      db.exec("BEGIN IMMEDIATE");
+      try{
+        const s=load(),now=Date.now();
+        if(s.dailyConfig?.[terminal]===id){
+          const feed=(s.transferFeed??={})[date]??={};
+          const old=feed[terminal]?.id===id?feed[terminal]:{id,rows:[],posted:feed[terminal]?.posted||0};
+          const other=feed[terminal==="Main"?"Butcher":"Main"];
+          if(rows?.some(row=>other?.rows.some(x=>x.provider===row.provider)))rows=null;
+          if(rows&&terminal==="Main"&&(s.deliveryLinks||[]).some(l=>l.paidDate===date&&l.status!=="Rejected"&&!rows.some(r=>r.provider===l.provider&&r.amount===l.amount)))rows=null;
+          feed[terminal]=rows?{id,rows,checked:now,synced:now}:{...old,checked:now,failed:true};
+          const total=rows?.reduce((n,r)=>n+r.amount,0);
+          const reserved=(s.deliveryLinks||[]).filter(l=>l.paidDate===date&&l.status!=="Rejected"&&terminal==="Main").reduce((n,l)=>n+l.amount,0);
+          const delta=total-reserved-(old.posted||0);
+          feed[terminal].posted=old.posted||0;
+          if(rows&&delta&&(dateLocked(s,date)||total<reserved))feed[terminal].failed=true;
+          if(rows&&delta&&!dateLocked(s,date)&&total>=reserved){
+            post(s,"PayProof",date,"Daily transfers · "+terminal,[[terminal==="Main"?1010:1020,-delta],[1050,delta]]);
+            feed[terminal].posted=total-reserved;
+          }
+          if(delta&&rows)s.version++;
+          save(s);
+        }
+        db.exec("COMMIT")
+      }catch(e){db.exec("ROLLBACK");throw e}
+    },
     setup,
     run,
     agent,
     view,
     queue,
+    purchaseFile:files.rpc,
     menuAssetGet,
     menuAssetPut,
     publicMenu,

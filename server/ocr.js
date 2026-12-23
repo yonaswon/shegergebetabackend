@@ -5,13 +5,21 @@ Return exactly one JSON object using the schema below. Missing or illegible = nu
 Keep original Amharic and Latin text, punctuation and leading zeros in IDs.
 Distinguish seller from customer by headings and location. Separate FS number,
 machine ID, voucher/reference, VAT registration and TIN. Preserve raw date and time.
+Read the seller's 10-digit TIN from the supplier header and the buyer's TIN separately.
+Keep leading zeros. Never use a VAT registration number, certificate, phone number or buyer TIN as the seller TIN.
 Do not guess EC versus Gregorian or resolve ambiguous day/month.
 Join wrapped item descriptions. Recognize quantity x price above the item,
 aligned columns, handwritten rows and asterisks used as amount markers.
 Record pack count only if printed. Keep 24x33cl separate from number of crates.
-Do not infer a unit from product name alone. Use decimal strings without grouping.
+Only printed product lines belong in lines. Never put VAT, TAX, TXBL, subtotal,
+total, payment, cash or change lines in lines; record tax and total values in their own fields.
+Copy a printed unit word (bottle, crate, box, keg, kg, L, piece) into unit.
+Copy a printed pack size into units_per_pack (for example 24 in "Crate 24x33cl",
+30 in "30L", or 0.5 in "1/2 kg"). Set quantity to the count printed beside the unit.
+Do not infer a unit from product name alone; leave it null when no size or unit is printed.
+Use decimal strings without grouping.
 Do not manufacture missing tax, revise a printed total or treat payment as another item.
-List ambiguous fields and arithmetic conflicts in warnings. If multiple primary
+When partial background pages are visible, read the complete foreground slip only. If an invoice number is printed in place of a reference, use it as reference. List ambiguous fields and arithmetic conflicts in warnings. If multiple primary
 receipts overlap, set needs_review true. Include page and quoted evidence for each row.
 Never approve, create a provider, post stock or call tools.
 {"supplier":{"name":null,"tin":null,"vat_id":null},"buyer_tin":null,
@@ -19,7 +27,7 @@ Never approve, create a provider, post stock or call tools.
 "time":null,"currency":null,"lines":[{"description":null,"unit":null,
 "packs":null,"units_per_pack":null,"quantity":null,"price":null,"total":null,
 "page":1,"evidence":null}],"subtotal":null,"discount":null,"service":null,
-"taxable":null,"vat_rate":null,"vat":null,"gross":null,"warnings":[],"needs_review":true}`;
+"taxable":null,"vat_rate":null,"vat":null,"gross":null,"warnings":[],"needs_review":false}`;
 
 function cents(value) {
   if (value === null || value === undefined || value === "") return null;
@@ -37,26 +45,64 @@ function textOrNull(value, max = 200) {
   const s = String(value).trim().slice(0, max);
   return s || null;
 }
+function currencyText(value) {
+  const t = textOrNull(value, 10);
+  if (!t) return null;
+  if (/^(?:etb|birr|br\.?|ብር)$/i.test(t)) return "ETB";
+  return /^[A-Za-z]{3}$/.test(t) ? t.toUpperCase() : null;
+}
 /** Validate and normalize untrusted model output. No model result is auto-approved. */
 function normalizeExtraction(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw))
     throw Error("Receipt reader did not return a JSON object");
-  const supplier = raw.supplier && typeof raw.supplier === "object" ? raw.supplier : {};
+  const supplier =
+    raw.supplier && typeof raw.supplier === "object" ? raw.supplier : {};
   const rawLines = Array.isArray(raw.lines) ? raw.lines : [];
-  if (rawLines.length > 200) throw Error("Receipt has too many lines to review");
+  if (rawLines.length > 200)
+    throw Error("Receipt has too many lines to review");
   const warnings = [];
-  const lines = rawLines.map((l, i) => {
+  const annotations = [];
+  const annotation =
+    /^(?:txbl|tax(?:able)?|vat|sub\s*total|subtotal|total|grand\s*total|cash|change|payment|paid|balance|discount|service|amount\s*due|net|gross|erca\b|items?\s*[:#])/i;
+  const rawProductLines = rawLines.filter((l) => {
+    const description = textOrNull(l?.description);
+    if (description && !annotation.test(description.replace(/\s+/g, " ")))
+      return true;
+    annotations.push({
+      description,
+      unit: textOrNull(l?.unit, 30),
+      quantity: decimal(l?.quantity),
+      price: cents(l?.price),
+      total: cents(l?.total),
+    });
+    return false;
+  });
+  const lines = rawProductLines.map((l, i) => {
     const description = textOrNull(l?.description);
     const quantity = decimal(l?.quantity);
     const price = cents(l?.price);
     const total = cents(l?.total);
     const packs = decimal(l?.packs);
     const unitsPerPack = decimal(l?.units_per_pack);
-    if (!description) warnings.push("Line " + (i + 1) + " has no legible description");
-    if (quantity !== null && price !== null && total !== null) {
-      const expected = Math.round(quantity * price);
-      if (Math.abs(expected - total) > 1) warnings.push("Line " + (i + 1) + " quantity × price does not equal total");
-    }
+    if (!description)
+      warnings.push("Line " + (i + 1) + " has no legible description");
+    const expectedQuantity =
+      quantity !== null && price !== null && total !== null
+        ? Math.round(quantity * price)
+        : null;
+    const expectedPacks =
+      packs !== null && price !== null && total !== null
+        ? Math.round(packs * price)
+        : null;
+    if (
+      expectedQuantity !== null &&
+      total !== null &&
+      Math.abs(expectedQuantity - total) > 1 &&
+      (expectedPacks === null || Math.abs(expectedPacks - total) > 1)
+    )
+      warnings.push(
+        "Line " + (i + 1) + " quantity × price does not equal total",
+      );
     return {
       description,
       unit: textOrNull(l?.unit, 30),
@@ -69,23 +115,31 @@ function normalizeExtraction(raw) {
       evidence: textOrNull(l?.evidence, 240),
     };
   });
-  const subtotal = cents(raw.subtotal), vat = cents(raw.vat), gross = cents(raw.gross);
-  const discount = cents(raw.discount), service = cents(raw.service);
+  const subtotal = cents(raw.subtotal),
+    vat = cents(raw.vat),
+    gross = cents(raw.gross);
+  const discount = cents(raw.discount),
+    service = cents(raw.service);
   const lineSum = lines.reduce((n, l) => n + (l.total || 0), 0);
   if (subtotal !== null && lineSum && Math.abs(subtotal - lineSum) > 1)
     warnings.push("Sum of line totals does not equal the printed subtotal");
   if (subtotal !== null && gross !== null) {
     const expected = subtotal + (vat || 0) - (discount || 0) + (service || 0);
-    if (Math.abs(expected - gross) > 1) warnings.push("Subtotal, VAT and charges do not cross-foot to the printed total");
+    if (Math.abs(expected - gross) > 1)
+      warnings.push(
+        "Subtotal, VAT and charges do not cross-foot to the printed total",
+      );
   }
   for (const w of Array.isArray(raw.warnings) ? raw.warnings.slice(0, 30) : [])
-    if (typeof w === "string" && w.trim()) warnings.push(w.trim().slice(0, 200));
+    if (typeof w === "string" && w.trim())
+      warnings.push(w.trim().slice(0, 200));
   return {
     supplier: {
       name: textOrNull(supplier.name, 160),
       tin: textOrNull(supplier.tin, 30),
       vatId: textOrNull(supplier.vat_id, 30),
     },
+    ambiguous: raw.needs_review === true,
     buyerTin: textOrNull(raw.buyer_tin, 30),
     fs: textOrNull(raw.fs, 60),
     machine: textOrNull(raw.machine, 60),
@@ -93,9 +147,14 @@ function normalizeExtraction(raw) {
     dateRaw: textOrNull(raw.date_raw, 60),
     calendar: textOrNull(raw.calendar, 20),
     time: textOrNull(raw.time, 20),
-    currency: textOrNull(raw.currency, 10),
+    currency: currencyText(raw.currency),
     lines,
-    subtotal, discount, service, vat, gross,
+    annotations,
+    subtotal,
+    discount,
+    service,
+    vat,
+    gross,
     vatRate: decimal(raw.vat_rate),
     warnings: [...new Set(warnings)],
     needsReview: true,
@@ -123,7 +182,9 @@ function parseJsonText(text) {
   }
 }
 function parseModelText(body) {
-  const text = body?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+  const text =
+    body?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") ||
+    "";
   if (!text) throw Error("Receipt reader returned no content");
   return parseJsonText(text);
 }
@@ -133,11 +194,16 @@ function parseOpenRouterText(body) {
     typeof content === "string"
       ? content
       : Array.isArray(content)
-        ? content.map((part) => (typeof part === "string" ? part : part?.text || "")).join("")
+        ? content
+            .map((part) => (typeof part === "string" ? part : part?.text || ""))
+            .join("")
         : "";
   if (!text) {
     const reason = body?.error?.message || body?.error || "";
-    throw Error("Receipt reader returned no content" + (reason ? ": " + String(reason).slice(0, 160) : ""));
+    throw Error(
+      "Receipt reader returned no content" +
+        (reason ? ": " + String(reason).slice(0, 160) : ""),
+    );
   }
   return parseJsonText(text);
 }
@@ -154,7 +220,11 @@ function modelOf(config) {
   const provider = config?.provider === "openrouter" ? "openrouter" : "gemini";
   const model = String(config?.model || DEFAULT_MODELS[provider]).trim();
   if (provider !== "openrouter") return model;
-  return model.includes("/") ? model : /^gemini/i.test(model) ? "google/" + model : model;
+  return model.includes("/")
+    ? model
+    : /^gemini/i.test(model)
+      ? "google/" + model
+      : model;
 }
 /**
  * Old clients (and earlier saved settings) could store an OpenRouter key while
@@ -164,7 +234,11 @@ function effectiveConfig(config, token) {
   let provider = providerOf(config);
   if (/^sk-or-/.test(token)) provider = "openrouter";
   let model = String(config?.model || DEFAULT_MODELS[provider]).trim();
-  if (provider === "openrouter" && !model.includes("/") && /^gemini/i.test(model))
+  if (
+    provider === "openrouter" &&
+    !model.includes("/") &&
+    /^gemini/i.test(model)
+  )
     model = "google/" + model;
   return { provider, model };
 }
@@ -186,13 +260,22 @@ async function requestJson(response, service) {
   }
   return response.json();
 }
-async function extract(config, imageBase64, mime) {
-  if (!config || !config.secret) throw Error("Configure the receipt reader first");
+async function extract(
+  config,
+  imageBase64,
+  mime,
+  prompt = PROMPT,
+  parse = null,
+) {
+  if (!config || !config.secret)
+    throw Error("Configure the receipt reader first");
   if (!/^[A-Za-z0-9+/=\r\n]+$/.test(String(imageBase64 || "")))
     throw Error("Choose a readable receipt image");
-  if (String(imageBase64).length > 6_000_000) throw Error("Receipt image is too large");
+  if (String(imageBase64).length > 6_000_000)
+    throw Error("Receipt image is too large");
   const allowed = ["image/jpeg", "image/png", "image/webp"];
-  if (!allowed.includes(mime)) throw Error("Use a JPEG, PNG or WebP receipt photo");
+  if (!allowed.includes(mime))
+    throw Error("Use a JPEG, PNG or WebP receipt photo");
   const token = protect(config.secret, true);
   const { provider, model } = effectiveConfig(config, token);
   if (provider === "openrouter") {
@@ -215,31 +298,53 @@ async function extract(config, imageBase64, mime) {
                 type: "image_url",
                 image_url: { url: "data:" + mime + ";base64," + imageBase64 },
               },
-              { type: "text", text: PROMPT },
+              { type: "text", text: prompt },
             ],
           },
         ],
       }),
       signal: AbortSignal.timeout(60000),
     });
-    return parseOpenRouterText(await requestJson(response, "OpenRouter"));
+    const body = await requestJson(response, "OpenRouter");
+    return parse
+      ? parse(body.choices?.[0]?.message?.content)
+      : parseOpenRouterText(body);
   }
   const response = await fetch(
-    GEMINI_URL + encodeURIComponent(model) + ":generateContent?key=" + encodeURIComponent(token),
+    GEMINI_URL +
+      encodeURIComponent(model) +
+      ":generateContent?key=" +
+      encodeURIComponent(token),
     {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ inline_data: { mime_type: mime, data: imageBase64 } }, { text: PROMPT }] }],
-        generationConfig: { temperature: 0, responseMimeType: "application/json" },
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { inline_data: { mime_type: mime, data: imageBase64 } },
+              { text: prompt },
+            ],
+          },
+        ],
+        generationConfig: {
+          temperature: 0,
+          responseMimeType: "application/json",
+        },
       }),
       signal: AbortSignal.timeout(40000),
     },
   );
-  return parseModelText(await requestJson(response, "Receipt reader"));
+  const body = await requestJson(response, "Receipt reader");
+  return parse
+    ? parse(body.candidates?.[0]?.content?.parts?.[0]?.text)
+    : parseModelText(body);
 }
 module.exports = {
   PROMPT,
+  OPENROUTER_URL,
+  requestJson,
   normalizeExtraction,
   parseJsonText,
   parseModelText,

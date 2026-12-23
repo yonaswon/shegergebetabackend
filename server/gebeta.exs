@@ -1,7 +1,7 @@
 defmodule Gebeta do
   use GenServer
 
-  @mobile ~w(assignMeals operations approveOrder cancelOrder approveBudget reviewLeave approvePenalty fetchProof collect declarePayment closeVisit moveVisit assignVisit replenish openDay ticket request return fund replace tip purchase purchaseDoc receiveOrder asset extractReceipt transfer count minimum waste stock materialUpdate pack product unitCatalog materialPrice deliveryApp deliverySettle ptCost ptReverse punch payroll release draft post reject reverse close)
+  @mobile ~w(dailySales assignMeals operations approveOrder cancelOrder approveBudget reviewLeave approvePenalty fetchProof collect declarePayment closeVisit moveVisit assignVisit replenish openDay ticket request return fund replace tip purchase supplier customer category mergeCategory supplierReturn purchaseDoc receiveOrder asset extractReceipt transfer count minimum waste stock materialUpdate pack product unitCatalog materialPrice deliveryApp deliverySettle ptCost ptReverse punch payroll release draft post reject reverse close)
   @cashier ["Main cashier", "Butcher cashier"]
   def start_link(key), do: GenServer.start_link(__MODULE__, key, name: __MODULE__)
 
@@ -77,6 +77,32 @@ defmodule Gebeta do
     {:reply, query(s.adapter, req), s}
   end
 
+  def handle_call({:cenet, token, msg}, _, s) do
+    {:reply, query(s.adapter, %{op: "cenet", command: Map.put(msg, "token", token)}), s}
+  end
+
+  def handle_call({:sms_auth, token}, _, s) do
+    {:reply, query(s.adapter, %{op: "smsSourceAuth", command: %{"token" => token}}), s}
+  end
+
+  def handle_call({:sms_touch, token}, _, s) do
+    {:reply, query(s.adapter, %{op: "smsSourceTouch", command: %{"token" => token}}), s}
+  end
+
+  def handle_call({:sms_ingest, token, payload}, _, s) do
+    out = query(s.adapter, %{op: "smsIngest", command: Map.put(payload, "token", token)})
+    if !out["error"] do
+      now = System.system_time(:second)
+      for {pid, sub} <- s.subscribers do
+        case s.sessions[sub.token] do
+          %{expires: until} when until > now -> send(pid, :changed)
+          _ -> :ok
+        end
+      end
+    end
+    {:reply, out, s}
+  end
+
   def handle_call(req, _, s) do
     now = System.system_time(:second)
     platform = if req["bridge"] == s.key, do: "windows", else: "android"
@@ -114,7 +140,7 @@ defmodule Gebeta do
 
           {%{error: "Sign in again"}, next}
 
-        op not in ~w(state payproof invoiceEvidence ptEvidence inventory version command push replica switchRole printers printReceipt printTest parse menuAssetPut menuAssetGet siteInfo) ->
+        op not in ~w(state payproof purchaseFile invoiceEvidence ptEvidence inventory version command push replica switchRole printers printReceipt printTest parse menuAssetPut menuAssetGet siteInfo smsSourceRegister smsSourceStatus smsSourceRevoke smsList smsMessage smsEnrich) ->
           {%{error: "Unknown request"}, s}
 
         op in ~w(printers printReceipt printTest parse siteInfo) and session.role != "Admin" ->
@@ -244,6 +270,9 @@ defmodule Transport do
   @heartbeat_ms 15_000
   @dead_after_ms 45_000
   @max_frame 65_536
+  @sms_max_frame 1_048_576
+  @sms_heartbeat_ms 20_000
+  @sms_dead_after_ms 90_000
 
   defp events(socket) do
     headers = socket_headers(socket, %{})
@@ -338,6 +367,177 @@ defmodule Transport do
     end
   end
 
+  defp sms_socket(socket, mode) do
+    headers = socket_headers(socket, %{})
+    auth = headers["authorization"] || ""
+    upgrade = String.downcase(headers["upgrade"] || "")
+    key = headers["sec-websocket-key"]
+
+    if upgrade != "websocket" or not is_nil(headers["origin"]) or
+         not String.starts_with?(auth, "Bearer ") or is_nil(key) do
+      raise "Bad upgrade"
+    end
+
+    token = String.replace_prefix(auth, "Bearer ", "")
+
+    request = if mode == :cenet, do: {:cenet, token, %{"type" => "hello"}}, else: {:sms_auth, token}
+    case GenServer.call(Gebeta, request) do
+      %{"ok" => true} ->
+        accept =
+          :crypto.hash(:sha, key <> "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+          |> Base.encode64()
+
+        :ok = :inet.setopts(socket, packet: :raw, nodelay: true)
+
+        :ok =
+          :gen_tcp.send(socket, [
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
+            accept,
+            "\r\n\r\n"
+          ])
+
+        :ok = :inet.setopts(socket, active: true)
+        now = now_ms()
+        if mode == :cenet, do: send_sms_json(socket, %{ok: true})
+        state = %{buffer: <<>>, token: token, last_seen: now, last_beat: now, mode: mode}
+
+        try do
+          sms_loop(socket, state)
+        catch
+          :closed -> :ok
+        end
+
+      _ ->
+        :denied
+    end
+  end
+
+  defp sms_loop(socket, state) do
+    now = now_ms()
+
+    if now - state.last_seen > @sms_dead_after_ms do
+      send_close(socket, 1001, "Idle")
+      :ok
+    else
+      wait = max(0, min(state.last_beat + @sms_heartbeat_ms - now, 1000))
+
+      state =
+        receive do
+          {:tcp, ^socket, data} ->
+            sms_tcp_data(socket, data, state)
+
+          {:tcp_closed, ^socket} ->
+            throw(:closed)
+
+          {:tcp_error, ^socket, _} ->
+            throw(:closed)
+        after
+          wait ->
+            send_ping(socket, "hb")
+            %{state | last_beat: now_ms()}
+        end
+
+      sms_loop(socket, state)
+    end
+  end
+
+  defp sms_tcp_data(socket, data, state) do
+    buffer = state.buffer <> data
+    if byte_size(buffer) > @sms_max_frame, do: throw(:closed)
+    sms_drain(socket, %{state | buffer: buffer, last_seen: now_ms()})
+  end
+
+  defp sms_drain(socket, state) do
+    case parse_frame(state.buffer, @sms_max_frame) do
+      :more ->
+        state
+
+      {:ok, opcode, payload, tail} ->
+        state = sms_handle_frame(socket, opcode, payload, %{state | buffer: tail})
+        sms_drain(socket, state)
+    end
+  end
+
+  defp sms_handle_frame(socket, 0x1, payload, %{mode: :cenet} = state) do
+    msg = JSON.decode!(payload)
+    if !is_map(msg) or msg["type"] not in ["sync", "receipt"], do: throw(:closed)
+    reply = GenServer.call(Gebeta, {:cenet, state.token, msg}, 15_000)
+    send_sms_json(socket, reply)
+    state
+  end
+
+  defp sms_handle_frame(_socket, 0xA, _, %{mode: :cenet} = state), do: state
+
+  defp sms_handle_frame(socket, 0x9, payload, state) do
+    send_pong(socket, payload)
+    state
+  end
+
+  defp sms_handle_frame(_socket, 0xA, _payload, state) do
+    GenServer.call(Gebeta, {:sms_touch, state.token})
+    state
+  end
+
+  defp sms_handle_frame(socket, 0x8, payload, _state) do
+    code =
+      case payload do
+        <<c::16, _::binary>> when c in 1000..4999 -> c
+        _ -> 1000
+      end
+
+    send_close(socket, code, "")
+    throw(:closed)
+  end
+
+  defp sms_handle_frame(socket, 0x1, payload, state) do
+    sms_handle_text(socket, payload, state)
+  end
+
+  defp sms_handle_frame(_socket, _opcode, _payload, state), do: state
+
+  defp send_sms_json(socket, map), do: send_text(socket, JSON.encode!(map))
+
+  defp sms_handle_text(socket, payload, state) do
+    try do
+      msg = JSON.decode!(payload)
+
+      cond do
+        is_map(msg) and msg["type"] == "hello" ->
+          GenServer.call(Gebeta, {:sms_touch, state.token})
+          send_sms_json(socket, %{type: "hello", ok: true})
+          state
+
+        is_map(msg) and msg["type"] == "ping" ->
+          GenServer.call(Gebeta, {:sms_touch, state.token})
+          send_sms_json(socket, %{type: "pong"})
+          state
+
+        is_map(msg) and msg["type"] == "sms" ->
+          out = GenServer.call(Gebeta, {:sms_ingest, state.token, msg}, 60_000)
+
+          reply =
+            case out do
+              %{"error" => e} ->
+                %{type: "ack", batchId: msg["batchId"], ok: false, error: e}
+
+              _ ->
+                %{type: "ack", batchId: msg["batchId"], ok: true, result: out}
+            end
+
+          send_sms_json(socket, reply)
+          state
+
+        true ->
+          send_sms_json(socket, %{type: "error", error: "Unknown message type"})
+          state
+      end
+    rescue
+      _ ->
+        send_sms_json(socket, %{type: "error", error: "Invalid JSON"})
+        state
+    end
+  end
+
   defp handle_tcp_data(socket, data, state) do
     buffer = state.buffer <> data
     if byte_size(buffer) > @max_frame, do: throw(:closed)
@@ -355,7 +555,8 @@ defmodule Transport do
     end
   end
 
-  defp parse_frame(<<_fin::1, _rsv::3, opcode::4, masked::1, len::7, rest::binary>>) do
+  defp parse_frame(frame, max \\ @max_frame)
+  defp parse_frame(<<_fin::1, _rsv::3, opcode::4, masked::1, len::7, rest::binary>>, max) do
     {payload_len, rest2} =
       cond do
         len < 126 ->
@@ -378,7 +579,7 @@ defmodule Transport do
       payload_len == :more ->
         :more
 
-      payload_len > @max_frame ->
+      payload_len > max ->
         throw(:closed)
 
       true ->
@@ -410,7 +611,7 @@ defmodule Transport do
     end
   end
 
-  defp parse_frame(_), do: :more
+  defp parse_frame(_, _), do: :more
 
   defp handle_frame(socket, 0x9, payload, state) do
     send_pong(socket, payload)
@@ -479,6 +680,18 @@ defmodule Transport do
 
       {:ok, {:http_request, :GET, {:abs_path, "/events"}, _}} ->
         case events(socket) do
+          :denied ->
+            :gen_tcp.send(
+              socket,
+              "HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+            )
+
+          _ ->
+            :ok
+        end
+
+      {:ok, {:http_request, :GET, {:abs_path, source}, _}} when source in ["/sms-source", "/cenet-source"] ->
+        case sms_socket(socket, if(source == "/cenet-source", do: :cenet, else: :sms)) do
           :denied ->
             :gen_tcp.send(
               socket,

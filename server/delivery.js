@@ -58,9 +58,11 @@ function applySettlement(s, app, dates, amount) {
   return allocations;
 }
 
-function project(s, role) {
+function project(s, role, access = null) {
   const apps = (s.deliveryApps || []).map((app) => ({
     ...app,
+    markup: app.markup || 0,
+    commission: app.commission || 0,
     outstanding: outstanding(s, app.id),
     days: [
       ...new Set(
@@ -73,8 +75,8 @@ function project(s, role) {
   return {
     apps,
     settlements: (s.deliverySettlements || []).slice(-100).reverse(),
-    canSettle: ["Admin", "Finance & Accounting"].includes(role),
-    canConfigure: role === "Admin",
+    canSettle: role === "Admin" || access?.permissions?.includes("delivery_apps.settle") || ["Admin", "Finance & Accounting"].includes(role),
+    canConfigure: role === "Admin" || access?.permissions?.includes("delivery_apps.configure"),
   };
 }
 

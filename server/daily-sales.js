@@ -1,0 +1,724 @@
+const prices = require("./staff-prices"),
+  delivery = require("./delivery"),
+  business = require("./business"),
+  attendance = require("./attendance");
+const sum = (a, fn) => a.reduce((n, x) => n + fn(x), 0);
+function initial(s) {
+  return {
+    cutoff: 6,
+    mode: "money",
+    groups: [],
+    limits: [],
+    assignments: Object.fromEntries(
+      s.people.map((p) => [p.id, { money: p.meal || 0 }]),
+    ),
+    overrides: {},
+    waiters: {},
+    Main: "",
+    Butcher: "",
+  };
+}
+function migrateCash(s, day, journal) {
+  const cfg = s.dailyConfig;
+  if (!cfg || s.opsReplica || cfg.cashSchema === 2) return false;
+  const o = s.ops;
+  if (!o || !Array.isArray(s.people)) {
+    cfg.cashSchema = 2;
+    return true;
+  }
+  o.shifts ??= [];
+  o.events ??= [];
+  s.journals ??= [];
+  s.accounts ??= {};
+  s.accounts[1030] ??= "Waiter cash";
+  s.accounts[5080] ??= "Cash differences";
+  const time = new Date().toISOString();
+  const nextId = (list) => list.reduce((m, x) => Math.max(m, +x.id || 0), 0) + 1;
+  const close = (open, fields) =>
+    open.forEach((t) =>
+      Object.assign(t, { end: time, closedBy: "Migration", imported: true, ...fields }),
+    );
+  for (const p of s.people) {
+    if (p.role !== "Waiter") continue;
+    const open = o.shifts.filter((t) => t.waiter === p.id && !t.end);
+    const before = p.cash || 0;
+    if (before < 0) {
+      close(open, {
+        available: 0,
+        expectedReturn: 0,
+        actual: 0,
+        diff: 0,
+        reason: "Legacy negative working cash cleared",
+      });
+      p.cash = 0;
+      const amount = -before,
+        lines = [[1030, amount], [5080, -amount]],
+        memo = "Working cash migration · " + p.name;
+      if (journal) journal(memo, lines);
+      else
+        s.journals.push({
+          id: nextId(s.journals),
+          date: day,
+          actor: "Migration",
+          memo,
+          lines,
+          state: "Posted",
+        });
+      o.events.push({
+        id: nextId(o.events),
+        date: day,
+        actor: "Migration",
+        kind: "Legacy adjustment",
+        waiter: p.id,
+        time,
+        amount: -before,
+        balance: 0,
+      });
+    } else if (before > 0) {
+      const current = open.find((t) => t.date === day);
+      close(
+        open.filter((t) => t !== current),
+        {
+          available: before,
+          expectedReturn: before,
+          actual: 0,
+          diff: 0,
+          reason: "Migrated to carried working cash",
+        },
+      );
+      if (!current)
+        o.shifts.push({
+          id: nextId(o.shifts),
+          date: day,
+          actor: "Migration",
+          waiter: p.id,
+          name: p.name,
+          start: time,
+          issued: before,
+          initial: before,
+          imported: true,
+          carried: true,
+        });
+    } else if (open.length)
+      close(open, {
+        available: 0,
+        expectedReturn: 0,
+        actual: 0,
+        diff: 0,
+        reason: "Legacy open shift closed during migration",
+      });
+  }
+  cfg.cashSchema = 2;
+  return true;
+}
+function apply(ctx) {
+  const { s, c, d, u, admin, check, find, add, journal, balance, money } = ctx;
+  const requirePerm =
+    ctx.requirePerm || ((key) => check(admin, "Permission denied: " + key));
+  const main = admin || u.role === "Main cashier",
+    time = new Date().toISOString();
+  const cfg = s.dailyConfig || initial(s);
+  const log = (text, role) =>
+    require("./operations").notify(s.ops, [role], text, d);
+  if (c.op === "settings") {
+    check(admin, "Administrator required");
+    const wasEnabled = !!s.dailyConfig;
+    const mode = c.mode ?? cfg.mode ?? "money";
+    check(
+      [0, 6].includes(+c.cutoff) && ["money", "product"].includes(mode),
+      "Invalid settings",
+    );
+    const ids = [c.Main, c.Butcher].map((x) => String(x || ""));
+    check(
+      ids.every((x) => /^\d*$/.test(x)) && (!ids[0] || ids[0] !== ids[1]),
+      "Select different employees",
+    );
+    if (!wasEnabled) cfg.cutoffs = [{ at: 0, value: +c.cutoff }];
+    else if (cfg.cutoff !== +c.cutoff) {
+      const now = Date.now();
+      const effective =
+        business.dateAt(now, cfg.cutoff) > business.dateAt(now, +c.cutoff)
+          ? business.start(business.dateAt(now, 0), 6)
+          : now;
+      cfg.pendingCutoff =
+        effective > now ? { at: effective, value: +c.cutoff } : null;
+      (cfg.cutoffs ??= [{ at: 0, value: cfg.cutoff }]).push({
+        at: effective,
+        value: +c.cutoff,
+      });
+    }
+    Object.assign(cfg, {
+      cutoff: business.cutoffAt(cfg, Date.now()),
+      mode,
+      Main: ids[0],
+      Butcher: ids[1],
+    });
+    cfg.since ??= business.dateAt(Date.now(), cfg.cutoff);
+    s.dailyConfig = cfg;
+    if (!wasEnabled) attendance.recalculate(s);
+    migrateCash(s, d, journal);
+    business.open(s, business.dateAt(Date.now(), cfg.cutoff));
+    return;
+  }
+  check(s.dailyConfig, "Enable daily operations first");
+  if (c.op === "mode") {
+    requirePerm("allowances.plan.manage");
+    check(["money", "product"].includes(c.mode), "Invalid allowance mode");
+    cfg.mode = c.mode;
+    s.dailyConfig = cfg;
+    return;
+  }
+  if (c.op === "cash") {
+    check(main, "Main cashier required");
+    const p = find(s.people, c.id);
+    check(p.role === "Waiter" && p.active, "Choose an active waiter");
+    const existing = s.ops.shifts.find((t) => t.waiter === p.id && !t.end);
+    const kind = c.kind;
+    check(
+      ["Issue", "Increase", "Decrease", "Return"].includes(kind),
+      "Invalid movement",
+    );
+    if (kind === "Issue") {
+      check(p.cash === 0 && !existing, "Use Increase to add to working cash");
+      const amount = money(c.amount);
+      check(balance(1010) >= amount, "Insufficient drawer cash");
+      const shift = add(s.ops.shifts, {
+        waiter: p.id,
+        name: p.name,
+        start: time,
+        issued: amount,
+        initial: amount,
+      });
+      p.cash = amount;
+      journal("Issue working money ? " + p.name, [
+        [1010, -amount],
+        [1030, amount],
+      ]);
+      add(s.ops.events, {
+        kind,
+        waiter: p.id,
+        shift: shift.id,
+        time,
+        amount,
+        balance: p.cash,
+      });
+      return;
+    }
+    check(existing, "Issue working money to this waiter first");
+    if (kind === "Increase") {
+      check(existing.date === d, "Pending return");
+      const amount = money(c.amount);
+      check(balance(1010) >= amount, "Insufficient drawer cash");
+      existing.issued = (existing.issued || 0) + amount;
+      p.cash += amount;
+      journal("Increase working money ? " + p.name, [
+        [1010, -amount],
+        [1030, amount],
+      ]);
+      add(s.ops.events, {
+        kind,
+        waiter: p.id,
+        shift: existing.id,
+        time,
+        amount,
+        balance: p.cash,
+      });
+      return;
+    }
+    check(p.cash > 0, "No working cash to reduce");
+    const amount = kind === "Return" ? p.cash : money(c.amount);
+    check(amount > 0, "Enter a positive amount");
+    check(
+      amount <= p.cash,
+      kind === "Return"
+        ? "Review working cash balance"
+        : "Amount exceeds waiter's working cash",
+    );
+    p.cash -= amount;
+    if (kind === "Return" || p.cash === 0)
+      Object.assign(existing, {
+        end: time,
+        returned: amount,
+        closedBy: u.user,
+      });
+    journal(kind + " working money ? " + p.name, [
+      [1010, amount],
+      [1030, -amount],
+    ]);
+    add(s.ops.events, {
+      kind,
+      waiter: p.id,
+      shift: existing.id,
+      time,
+      amount: -amount,
+      balance: p.cash,
+    });
+    return;
+  }
+  if (c.op === "link" || c.op === "review") {
+    check(main, "Main cashier required");
+    const links = (s.deliveryLinks ??= []);
+    let match;
+    if (c.op === "link") {
+      const app = find(s.deliveryApps, c.app);
+      const feed = s.transferFeed?.[c.paidDate]?.Main;
+      const row = feed?.rows.find((x) => x.provider === String(c.provider));
+      check(
+        row &&
+          feed.id === cfg.Main &&
+          !links.some(
+            (x) => x.provider === row.provider && x.status !== "Rejected",
+          ) &&
+          !s.proofs.some(
+            (x) => x.provider === row.provider && x.state !== "Verified",
+          ),
+        "Transfer unavailable",
+      );
+      const dates = [...new Set(c.dates || [])];
+      const due = delivery.outstanding(s, app.id, dates);
+      check(
+        dates.length && row.amount <= due && due > 0,
+        "Check selected dates and payment",
+      );
+      match = add(links, {
+        app: app.id,
+        name: app.name,
+        dates,
+        due,
+        amount: row.amount,
+        paidDate: row.date,
+        provider: row.provider,
+        ref: row.ref,
+        status: "Under review",
+        time,
+      });
+      check(
+        feed.posted >= row.amount,
+        "Refresh transfer totals before matching",
+      );
+      feed.posted -= row.amount;
+      journal("Reclassify delivery transfer · " + app.name, [
+        [1010, row.amount],
+        [1050, -row.amount],
+      ]);
+      if (row.amount < due) {
+        log(
+          "Review delivery payment · " +
+            app.name +
+            " · " +
+            row.amount / 100 +
+            " of " +
+            due / 100,
+          "Admin",
+        );
+        return;
+      }
+    } else {
+      check(admin, "Administrator required");
+      match = find(links, c.id);
+      check(match.status === "Under review", "Already reviewed");
+      if (c.reject) {
+        check(String(c.reason || "").trim(), "Give a rejection reason");
+        Object.assign(match, {
+          status: "Rejected",
+          reason: String(c.reason).slice(0, 300),
+          reviewer: u.user,
+          reviewed: time,
+        });
+        s.transferFeed[match.paidDate].Main.posted += match.amount;
+        journal("Release delivery transfer · " + match.name, [
+          [1010, -match.amount],
+          [1050, match.amount],
+        ]);
+        log(
+          "Delivery payment released · " + match.name + " · " + match.reason,
+          "Main cashier",
+        );
+        return;
+      }
+    }
+    const app = find(s.deliveryApps, match.app);
+    const allocations = delivery.applySettlement(
+      s,
+      app,
+      match.dates,
+      match.amount,
+    );
+    Object.assign(match, {
+      status: "Confirmed",
+      reviewer: u.user,
+      reviewed: time,
+    });
+    add(s.deliverySettlements, {
+      app: app.id,
+      name: app.name,
+      amount: match.amount,
+      dates: match.dates,
+      allocations,
+      ref: match.ref,
+      date: match.paidDate,
+      confirmed: time,
+    });
+    journal("Delivery settlement · " + app.name, [
+      [1040, match.amount],
+      [1070, -match.amount],
+    ]);
+    return;
+  }
+  switch (c.op) {
+    case "rates": {
+      requirePerm("delivery_apps.configure");
+      const app = find(s.deliveryApps, c.id);
+      check(
+        [+c.markup, +c.commission].every((x) => Number.isFinite(x) && x >= 0) &&
+          +c.commission < 100 &&
+          +c.markup <= 1000,
+        "Invalid percentages",
+      );
+      Object.assign(app, { markup: +c.markup, commission: +c.commission });
+      break;
+    }
+    case "group": {
+      requirePerm("allowances.plan.manage");
+      const label = String(c.name || "").trim();
+      const current = c.id ? find(cfg.groups, c.id) : null;
+      check(
+        label && !cfg.groups.some((g) => g !== current && g.name === label),
+        "Choose a unique name",
+      );
+      if (current) current.name = label;
+      else
+        cfg.groups.push({
+          id: cfg.groups.reduce((m, g) => Math.max(m, +g.id || 0), 0) + 1,
+          name: label,
+          sections: [],
+        });
+      break;
+    }
+    case "rule": {
+      requirePerm("allowances.plan.manage");
+      const list = c.group ? find(cfg.groups, c.group).sections : cfg.limits;
+      if (c.remove) {
+        const i = list.findIndex((x) => String(x.id) === String(c.remove));
+        check(i >= 0, "Missing rule");
+        list.splice(i, 1);
+        break;
+      }
+      const current = c.id
+        ? list.find((x) => String(x.id) === String(c.id))
+        : null;
+      check(!c.id || current, "Missing rule");
+      const rule = {
+        id:
+          current?.id ??
+          list.reduce((m, x) => Math.max(m, +x.id || 0), 0) + 1,
+        name: String(c.name || "").trim(),
+        period: c.period,
+        from: c.from,
+        to: c.to,
+        products: (c.products || []).map((id) => find(s.products, id).id),
+        categories: (c.categories || []).map((id) =>
+          find(s.categories, id).id,
+        ),
+        all: !!c.all,
+        qty: +c.qty || 0,
+        money: money(c.money || 0, true),
+      };
+      check(
+        rule.name &&
+          Number.isFinite(rule.qty) &&
+          rule.qty >= 0 &&
+          (rule.qty || (!c.group && rule.money)) &&
+          (rule.all || rule.products.length || rule.categories.length),
+        "Select products and a limit",
+      );
+      check(
+        ["daily", "weekly", "monthly", "custom"].includes(rule.period) &&
+          (rule.period !== "custom" ||
+            (rule.from && rule.to && rule.from <= rule.to)),
+        "Choose a valid period",
+      );
+      if (current) Object.assign(current, rule);
+      else list.push(rule);
+      break;
+    }
+    case "assign": {
+      requirePerm("allowances.assign");
+      const p = find(s.people, c.id);
+      cfg.assignments[p.id] = {
+        group: c.group ? find(cfg.groups, c.group).id : null,
+        money: money(c.money || 0, true),
+      };
+      break;
+    }
+    case "override": {
+      requirePerm("allowances.plan.manage");
+      cfg.overrides[find(s.products, c.id).id] = money(c.amount || 0, true);
+      break;
+    }
+    case "staff": {
+      const p = find(s.people, c.id);
+      if (c.role || c.login !== undefined) requirePerm("employees.edit.basic");
+      if (c.segments?.length || c.shift) requirePerm("attendance.shift.manage");
+      check(
+        c.role && (!p.cash || c.role === p.role),
+        "Return working money first",
+      );
+      p.role = String(c.role).slice(0, 60);
+      if (c.login !== undefined) {
+        if (c.login)
+          check(
+            s.users.some(
+              (x) =>
+                x.user === c.login && (x.roles || [x.role]).includes("Waiter"),
+            ),
+            "Select a waiter login",
+          );
+        for (const [login, id] of Object.entries(cfg.waiters))
+          if (id === p.id) delete cfg.waiters[login];
+        if (c.login) {
+          check(
+            p.role === "Waiter",
+            "Choose the Waiter role for a waiter account",
+          );
+          cfg.waiters[c.login] = p.id;
+        }
+      }
+      if (c.segments?.length || c.shift) {
+        let shift = +c.shift;
+        if (c.segments?.length) {
+          attendance.saveShift(s, {
+            name: p.name + " - " + c.key.slice(-8),
+            segments: c.segments,
+          });
+          shift = s.attendanceShifts.at(-1).id;
+        }
+        const from = c.from || d;
+        const prior = s.attendanceAssignments.find(
+          (a) =>
+            a.targetType === "person" &&
+            a.target === p.id &&
+            a.from <= from &&
+            (!a.to || a.to >= from),
+        );
+        if (prior && prior.from < from) prior.to = attendance.addDays(from, -1);
+        attendance.saveAssignment(s, {
+          id: prior?.from === from ? prior.id : undefined,
+          targetType: "person",
+          target: p.id,
+          shift,
+          from,
+          to: c.to || null,
+        });
+      }
+      break;
+    }
+    default:
+      throw Error("Unknown operation");
+  }
+  prices.validate(s, cfg);
+}
+
+function validateConfig(s) {
+  if (s.dailyConfig) prices.validate(s, s.dailyConfig);
+}
+
+function project(s, u, out, report, receipts, balance) {
+  if (s.dailyReplica) return s.dailyReplica;
+  const cfg = s.dailyConfig,
+    admin = u.role === "Admin",
+    main = admin || u.role === "Main cashier",
+    waiter = u.role === "Waiter",
+    cashier = main || u.role === "Butcher cashier";
+  if (!cfg) return admin ? { setup: true, config: initial(s) } : null;
+  const canPerm = (key) =>
+    admin || (out.permissionKeys || []).includes(key);
+  const allowanceAccess =
+    admin ||
+    canPerm("allowances.view") ||
+    canPerm("allowances.plan.manage") ||
+    canPerm("allowances.assign");
+  if (!report && !waiter && !cashier && !allowanceAccess)
+    return { enabled: true };
+  const day = out.day;
+  const result = { enabled: true, main, cashier, report, cutoff: cfg.cutoff };
+  if (allowanceAccess)
+    Object.assign(result, {
+      config: cfg,
+      canManagePlans: admin || canPerm("allowances.plan.manage"),
+      canAssign: admin || canPerm("allowances.assign"),
+      logins: admin
+        ? s.users
+            .filter((x) => x.active && (x.roles || [x.role]).includes("Waiter"))
+            .map((x) => x.user)
+        : undefined,
+      shifts: admin ? s.attendanceShifts : undefined,
+      employees: s.people.map(({ id, name, role, department }) => ({
+        id,
+        name,
+        role,
+        department,
+      })),
+    });
+  if (waiter || main) {
+    const people = s.people.filter(
+      (p) => p.role === "Waiter" && (main || cfg.waiters[u.user] === p.id),
+    );
+    result.waiters = people.map((p) => ({
+      id: p.id,
+      name: p.name,
+      cash: p.cash,
+      pending:
+        !!p.cash &&
+        s.ops?.shifts.some((t) => t.waiter === p.id && !t.end && t.date < day),
+      events: (s.ops?.events || []).filter(
+        (e) => e.waiter === p.id && e.amount != null,
+      ),
+    }));
+  }
+  if (!cashier && !report) return result;
+  result.scheduled = business.scheduled(s);
+  if (out.meals && !s.opsReplica)
+    for (const a of out.meals.accounts || [])
+      Object.assign(a, prices.account(s, a.id, day));
+  const links = s.deliveryLinks || [];
+  const rows = s.sales.filter((x) => x.state !== "Cancelled");
+  if (report)
+    result.sales = rows.map((x) => ({
+      id: x.id,
+      net: x.deliveryAppId
+        ? (x.deliverySettled || 0) - (x.refundedAmount || 0)
+        : x.due - (x.refundedAmount || 0),
+      buying: sum(
+        x.lines,
+        (l) => l.buyingValue ?? l.used?.reduce((n, z) => n + z.value, 0) ?? 0,
+      ),
+      date: x.date,
+      time: x.time,
+      terminal: x.terminal,
+      person: x.name,
+      actor: x.actor,
+      employee: x.mealInfo?.name,
+      employeeId: x.employee || null,
+      plan: x.mealInfo?.planName || "",
+      app: x.deliveryApp,
+      mode: x.mode || "",
+      retail: sum(x.lines, (l) =>
+        Math.round((l.catalogPrice ?? l.price) * l.n),
+      ),
+      orderTotal: x.total,
+      discount: x.discount || 0,
+      cost: x.cost,
+      covered: x.covered,
+      due: x.due,
+      cash: x.cash || 0,
+      bank: x.bank || 0,
+      deliveryDue: x.deliveryDue || 0,
+      deliverySettled: x.deliverySettled || 0,
+      refund: x.refundedAmount || 0,
+      products: [...new Set(x.lines.map((l) => l.product).filter(Boolean))],
+      categories: [...new Set(x.lines.map((l) => l.categoryId).filter(Boolean))],
+      items: x.lines.map((l) => l.name + " x" + l.n).join(", "),
+    }));
+  if (main) {
+    result.links = links;
+    result.apps = delivery.project(s, u.role).apps.map((a) => ({
+      ...a,
+      last: links
+        .filter((l) => l.app === a.id && l.status === "Confirmed")
+        .map((l) => l.reviewed)
+        .sort()
+        .at(-1),
+    }));
+    result.available = Object.values(s.transferFeed || {})
+      .flatMap((f) => (f.Main?.id === cfg.Main ? f.Main.rows : []))
+      .filter(
+        (row) =>
+          !links.some(
+            (l) => l.provider === row.provider && l.status !== "Rejected",
+          ) &&
+          !s.proofs.some(
+            (p) => p.provider === row.provider && p.state !== "Verified",
+          ),
+      );
+  }
+  const dates = new Set([
+    day,
+    ...rows.map((x) => x.date),
+    ...Object.keys(s.transferFeed || {}),
+    ...(s.returns || []).map((x) => x.businessDate).filter(Boolean),
+  ]);
+  const salesByDay = Map.groupBy(rows, (x) => x.date);
+  result.days = [];
+  for (const date of dates) {
+    const sales = salesByDay.get(date) || [],
+      invoice = receipts.summary(date);
+    const total = sum(sales, (x) => x.due);
+    const summary = {
+      date,
+      total,
+      invoice,
+      other:
+        invoice.synced && date >= cfg.since ? total - invoice.amount : null,
+      terminals: [],
+    };
+    for (const terminal of ["Main", "Butcher"]) {
+      if (!report && u.role !== terminal + " cashier") continue;
+      const own = sales.filter((x) => x.terminal === terminal);
+      const payable = sum(
+        own.filter((x) => !x.deliveryAppId),
+        (x) => x.due,
+      );
+      const f = s.transferFeed?.[date]?.[terminal];
+      const feed = f?.id === cfg[terminal] ? f : null;
+      const transfers = feed?.synced ? sum(feed.rows, (x) => x.amount) : null;
+      const matched =
+        terminal === "Main"
+          ? links.filter((x) => x.paidDate === date && x.status !== "Rejected")
+          : [];
+      const deliveryTotal = sum(
+          matched.filter((x) => x.status === "Confirmed"),
+          (x) => x.amount,
+        ),
+        pending = sum(matched, (x) => x.amount) - deliveryTotal;
+      const refunds = sum(
+        (s.returns || []).filter(
+          (x) =>
+            x.refundedAt &&
+            (x.businessDate ||
+              business.dateAt(Date.parse(x.refundedAt), cfg.cutoff)) === date &&
+            s.sales.some((y) => y.id === x.sale && y.terminal === terminal),
+        ),
+        (x) => x.refundAmount ?? x.amount ?? 0,
+      );
+      summary.terminals.push({
+        terminal,
+        deliveryByApp: Object.entries(
+          Object.groupBy(
+            matched.filter((l) => l.status === "Confirmed"),
+            (l) => l.name,
+          ),
+        ).map(([name, list]) => ({ name, amount: sum(list, (l) => l.amount) })),
+        payable,
+        transfers,
+        deliveryTotal,
+        pending,
+        refunds,
+        cash:
+          transfers == null
+            ? null
+            : payable - transfers + pending + deliveryTotal,
+        synced: feed?.synced,
+        stale:
+          !feed?.synced ||
+          feed.failed ||
+          (date === day && Date.now() - feed.synced > 15000),
+        drawer:
+          date === day ? balance(terminal === "Main" ? 1010 : 1020) : null,
+      });
+    }
+    result.days.push(summary);
+  }
+  return result;
+}
+module.exports = { apply, project, initial, migrateCash, validateConfig };

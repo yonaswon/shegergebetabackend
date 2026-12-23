@@ -56,19 +56,19 @@ function startWifi(owner) {
       }
     },
   );
-  // Relay only the paired phone's authenticated, read-only event channel.
+  // Relay only the paired phone's authenticated event channel and SMS source channel.
   server.on("upgrade",(req,socket,head)=>{
     const auth=req.headers.authorization||"",key=req.headers["sec-websocket-key"]||"",
-      heartbeat=req.headers["x-gebeta-heartbeat"];
-    if(req.socket.remoteAddress!==phone||req.url!=="/events"||req.headers.origin||
+      heartbeat=req.headers["x-gebeta-heartbeat"],path=req.url;
+    if(req.socket.remoteAddress!==phone||(path!=="/events"&&path!=="/sms-source")||req.headers.origin||
        req.method!=="GET"||req.headers.upgrade?.toLowerCase()!=="websocket"||
        !/^Bearer [A-Za-z0-9_-]+=*$/.test(auth)||!/^[a-zA-Z0-9+/]{22}==$/.test(key)||head.length||
-       (heartbeat!==undefined&&heartbeat!=="1"&&heartbeat!=="2"))
+       (path==="/events"&&heartbeat!==undefined&&heartbeat!=="1"&&heartbeat!=="2"))
       return socket.destroy()
     socket.setNoDelay(true)
     const upstream=require("node:net").connect(4488,"127.0.0.1",()=>{
       upstream.setNoDelay(true)
-      upstream.write(["GET /events HTTP/1.1","Host: localhost","Upgrade: websocket","Connection: Upgrade",
+      upstream.write(["GET "+path+" HTTP/1.1","Host: localhost","Upgrade: websocket","Connection: Upgrade",
         "Sec-WebSocket-Version: 13","Sec-WebSocket-Key: "+key,"Authorization: "+auth,...(heartbeat?["X-Gebeta-Heartbeat: "+heartbeat]:[]),"",""].join("\r\n"))
       socket.pipe(upstream)
       upstream.pipe(socket)

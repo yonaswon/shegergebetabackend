@@ -178,7 +178,7 @@ function guard(s, c, d, today, u) {
           ? +c.id
           : s.returns.find((r) => r.id === +c.id)?.sale),
     );
-    if (sale && o.days.some((a) => a.date === sale.date && a.status !== "Open"))
+    if (sale && o.days.some((a) => a.date === sale.date && a.status !== "Open"&&!a.automaticSales))
       throw Error("Original sale closed. Request a correction.");
   }
   if (
@@ -255,7 +255,7 @@ function apply({
     time = new Date().toISOString(),
     op = c.op,
     role = u.role;
-  const permit = (a) => admin || (grants[role]?.includes(a) && canAct(a));
+  const permit = (a) => admin || canAct(a);
   const reason = String(c.reason || "").trim(),
     why = () => {
       check(reason, "Enter a reason");
@@ -346,11 +346,11 @@ function apply({
     return "Offline review";
   }
   check(
-    (op==="recount"&&((role==="Main cashier"&&canAct("dayOps"))||(role==="Butcher cashier"&&canAct("dispatchCash"))))||
+    (op==="recount"&&(canAct("dayOps")||canAct("dispatchCash")))||
     permit(["count","waste"].includes(op)&&c.store?c.store==="Bar"?"barWaste":"submitCount":permissions[op]) ||
       (op === "correct" &&
         d === today &&
-        role.endsWith("cashier") &&
+        (role.endsWith("cashier") || canAct("settle")) &&
         canAct("settle")),
     "Permission denied",
   );
@@ -945,7 +945,7 @@ function apply({
   const reviewable = ["Closed", "Review"].includes(day.status)||stockOp&&!!day.closed;
   if (op === "waste" || op === "count") {
     const store = reportStore;
-    check(rights(u)[store] === "write", "Inventory write permission required");
+    check(rights(u,s)[store] === "write", "Inventory write permission required");
     const items = (day.snapshot || s.stock).filter((i) => i.store === store);
     if (op === "count") {
       const previous = o.reports.filter(
@@ -1028,7 +1028,7 @@ function apply({
         x.assumed &&
         !x.corrected &&
         x.state === "Settled" &&
-        (role !== "Butcher cashier" || x.terminal === "Butcher"),
+        (butcher || role !== "Butcher cashier" || x.terminal === "Butcher"),
       "Invalid assumed payment",
     );
     check(
@@ -1104,7 +1104,7 @@ function apply({
   }
   if (op === "matches") {
     const store=c.store||"Butcher",batch=store==="Bar"?day.barCount:day.count;
-    check(["Bar","Butcher"].includes(store)&&rights(u)[store] === "write" && batch);
+    check(["Bar","Butcher"].includes(store)&&rights(u,s)[store] === "write" && batch);
     const matches = o.reports.filter(
       (r) =>
         r.batch === batch && r.store===store &&
@@ -1127,7 +1127,7 @@ function apply({
       r.date === d &&
         r.status === "Pending" &&
         r.actor !== user &&
-        rights(u)[r.store] === "write",
+        rights(u,s)[r.store] === "write",
       "Independent stock reviewer with write access required",
     );
     check(["Approved", "Rejected", "Recount"].includes(c.status));
@@ -1225,6 +1225,10 @@ function apply({
     record("Returned cash to drawers for reopening", {
       receipts: [day.checks["Main cash"], day.checks["Butcher cash"]],
     });
+    if(day.automaticSales){
+      for(const [account,n] of day.reserved)if(n)move(1120,account,n,"Return released drawer cash");
+      day.hold=0;day.reserved=[[1010,0],[1020,0]];
+    }
     delete day.checks["Main cash"];
     delete day.checks["Butcher cash"];
     return reason;
@@ -1249,7 +1253,7 @@ function apply({
     if (op === "stock") {
       check(!o.reports.some(r=>r.date===d&&r.store===key&&r.actor===user),"Independent stock reviewer required");
       check(
-        ["Bar", "Butcher"].includes(key) && rights(u)[key] !== "none",
+        ["Bar", "Butcher"].includes(key) && rights(u,s)[key] !== "none",
         "Location access required",
       );
       check(
@@ -1282,8 +1286,8 @@ function apply({
       }
       if (key === "Waiters")
         check(
-          !o.shifts.some((t) => t.date === d && t.unverified),
-          "Verify automatic returns first",
+          !o.shifts.some((t) => t.date === d && (t.unverified||day.automaticSales&&!t.end)),
+          "Verify outstanding returns first",
         );
       if (key === "Main cash" || key === "Butcher cash") {
         const account = key === "Main cash" ? 1010 : 1020;
@@ -1292,6 +1296,12 @@ function apply({
           !o.shifts.some((t) => t.date === d && t.unverified),
           "Verify automatic waiter returns before accepting cash",
         );
+        if(day.automaticSales){
+          check(amount<=Math.max(0,balance(account)),"Amount exceeds available drawer cash");
+          day.reserved.find(([a])=>a===account)[1]=amount;
+          day.hold+=amount;
+          if(amount)move(account,1120,amount,"Physical handover to audit");
+        }
         const expected = day.reserved.find(([a]) => a === account)[1];
         check(
           amount === expected,
@@ -1333,7 +1343,7 @@ function apply({
       (x) => x.date === d && x.state !== "Cancelled",
     );
     check(
-      invoices.every((x) => x.special?.status!=="Pending"&&(x.tender==="delivery"||x.state !== "Pending" && x.cash + x.bank === x.due)),
+      invoices.every((x) => x.special?.status!=="Pending"&&(x.tender==="delivery"||x.state !== "Pending" && (x.dailyVersion===1||x.cash + x.bank === x.due))),
       "Payments do not reconcile",
     );
     check(
@@ -1432,16 +1442,16 @@ function view(s, u, access) {
   const role = u.role,
     o = s.ops,
     admin = role === "Admin",
-    audit =
-      admin || (role === "Auditor" && access.actions.includes("dailyAudit")),
-    main = role === "Main cashier",
-    butcher = role === "Butcher cashier";
-  if (!admin && !grants[role]?.some((a) => access.actions.includes(a))) return;
-  if (role === "Auditor" && !audit) return;
-  const today=require("./ledger").day(),hidden=new Set(o.days.filter(d=>daily.complete(d)).map(d=>d.date));
+    audit = admin || access.actions.includes("dailyAudit"),
+    customRole = !grants[role] && role !== "Admin",
+    main = role === "Main cashier" || (customRole && (access.actions.includes("dayOps") || access.actions.includes("shiftOps") || access.actions.includes("receiveCash"))),
+    butcher = role === "Butcher cashier" || (customRole && (access.actions.includes("dispatchCash") || access.actions.includes("submitCount")));
+  if (!admin && !Object.keys(defs).some((a) => access.actions.includes(a))) return;
+  const today=require("./business").dateAt(Date.now(),s.dailyConfig?.cutoff),hidden=new Set(o.days.filter(d=>daily.complete(d)).map(d=>d.date));
   for(const a of o.archives||[])if(a.status==="Audited")hidden.add(a.date)
-  const visible=d=>role!=="Auditor"||d===today||!hidden.has(d)
-  const g = rights(u),
+  const auditorLike = role === "Auditor" || (customRole && access.actions.includes("dailyAudit"));
+  const visible=d=>!auditorLike||d===today||!hidden.has(d)
+  const g = rights(u,s),
     allowed = (store) =>
       g[store] !== "none" &&
       (audit ||

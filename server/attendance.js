@@ -1050,6 +1050,7 @@ function calculateRange(s, from, to, options = {}) {
           r.issues.push("OUT punch is before IN punch for segment " + (idx + 1));
         } else {
           workedSegments++;
+          if(s.dailyConfig)segment.businessHours=require("./business").split(inPunch.localMs-10800000,outPunch.localMs-10800000,s.dailyConfig.cutoff);
           segment.workedMinutes = Math.floor((outPunch.localMs - inPunch.localMs) / 60000);
           segment.lateMinutes = Math.max(
             0,
