@@ -64,8 +64,11 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   if (op === "publicMedia") return store.publicMedia(c.hash || "");
   if (op === "configured") return { setup: !state };
   if (op === "attendanceAgent") return store.agent(c);
-  if (op === "setup") store.setup(user, c.password, !!process.env.SG_TEST_ROOT&&c.demo);
-  let u = store.load()?.users.find((x) => x.user === user && x.active);
+  if (op === "setup") {
+    store.setup(user, c.password, !!process.env.SG_TEST_ROOT&&c.demo);
+    state = store.load();
+  }
+  let u = state?.users.find((x) => x.user === user && x.active);
   if (!u || ((op === "login" || op === "setup") && !matches(u, c.password)))
     throw Error("Check username or password");
   const rolePlatforms=(r)=>{
