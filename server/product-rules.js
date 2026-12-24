@@ -3,7 +3,7 @@
 const units = require("./units");
 const normalized = text => String(text).trim().toLowerCase();
 const same = (a,b) => normalized(a.name) === normalized(b.name) && a.unit === b.unit;
-const definitionKeys = ["name","unit","aliases","packs","defaultPack","packTree",
+const definitionKeys = ["materialCategory","name","unit","aliases","packs","defaultPack","packTree",
   "allowDecimal","buyingUnit","buyingPriceExact","buyingPriceFactor","buyingPrice"];
 function copyFields(source, keys=definitionKeys) {
   return structuredClone(Object.fromEntries(keys.filter(k => source[k] !== undefined).map(k=>[k,source[k]])));

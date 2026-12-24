@@ -259,4 +259,4 @@ async function list(config, q, proofs) {
     total: data.total_count,
   };
 }
-module.exports = { request, protect, normalize, lookup, list };
+module.exports = { windowsDpapi, request, protect, normalize, lookup, list };

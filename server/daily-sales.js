@@ -117,7 +117,7 @@ function apply(ctx) {
     ctx.requirePerm || ((key) => check(admin, "Permission denied: " + key));
   const main = admin || u.role === "Main cashier",
     time = new Date().toISOString();
-  const cfg = s.dailyConfig || initial(s);
+  const cfg = s.dailyConfig || s.allowanceConfig || initial(s);
   const log = (text, role) =>
     require("./operations").notify(s.ops, [role], text, d);
   if (c.op === "settings") {
@@ -155,17 +155,20 @@ function apply(ctx) {
     });
     cfg.since ??= business.dateAt(Date.now(), cfg.cutoff);
     s.dailyConfig = cfg;
+    delete s.allowanceConfig;
     if (!wasEnabled) attendance.recalculate(s);
     migrateCash(s, d, journal);
     business.open(s, business.dateAt(Date.now(), cfg.cutoff));
     return;
   }
-  check(s.dailyConfig, "Enable daily operations first");
+  if(!s.dailyConfig){
+    check(["mode","group","rule","assign","override"].includes(c.op),"Enable daily operations first");
+    s.allowanceConfig=cfg;
+  }
   if (c.op === "mode") {
     requirePerm("allowances.plan.manage");
     check(["money", "product"].includes(c.mode), "Invalid allowance mode");
     cfg.mode = c.mode;
-    s.dailyConfig = cfg;
     return;
   }
   if (c.op === "cash") {
@@ -520,7 +523,7 @@ function apply(ctx) {
 }
 
 function validateConfig(s) {
-  if (s.dailyConfig) prices.validate(s, s.dailyConfig);
+  if (s.dailyConfig||s.allowanceConfig) prices.validate(s, s.dailyConfig||s.allowanceConfig);
 }
 
 function project(s, u, out, report, receipts, balance) {
@@ -530,7 +533,7 @@ function project(s, u, out, report, receipts, balance) {
     main = admin || u.role === "Main cashier",
     waiter = u.role === "Waiter",
     cashier = main || u.role === "Butcher cashier";
-  if (!cfg) return admin ? { setup: true, config: initial(s) } : null;
+
   const canPerm = (key) =>
     admin || (out.permissionKeys || []).includes(key);
   const allowanceAccess =
@@ -538,6 +541,14 @@ function project(s, u, out, report, receipts, balance) {
     canPerm("allowances.view") ||
     canPerm("allowances.plan.manage") ||
     canPerm("allowances.assign");
+  if(!cfg){
+    if(s.allowanceConfig&&out.meals&&!s.opsReplica)
+      for(const a of out.meals.accounts||[])Object.assign(a,prices.account(s,a.id,out.day));
+    if(!allowanceAccess)return s.allowanceConfig?{allowances:true}:null;
+    return {setup:admin,allowances:!!s.allowanceConfig,config:s.allowanceConfig||initial(s),
+      canManagePlans:canPerm("allowances.plan.manage"),canAssign:canPerm("allowances.assign"),
+      employees:s.people.map(({id,name,role,department,active})=>({id,name,role,department,active}))};
+  }
   if (!report && !waiter && !cashier && !allowanceAccess)
     return { enabled: true };
   const day = out.day;
@@ -553,7 +564,8 @@ function project(s, u, out, report, receipts, balance) {
             .map((x) => x.user)
         : undefined,
       shifts: admin ? s.attendanceShifts : undefined,
-      employees: s.people.map(({ id, name, role, department }) => ({
+      employees: s.people.map(({ id, name, role, department, active }) => ({
+        active,
         id,
         name,
         role,

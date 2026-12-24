@@ -119,6 +119,9 @@ defmodule Gebeta do
         op == "configured" ->
           {query(s.adapter, %{op: op}), s}
 
+        op in ["deviceStatus", "devicePush"] and platform == "windows" ->
+          {query(s.adapter, %{op: op, platform: platform, command: c}), s}
+
         op == "attendanceAgent" ->
           if req["bridge"] == s.key and platform == "windows" do
             {query(s.adapter, %{op: op, user: "attendance-agent", command: c}), s}
@@ -140,7 +143,7 @@ defmodule Gebeta do
 
           {%{error: "Sign in again"}, next}
 
-        op not in ~w(state payproof purchaseFile invoiceEvidence ptEvidence inventory version command push replica switchRole printers printReceipt printTest parse menuAssetPut menuAssetGet siteInfo smsSourceRegister smsSourceStatus smsSourceRevoke smsList smsMessage smsEnrich) ->
+        op not in ~w(state deviceAdmin deviceEnroll payproof purchaseFile invoiceEvidence ptEvidence inventory version command push replica switchRole printers printReceipt printTest parse menuAssetPut menuAssetGet siteInfo smsSourceRegister smsSourceStatus smsSourceRevoke smsList smsMessage smsEnrich) ->
           {%{error: "Unknown request"}, s}
 
         op in ~w(printers printReceipt printTest parse siteInfo) and session.role != "Admin" ->

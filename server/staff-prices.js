@@ -50,7 +50,7 @@ function price(s, p) {
   return Math.round(cents) || null;
 }
 function account(s, id, date) {
-  const cfg = s.dailyConfig,
+  const cfg = s.dailyConfig||s.allowanceConfig,
     assignment = cfg.assignments[id] || {},
     group = cfg.groups.find((g) => g.id === assignment.group);
   const past = s.sales.filter(

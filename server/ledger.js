@@ -1,3 +1,4 @@
+const vipPricing=require("../desktop/ui/vip");
 const collections=require("./collections");
 const menu = require("./menu");
 const productsV2 = require("./product-rules");
@@ -1522,6 +1523,12 @@ function create(file) {
       else switch (c.action) {
         case "dailySales":
           check(!enqueue&&d===day(),"Use current business day online");
+          if(c.op==="vip"){
+            check(admin,"Administrator required");
+            vipPricing.configure(s,c);
+            detail="VIP rates "+s.vip.version;
+            break;
+          }
           dailySales.apply({s,c,d,u,admin,check,find,add,journal,balance,money,requirePerm});
           detail=c.op;break;
         case "mealPlan":case "assignMeals":
@@ -2703,6 +2710,16 @@ function create(file) {
           break;
         }
         case "stock": {
+          if(c.op==="materialCategory"){
+            check(admin||inventory.locations.some(loc=>rights[loc]==="write"),"Stock access required");
+            const categories=s.materialCategories||=[];
+            const label=name(c.name).trim();
+            check(label&&!categories.some(x=>x.id!==+c.id&&x.name.toLowerCase()===label.toLowerCase()),"Enter a unique category name");
+            if(c.id)find(categories,c.id).name=label;
+            else categories.push({id:(categories.at(-1)?.id||0)+1,name:label});
+            detail=label;
+            break;
+          }
           need("stock");
           let item = name(c.name),
             store = c.store ? name(c.store) : null,
@@ -2731,6 +2748,7 @@ function create(file) {
             buyingUnit,
           );
           const definition = {
+            materialCategory:c.materialCategory?find(s.materialCategories||[],c.materialCategory).id:null,
             name: item,
             store,
             unit,
@@ -2783,7 +2801,8 @@ function create(file) {
           }
           if (c.allowDecimal !== undefined)
             i.allowDecimal = units.parseAllowDecimal(c.allowDecimal, i.allowDecimal !== false);
-          productsV2.syncDefinition(s,i,["aliases","packTree","packs","defaultPack","allowDecimal"]);
+          if(c.materialCategory!==undefined)i.materialCategory=c.materialCategory?find(s.materialCategories||[],c.materialCategory).id:null;
+          productsV2.syncDefinition(s,i,["materialCategory","aliases","packTree","packs","defaultPack","allowDecimal"]);
           detail = i.name;
           break;
         }
@@ -3867,6 +3886,15 @@ function create(file) {
           const deliveryApp = c.deliveryAppId
             ? find(s.deliveryApps, c.deliveryAppId)
             : null;
+          const vip=c.vip===true;
+          const activeRates=s.vip||{version:0};
+          const saleRates=vip&&c.catalog&&c.vipVersion!==activeRates.version
+            ? s.vipHistory?.find(v=>v.version===c.vipVersion):activeRates;
+          if(vip){
+            check(!deliveryApp&&!meal,"VIP is for regular customers only");
+            check(saleRates&&(!c.catalog||c.vipVersion===saleRates.version),"Review the saved VIP rates");
+          }
+          const vipChanges=[];
           if (deliveryApp) {
             check(deliveryApp.active !== false, "Delivery app is inactive");
             if(simple)check(terminal==="Main"&&!meal&&!special,"Use Main cashier for delivery");
@@ -3910,7 +3938,8 @@ function create(file) {
               "Check offline price snapshot",
             );
             const basePrice = quoted ? quoted.price : p.price;
-            const unitPrice = simple&&deliveryApp?Math.round(basePrice*(100+(deliveryApp.markup||0))/100):basePrice;
+            const vipRate=vip?vipPricing.rate(saleRates,terminal,pid):0;
+            const unitPrice = vip?vipPricing.unit(basePrice,vipRate):simple&&deliveryApp?Math.round(basePrice*(100+(deliveryApp.markup||0))/100):basePrice;
             check(!p.age||Number(c.ageConfirmed?.[pid])===p.age,"Confirm minimum age before sale");
             let used = p.recipe.map(([item, q]) => {
               const scaled = Math.round(q * n);
@@ -3925,7 +3954,13 @@ function create(file) {
               return { item, q: scaled, value: taken.value, store: i.store, layers: taken.layers };
             });
             const amount = Math.round((unitPrice * Math.round(n * 1000)) / 1000);
-            priceVariance += amount - Math.round((current.price * Math.round(n * 1000)) / 1000);
+            const currentRate=vip?vipPricing.rate(activeRates,terminal,pid):0;
+            const normalNow=vip?vipPricing.unit(current.price,currentRate):current.price;
+            priceVariance += amount - Math.round(normalNow*Math.round(n*1000)/1000);
+            if(vip&&vipRate!==currentRate){
+              const change=Math.round(vipPricing.unit(basePrice,currentRate)*Math.round(n*1000)/1000)-amount;
+              vipChanges.push(p.name+" "+vipRate/100+"% → "+currentRate/100+"% · ETB "+(change/100).toFixed(2));
+            }
             const note = String(c.notes?.[pid] || "")
               .trim()
               .slice(0, 150);
@@ -3939,6 +3974,7 @@ function create(file) {
               note,
               name: p.name,
               price: unitPrice,
+              ...(vip?{basePrice,vipRate}:{}),
               catalogPrice: current.price,
               buyingValue:simple?Math.round((require("./staff-prices").price(s,current)??0)*n):undefined,
               n,
@@ -3966,8 +4002,9 @@ function create(file) {
               });
           }
           check(total > 0, "Empty order");
-          const payment=meal?require(simple?"./staff-prices":"./meals").checkout({s,c,d,lines,total,check,find,verified,money,add,id}):null;
-          if(simple&&meal)total=lines.reduce((n,l)=>n+l.amount,0);
+          const staffCheckout=meal&&!!(simple||s.allowanceConfig);
+          const payment=meal?require(staffCheckout?"./staff-prices":"./meals").checkout({s,c,d,lines,total,check,find,verified,money,add,id}):null;
+          if(staffCheckout)total=lines.reduce((n,l)=>n+l.amount,0);
           const covered=payment?.mealInfo.covered||0;
           let discount = money(c.discount || 0, true),
             discountReason = "";
@@ -4049,6 +4086,7 @@ function create(file) {
             customer: customerRec?.id || null,
             customerName: customerRec?.name || "",
             priceVariance,
+            ...(vip?{vip:true,vipVersion:saleRates.version}:{}),
             due,
             tax,
             cost,
@@ -4074,6 +4112,13 @@ function create(file) {
               0,
             );
           }
+          if(staffCheckout&&!simple){
+            check(!c.provider,"Record employee payments at checkout");
+            payment.cash=sale.cash=due;
+          }
+          if(vip&&c.expectedDue!=null)check(c.expectedDue===due,"VIP price changed. Review the order");
+          if(vipChanges.length&&!enqueue)operations.notify(s.ops,["Admin"],
+            "VIP rate change · "+sale.code+" · "+terminal+" · "+user+" · "+vipChanges.join(" / ")+" · Paid ETB "+(due/100).toFixed(2),d,"vip:"+c.key);
           if(special){
             const fullTax=Math.round(taxable*Number(s.settings.vat)/(100+Number(s.settings.vat)))
             Object.assign(sale.special,{fullTax,fullDrink:Math.round((total-fullTax)*sumDrink(lines)/total),paidDrink:drink})
@@ -4776,6 +4821,7 @@ function create(file) {
         let event = { ...c, date: d };
         if (c.action === "sale"){
           const saved=s.sales.find(x=>x.eventKey===c.key);
+          if(saved.vip)event.vipVersion=saved.vipVersion;
           event.dailyVersion=saved.dailyVersion;event.paymentMode=saved.mode;event.shift=saved.shift;
           if(saved.visit===c.key)event.newVisit=true;
           else if(saved.visit)event.visit=saved.visit;
@@ -4797,7 +4843,7 @@ function create(file) {
         operations.notify(s.ops,[],(ACTION_DEFS[c.action]||c.action)+" #"+row.id+" · "+row.state,d)
         Object.assign(s.ops.alerts.at(-1),{person:row.actor,forRole:row.requestRole})
       }
-      if(s.dailyConfig&&["product","category","mergeCategory","productV2"].includes(c.action))require("./staff-prices").validate(s,s.dailyConfig);
+      if(["product","category","mergeCategory","productV2"].includes(c.action))dailySales.validateConfig(s);
       s.version++;
       add(s.audit, {
         time: new Date().toISOString(),
@@ -5163,6 +5209,8 @@ function create(file) {
     if (hasView("ptcosts", "cashflow") || hasAction("ptCost", "ptDeposit", "ptReverse", "ptCategory"))
       out.pt = pt.project(s, out.day);
     out.inbox=require("./inbox").project(s,u,access,out.day);
+    if(admin||hasAction("sale"))out.vip=s.vip||{version:0,general:0,products:{}};
+    out.materialCategories=s.materialCategories||[];
     out.units = s.units || [];
     out.packTrees = s.packTrees || [];
     if (admin || hasView("settings", "tables", "products"))
@@ -5304,6 +5352,7 @@ function create(file) {
     agent,
     view,
     queue,
+    devices:require("./cashier-devices")(db),
     purchaseFile:files.rpc,
     menuAssetGet,
     menuAssetPut,

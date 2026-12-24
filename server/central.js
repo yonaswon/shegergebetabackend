@@ -56,6 +56,13 @@ function smsStore() {
 async function dispatch({ op, user, command: c, version, platform, role }) {
   let state = store.load();
   c ||= {};
+  if (["devicePush","deviceStatus"].includes(op)) {
+    if(platform!=="windows"||!state)throw Error("Paired Windows required");
+    const verified=store.devices.handle(op,c,state);
+    if(op==="deviceStatus")return verified;
+    if(!c.event?.key || c.event.provider || c.event.proof)throw Error("Invalid offline receipt");
+    return dispatch({...verified,platform,op:"push",command:c.event});
+  }
   if(op==="cenet")return store.receipts.receive(state,c);
   if (op === "smsSourceAuth") return smsStore().authSource(c.token);
   if (op === "smsSourceTouch") return smsStore().touchSource(c.token);
@@ -83,6 +90,10 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   role=op==="switchRole"||op==="login"?c.role||roleOptions[0]:role||roleOptions[0];
   if(!roleOptions.includes(role))throw Error("Role access revoked");
   u={...u,role,roles:[role]};
+  if(["deviceAdmin","deviceEnroll"].includes(op)){
+    if(platform!=="windows")throw Error("Paired Windows required");
+    return store.devices.handle(op,c,state,u);
+  }
   const accessKeys=()=>accessOf(state,role).permissions||[];
   if (op === "smsSourceRegister") {
     if (!smsStore().permissionAllowed({ role, permissionKeys: accessKeys() }, "bank_sms.source.manage")) throw Error("Permission denied");
@@ -246,6 +257,11 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       r.dailyReplica=view.dailySales;
       r.dailyConfig={cutoff:r.dailyConfig.cutoff};
       delete r.transferFeed;delete r.deliveryLinks;
+    }else if(r.allowanceConfig){
+      const view=store.view(user,role);
+      r.mealReplica=view.meals;
+      r.dailyReplica=view.dailySales;
+      delete r.allowanceConfig;
     }else r.mealReplica=require("./meals").project(r,today,role);
     r.opsReplica=require("./operations").view(r,u,accessOf(r,role))||{days:r.ops.days.map(({date,status})=>({date,status})),shifts:[]};
     r.inboxReplica=require("./inbox").project(r,u,accessOf(r,role),today);
@@ -266,6 +282,8 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
     r.loans = [];
     r.counts = [];
     r.users = [u];
+    // Account credentials are only consumed by the paired Windows terminal.
+
     r.roles = { [u.role]: r.roles[u.role] };
     r.syncedAt=new Date().toISOString();
     const grants=require("./inventory").rights(u, r);
@@ -283,7 +301,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       }),
     );
     r.products = r.products.filter(x => x.terminal === terminal || x.terminal==="Both");
-    delete r.previousRecipes; delete r.materials; delete r.codeHistory; delete r.catalogWarnings;
+    delete r.vipHistory; delete r.previousRecipes; delete r.materials; delete r.codeHistory; delete r.catalogWarnings;
     r.units = r.units || [];
     r.packTrees = r.packTrees || [];
     r.deliveryApps = r.deliveryApps || [];
