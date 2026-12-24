@@ -1135,8 +1135,14 @@ function create(file) {
         db.exec("COMMIT");
         return;
       }
+      // Add and edit share the user command. Only a still-unused name can
+      // proceed from an older form. BEGIN IMMEDIATE keeps that check atomic.
+      const freshAccount = c.action === "user" && u.role === "Admin" &&
+        Number.isSafeInteger(c.version) && c.version > 0 && c.version < s.version &&
+        typeof c.newPassword === "string" && c.newPassword.length > 0 &&
+        !s.users.some(x => x.user === name(c.user));
       check(
-        s.version === c.version,
+        s.version === c.version || freshAccount,
         "Another user changed the records. Refresh and review before saving.",
       );
       const admin = u.role === "Admin",
