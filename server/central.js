@@ -54,8 +54,29 @@ function smsStore() {
   return mod;
 }
 async function dispatch({ op, user, command: c, version, platform, role }) {
-  let state = store.load();
   c ||= {};
+  // Sessions live in SQLite so blue/green backend instances accept the same
+  // tokens during and after a zero-downtime switch.
+  if (op === "sessionPut") {
+    store.sessions.put(c.token, c.user, c.platform, c.role, c.expires);
+    return { ok: true };
+  }
+  if (op === "sessionGet") return { session: store.sessions.get(c.token) };
+  if (op === "sessionDelete") {
+    if (c.token) store.sessions.delete(c.token);
+    return { ok: true };
+  }
+  if (op === "sessionSetRole") {
+    store.sessions.setRole(c.token, c.role);
+    return { ok: true };
+  }
+  if (op === "sessionUserTokens") return { tokens: store.sessions.userTokens(c.user) };
+  if (op === "sessionDeleteUser") {
+    store.sessions.deleteUser(c.user);
+    return { ok: true };
+  }
+  if (op === "changeSeq") return { seq: store.changeSeq() };
+  let state = store.load();
   if (["devicePush","deviceStatus"].includes(op)) {
     if(platform!=="windows"||!state)throw Error("Paired Windows required");
     const verified=store.devices.handle(op,c,state);
@@ -66,7 +87,11 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   if(op==="cenet")return store.receipts.receive(state,c);
   if (op === "smsSourceAuth") return smsStore().authSource(c.token);
   if (op === "smsSourceTouch") return smsStore().touchSource(c.token);
-  if (op === "smsIngest") return smsStore().ingest(c.token, c);
+  if (op === "smsIngest") {
+    const out = smsStore().ingest(c.token, c);
+    if (!out.error) store.notifyChange();
+    return out;
+  }
   if (op === "publicMenu") return store.publicMenu(c.table || "");
   if (op === "publicMedia") return store.publicMedia(c.hash || "");
   if (op === "configured") return { setup: !state };

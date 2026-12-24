@@ -1,4 +1,7 @@
 limit_req_zone $binary_remote_addr zone=sheger_rpc:2m rate=20r/s;
+upstream shegergebeta_backend {
+    server 127.0.0.1:4498;
+}
 server {
     listen 80;
     server_name shgergebeta.duckdns.org;
@@ -14,6 +17,7 @@ server {
     client_max_body_size 15m;
     access_log off;
     error_log /var/log/nginx/shegergebeta-error.log warn;
+    worker_shutdown_timeout 75s;
     add_header X-Content-Type-Options nosniff always;
     proxy_http_version 1.1;
     proxy_read_timeout 75s;
@@ -23,13 +27,13 @@ server {
         limit_req zone=sheger_rpc burst=80 nodelay;
         limit_req_status 429;
         add_header Cache-Control "no-store" always;
-        proxy_pass http://127.0.0.1:4498;
+        proxy_pass http://shegergebeta_backend;
     }
     location = /events {
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
         proxy_buffering off;
-        proxy_pass http://127.0.0.1:4498;
+        proxy_pass http://shegergebeta_backend;
     }
     location = /sms-source {
         proxy_set_header Upgrade $http_upgrade;
@@ -37,7 +41,7 @@ server {
         proxy_buffering off;
         proxy_read_timeout 600s;
         proxy_send_timeout 600s;
-        proxy_pass http://127.0.0.1:4498;
+        proxy_pass http://shegergebeta_backend;
     }
     location = /cenet-source {
         proxy_set_header Upgrade $http_upgrade;
@@ -45,10 +49,29 @@ server {
         proxy_buffering off;
         proxy_read_timeout 600s;
         proxy_send_timeout 600s;
-        proxy_pass http://127.0.0.1:4498;
+        proxy_pass http://shegergebeta_backend;
     }
     location /public/ {
-        proxy_pass http://127.0.0.1:4498;
+        proxy_pass http://shegergebeta_backend;
     }
+    # Signed Windows desktop update channel. Only public release artifacts live here.
+    location = /updates/desktop/stable/latest.json {
+        alias /opt/shegergebeta/updates/desktop/stable/latest.json;
+        default_type application/json;
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options nosniff always;
+    }
+    location ^~ /updates/desktop/stable/releases/ {
+        alias /opt/shegergebeta/updates/desktop/stable/releases/;
+        autoindex off;
+        default_type application/octet-stream;
+        types {
+            application/octet-stream exe;
+            application/json json;
+        }
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options nosniff always;
+    }
+    location ^~ /updates/ { return 404; }
     location / { return 404; }
 }

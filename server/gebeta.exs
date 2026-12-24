@@ -15,7 +15,8 @@ defmodule Gebeta do
         args: ["server/central.js"]
       ])
 
-    {:ok, %{adapter: port, key: key, sessions: %{}, attempts: %{}, subscribers: %{}}}
+    Process.send_after(self(), :poll_changes, 750)
+    {:ok, %{adapter: port, key: key, attempts: %{}, subscribers: %{}, change_seq: 0}}
   end
 
   defp query(port, args) do
@@ -27,6 +28,34 @@ defmodule Gebeta do
     after
       50_000 -> exit(:storage_timeout)
     end
+  end
+
+  defp session_key?(token), do: is_binary(token) and byte_size(token) > 0
+
+  defp get_session(port, token) do
+    if session_key?(token) do
+      case query(port, %{op: "sessionGet", command: %{"token" => token}}) do
+        %{"session" => %{"token" => _, "user" => _, "platform" => _, "role" => _, "expires" => expires} = session}
+        when is_integer(expires) ->
+          session
+
+        _ ->
+          nil
+      end
+    else
+      nil
+    end
+  end
+
+  defp put_session(port, token, user, platform, role, expires) do
+    query(port, %{
+      op: "sessionPut",
+      command: %{"token" => token, "user" => user, "platform" => platform, "role" => role, "expires" => expires}
+    })
+  end
+
+  defp delete_session(port, token) do
+    if session_key?(token), do: query(port, %{op: "sessionDelete", command: %{"token" => token}})
   end
 
   defp auth(s, platform, op, c, now) do
@@ -47,13 +76,12 @@ defmodule Gebeta do
           {out, put_in(s.attempts[user], [now | attempts])}
         else
           token = Base.url_encode64(:crypto.strong_rand_bytes(32))
-          session = %{user: user, platform: platform, role: out["role"], expires: now + 28800}
+          put_session(s.adapter, token, user, platform, out["role"], now + 28800)
 
           {Map.put(out, "token", token),
            %{
              s
-             | sessions: Map.put(s.sessions, token, session),
-               attempts: Map.delete(s.attempts, user)
+             | attempts: Map.delete(s.attempts, user)
            }}
         end
     end
@@ -62,8 +90,8 @@ defmodule Gebeta do
   def handle_call({:subscribe, token, pid}, _, s) do
     now = System.system_time(:second)
 
-    case s.sessions[token] do
-      %{expires: until} when until > now ->
+    case get_session(s.adapter, token) do
+      %{"expires" => until} when until > now ->
         Process.monitor(pid)
         subscribers = Map.put(s.subscribers, pid, %{token: token, expires: until})
         {:reply, {:ok, until}, %{s | subscribers: subscribers}}
@@ -94,10 +122,7 @@ defmodule Gebeta do
     if !out["error"] do
       now = System.system_time(:second)
       for {pid, sub} <- s.subscribers do
-        case s.sessions[sub.token] do
-          %{expires: until} when until > now -> send(pid, :changed)
-          _ -> :ok
-        end
+        if sub.expires > now, do: send(pid, :changed)
       end
     end
     {:reply, out, s}
@@ -108,46 +133,53 @@ defmodule Gebeta do
     platform = if req["bridge"] == s.key, do: "windows", else: "android"
     op = req["op"]
     token = req["token"]
-    session = s.sessions[token]
     c = req["command"] || %{}
+    session = if op in ["login", "setup", "configured", "attendanceAgent"], do: nil, else: get_session(s.adapter, token)
 
-    {out, next} =
+    {out, next, revoked} =
       cond do
         req["bridge"] != nil and platform != "windows" ->
-          {%{error: "Another workspace owns this server port"}, s}
+          {%{error: "Another workspace owns this server port"}, s, []}
 
         op == "configured" ->
-          {query(s.adapter, %{op: op}), s}
+          {query(s.adapter, %{op: op}), s, []}
 
         op in ["deviceStatus", "devicePush"] and platform == "windows" ->
-          {query(s.adapter, %{op: op, platform: platform, command: c}), s}
+          {query(s.adapter, %{op: op, platform: platform, command: c}), s, []}
 
         op == "attendanceAgent" ->
           if req["bridge"] == s.key and platform == "windows" do
-            {query(s.adapter, %{op: op, user: "attendance-agent", command: c}), s}
+            {query(s.adapter, %{op: op, user: "attendance-agent", command: c}), s, []}
           else
-            {%{error: "Attendance agent requires the local Windows backend"}, s}
+            {%{error: "Attendance agent requires the local Windows backend"}, s, []}
           end
 
         op in ["login", "setup"] ->
-          auth(s, platform, op, c, now)
+          {out, next} = auth(s, platform, op, c, now)
+          {out, next, []}
 
         op == "logout" ->
-          {%{}, %{s | sessions: Map.delete(s.sessions, token)}}
+          delete_session(s.adapter, token)
+          {%{}, s, if(session_key?(token), do: [token], else: [])}
 
-        is_nil(session) or session.expires <= now or session.platform != platform ->
+        is_nil(session) or session["expires"] <= now or session["platform"] != platform ->
+          expired = session && session["expires"] <= now && session_key?(token)
+
           next =
-            if session && session.expires <= now && token,
-              do: close_subscribers(s, [token], 4001, "Sign in again"),
-              else: s
+            if expired do
+              delete_session(s.adapter, token)
+              close_subscribers(s, [token], 4001, "Sign in again")
+            else
+              s
+            end
 
-          {%{error: "Sign in again"}, next}
+          {%{error: "Sign in again"}, next, []}
 
         op not in ~w(state deviceAdmin deviceEnroll payproof purchaseFile invoiceEvidence ptEvidence inventory version command push replica switchRole printers printReceipt printTest parse menuAssetPut menuAssetGet siteInfo smsSourceRegister smsSourceStatus smsSourceRevoke smsList smsMessage smsEnrich) ->
-          {%{error: "Unknown request"}, s}
+          {%{error: "Unknown request"}, s, []}
 
-        op in ~w(printers printReceipt printTest parse siteInfo) and session.role != "Admin" ->
-          {%{error: "Admin access required"}, s}
+        op in ~w(printers printReceipt printTest parse siteInfo) and session["role"] != "Admin" ->
+          {%{error: "Admin access required"}, s, []}
 
         platform == "android" and
             (op in ["push", "replica"] or
@@ -159,48 +191,68 @@ defmodule Gebeta do
                      "attendanceCollector"]) or
                (op == "command" and c["action"] == "payroll" and
                   c["includeAttendance"] in [true, "true", "on", "1", 1]) or
-               (session.role != "Admin" and op == "command" and c["action"] not in @mobile)) ->
-          {%{error: "This operation requires Windows"}, s}
+               (session["role"] != "Admin" and op == "command" and c["action"] not in @mobile)) ->
+          {%{error: "This operation requires Windows"}, s, []}
 
-        session.role in @cashier and op == "command" and c["action"] in ["sale", "settle"] ->
-          {%{error: "Use local POS queue"}, s}
+        session["role"] in @cashier and op == "command" and c["action"] in ["sale", "settle"] ->
+          {%{error: "Use local POS queue"}, s, []}
 
         true ->
-          result = query(s.adapter, %{op: op, command: c, user: session.user, role: session.role, platform: platform})
+          result = query(s.adapter, %{op: op, command: c, user: session["user"], role: session["role"], platform: platform})
 
-          sessions =
+          revoked =
             if op == "command" and c["action"] == "user" and !result["error"] do
-              Map.reject(s.sessions, fn {_, v} -> v.user == c["user"] end)
+              tokens =
+                case query(s.adapter, %{op: "sessionUserTokens", command: %{"user" => c["user"]}}) do
+                  %{"tokens" => list} when is_list(list) -> list
+                  _ -> []
+                end
+
+              query(s.adapter, %{op: "sessionDeleteUser", command: %{"user" => c["user"]}})
+              tokens
             else
-              s.sessions
+              []
             end
 
-          sessions = if op == "switchRole" and !result["error"], do: Map.put(sessions,token,%{session | role: result["role"]}), else: sessions
-          {result, %{s | sessions: sessions}}
+          if op == "switchRole" and !result["error"] and session_key?(token) do
+            query(s.adapter, %{op: "sessionSetRole", command: %{"token" => token, "role" => result["role"]}})
+          end
+
+          {result, s, revoked}
       end
 
-    # Logout and user changes revoke tokens: close any live event sockets at once.
-    removed = Map.keys(s.sessions) -- Map.keys(next.sessions)
-
+    # Logout and user changes revoke tokens: close live event sockets on this instance.
     next =
-      if removed == [] do
+      if revoked == [] do
         next
       else
         if op == "logout",
-          do: close_subscribers(next, removed, 1000, "Signed out"),
-          else: close_subscribers(next, removed, 4001, "Sign in again")
+          do: close_subscribers(next, revoked, 1000, "Signed out"),
+          else: close_subscribers(next, revoked, 4001, "Sign in again")
       end
 
     if (op in ["push", "command"] or (op == "attendanceAgent" and out["changed"] == true)) and !out["error"] do
       for {pid, sub} <- next.subscribers do
-        case next.sessions[sub.token] do
-          %{expires: until} when until > now -> send(pid, :changed)
-          _ -> :ok
-        end
+        if sub.expires > now, do: send(pid, :changed)
       end
     end
 
     {:reply, out, next}
+  end
+
+  def handle_info(:poll_changes, s) do
+    seq =
+      case query(s.adapter, %{op: "changeSeq"}) do
+        %{"seq" => n} when is_integer(n) -> n
+        _ -> s.change_seq
+      end
+
+    if seq > s.change_seq and map_size(s.subscribers) > 0 do
+      for {pid, _} <- s.subscribers, do: send(pid, :changed)
+    end
+
+    Process.send_after(self(), :poll_changes, 750)
+    {:noreply, %{s | change_seq: seq}}
   end
 
   def handle_info({:DOWN, _, :process, pid, _}, s),

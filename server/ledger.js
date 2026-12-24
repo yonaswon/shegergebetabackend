@@ -729,9 +729,33 @@ function create(file) {
   }
   const db = new DatabaseSync(file);
   db.exec(
-    "pragma journal_mode=WAL; pragma busy_timeout=5000; create table if not exists snapshots (id integer primary key, body text); create table if not exists commands(id text primary key, actor text, version integer)",
+    "pragma journal_mode=WAL; pragma busy_timeout=5000; create table if not exists snapshots (id integer primary key, body text); create table if not exists commands(id text primary key, actor text, version integer); create table if not exists sessions(token text primary key, user text, platform text, role text, expires integer); create index if not exists sessions_user on sessions(user); create table if not exists change_events(id integer primary key autoincrement, at integer);",
   );
   db.exec("CREATE TABLE IF NOT EXISTS meal_exceptions(time TEXT, date TEXT, actor TEXT, target INTEGER, detail TEXT)");
+  const changeSeq = () => db.prepare("select coalesce(max(id),0) as seq from change_events").get().seq;
+  const notifyChange = () => db.prepare("insert into change_events(at) values(?)").run(Date.now());
+  const sessions = {
+    put(token, user, platform, role, expires) {
+      db.prepare("delete from sessions where expires<=?").run(Math.floor(Date.now() / 1000));
+      db.prepare("insert or replace into sessions(token,user,platform,role,expires) values(?,?,?,?,?)").run(token, user, platform, role, expires);
+    },
+    get(token) {
+      const row = db.prepare("select token,user,platform,role,expires from sessions where token=?").get(token);
+      return row ? { ...row } : null;
+    },
+    delete(token) {
+      db.prepare("delete from sessions where token=?").run(token);
+    },
+    setRole(token, role) {
+      db.prepare("update sessions set role=? where token=?").run(role, token);
+    },
+    userTokens(user) {
+      return db.prepare("select token from sessions where user=?").all(user).map((row) => row.token);
+    },
+    deleteUser(user) {
+      db.prepare("delete from sessions where user=?").run(user);
+    },
+  };
   const upgrading=file!==":memory:" && !!db.prepare("select 1 from snapshots where id=1 and (json_extract(body,'$.allowancePlans') is null or (json_extract(body,'$.productRulesVersion') is null and json_extract(body,'$.baseline') is null) or json_extract(body,'$.inventoryVersion') is null or json_extract(body,'$.collectionsVersion') is null or json_extract(body,'$.pt') is null or (json_extract(body,'$.ops') is null and json_extract(body,'$.opsReplica') is null))").get();
   if (upgrading) {
     if(db.prepare("select 1 from sqlite_master where type='table' and name='outbox'").get()&&db.prepare("select 1 from outbox limit 1").get())throw Error("Synchronize outstanding receipts before migrating allowances");
@@ -1431,7 +1455,9 @@ function create(file) {
       const movement = (id, n, reason, reference, other) => {
         let i = find(s.stock, id);
         if(!["sale","employeeSale","specialSale","cancelSale","return","refund"].includes(c.action))writable(i.store);
-        check(i.q + n >= 0, "Insufficient " + i.name + " at " + i.store);
+        // Orders always flow at the counter. Stock is allowed to go negative on
+        // sales and is reconciled by later purchases, transfers or counts.
+        if(!["sale","employeeSale","specialSale"].includes(c.action))check(i.q + n >= 0, "Insufficient " + i.name + " at " + i.store);
         i.q += n;
         add(s.moves, {
           stockId:i.id, type:inventory.typeOf(["employeeSale","specialSale"].includes(c.action)?"sale":c.action,n), time:new Date().toISOString(),
@@ -4897,6 +4923,7 @@ function create(file) {
         user,
         s.version,
       );
+      notifyChange();
       db.exec("COMMIT");
     } catch (e) {
       db.exec("ROLLBACK");
@@ -4913,7 +4940,10 @@ function create(file) {
       const s = load();
       check(s, "Not configured");
       const out = attendance.agent(s, c);
-      if (out.changed) s.version++;
+      if (out.changed) {
+        s.version++;
+        notifyChange();
+      }
       out.version = s.version;
       save(s);
       db.exec("COMMIT");
@@ -5326,6 +5356,9 @@ function create(file) {
   }
   return {
     load,
+    sessions,
+    changeSeq,
+    notifyChange,
     receipts,
     recordFeed(date,terminal,id,rows){
       db.exec("BEGIN IMMEDIATE");
