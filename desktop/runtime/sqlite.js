@@ -1,5 +1,8 @@
 "use strict";
 
+const fs = require("node:fs");
+const path = require("node:path");
+
 // SQLite compatibility layer.
 // - Standard Windows 10/11 runtime: uses built-in node:sqlite (unchanged).
 // - Legacy Windows 7/8 runtime (Electron 22 / Node 16): uses better-sqlite3
@@ -12,6 +15,36 @@ function normalizeParam(value) {
   if (value === undefined) return null;
   if (typeof value === "boolean") return value ? 1 : 0;
   return value;
+}
+
+// node-sqlite3-wasm implements SQLite locks with a "<database>.lock"
+// directory. If the legacy process is killed during a write, that directory
+// remains on disk and every later connection fails with "database is locked"
+// until it is removed. Clear unowned leftovers before opening the database.
+const openWasmPaths = new Map();
+function wasmLockKey(file) {
+  if (
+    typeof file !== "string" ||
+    !file ||
+    file === ":memory:" ||
+    /^file:/i.test(file)
+  )
+    return null;
+  return path.resolve(file);
+}
+function clearStaleWasmLocks(file) {
+  const key = wasmLockKey(file);
+  if (!key || (openWasmPaths.get(key) || 0) > 0) return;
+  for (const candidate of new Set([file, key])) {
+    for (const suffix of [".lock", "-journal.lock", "-wal.lock", "-shm.lock"]) {
+      const lock = candidate + suffix;
+      try {
+        if (!fs.lstatSync(lock).isDirectory()) continue;
+        if (fs.readdirSync(lock).length) continue;
+        fs.rmdirSync(lock);
+      } catch {}
+    }
+  }
 }
 
 function sleepSync(milliseconds) {
@@ -161,12 +194,20 @@ class WasmStatement {
 
 class WasmDatabaseSync {
   constructor(file, options) {
+    clearStaleWasmLocks(file);
     if (options && (options.readOnly || options.readonly)) {
       this.database = new this.constructor.Driver(file || ":memory:", { readOnly: true });
     } else {
       this.database = new this.constructor.Driver(file || ":memory:");
     }
     this.statements = new Set();
+    this.lockKey = wasmLockKey(file);
+    this.closed = false;
+    if (this.lockKey)
+      openWasmPaths.set(
+        this.lockKey,
+        (openWasmPaths.get(this.lockKey) || 0) + 1,
+      );
   }
   prepare(sql) {
     // SQLite cannot VACUUM while other prepared statements are still active.
@@ -198,13 +239,23 @@ class WasmDatabaseSync {
     return retryBusy(() => this.database.exec(sql));
   }
   close() {
+    if (this.closed) return false;
+    this.closed = true;
     for (const statement of this.statements) {
       try {
         statement.finalize();
       } catch {}
     }
     this.statements.clear();
-    return this.database.close();
+    try {
+      return this.database.close();
+    } finally {
+      if (this.lockKey) {
+        const remaining = (openWasmPaths.get(this.lockKey) || 1) - 1;
+        if (remaining > 0) openWasmPaths.set(this.lockKey, remaining);
+        else openWasmPaths.delete(this.lockKey);
+      }
+    }
   }
 }
 

@@ -204,15 +204,15 @@ function staffQuote(account, items) {
     allocations,
   };
 }
-function mealQuote(account, items, chosen, categoryList = []) {
-  if (account?.staff) return staffQuote(account, items);
-  const { plan, used } = account || { used: 0 },
-    single = plan?.type === "single",
-    onceUsed = used > 0;
-  const products = plan?.products || {},
-    categories = plan?.categories || {},
-    excluded = plan?.excludedProducts || {},
-    defaultPercent = single ? (plan?.percent ?? 0) : 100;
+function mealProductPercent(account, p, categoryList = []) {
+  const plan = account?.plan;
+  if (!plan || !p || p.isService) return 0;
+  const single = plan.type === "single",
+    defaultPercent = single ? (plan.percent ?? 0) : 100,
+    products = plan.products || {},
+    categories = plan.categories || {},
+    excluded = plan.excludedProducts || {};
+  if (Object.hasOwn(excluded, p.id)) return 0;
   function categoryPercent(categoryId) {
     let id = categoryId,
       seen = new Set();
@@ -228,21 +228,24 @@ function mealQuote(account, items, chosen, categoryList = []) {
     }
     return null;
   }
-  function percentFor(p) {
-    if (!plan || p.isService) return 0;
-    if (Object.hasOwn(excluded, p.id)) return 0;
-    if (Object.hasOwn(products, p.id)) {
-      const value = products[p.id];
-      if (value !== null && value !== undefined) return +value || 0;
-      const category = categoryPercent(p.categoryId);
-      return category === null ? defaultPercent : category;
-    }
-    if (plan.legacy) return +plan.legacy[p.id] || 0;
+  if (Object.hasOwn(products, p.id)) {
+    const value = products[p.id];
+    if (value !== null && value !== undefined) return +value || 0;
     const category = categoryPercent(p.categoryId);
-    if (category !== null) return category;
-    if (plan.legacyAll) return defaultPercent;
-    return 0;
+    return category === null ? defaultPercent : category;
   }
+  if (plan.legacy) return +plan.legacy[p.id] || 0;
+  const category = categoryPercent(p.categoryId);
+  if (category !== null) return category;
+  if (plan.legacyAll) return defaultPercent;
+  return 0;
+}
+function mealQuote(account, items, chosen, categoryList = []) {
+  if (account?.staff) return staffQuote(account, items);
+  const { plan, used } = account || { used: 0 },
+    single = plan?.type === "single",
+    onceUsed = used > 0;
+  const percentFor = (p) => mealProductPercent(account, p, categoryList);
   let remaining = onceUsed ? 0 : Math.max(0, (plan?.limit || 0) - used),
     covered = 0,
     selected = null;
@@ -280,4 +283,7 @@ function mealQuote(account, items, chosen, categoryList = []) {
     allocations,
   };
 }
-if (typeof module !== "undefined") module.exports = mealQuote;
+if (typeof module !== "undefined") {
+  module.exports = mealQuote;
+  mealQuote.productPercent = mealProductPercent;
+}

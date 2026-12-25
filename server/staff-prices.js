@@ -149,21 +149,21 @@ function account(s, id, date, options = {}) {
   const limit =
     !discountOnly && mode === "money" ? assignment.money || 0 : 0;
   const active = discountOnly
-    ? rules.length > 0
+    ? available.length > 0
     : mode === "money"
       ? (assignment.money || 0) > 0
       : mode === "product"
-        ? rules.length > 0
+        ? available.length > 0
         : false;
   const allowedProducts = discountOnly
     ? s.products
-        .filter((p) => rules.some((r) => includes(s, r, p)))
+        .filter((p) => available.some((r) => r.products.includes(p.id)))
         .map((p) => p.id)
     : mode === "money"
       ? null
       : mode === "product"
         ? s.products
-            .filter((p) => rules.some((r) => includes(s, r, p)))
+            .filter((p) => available.some((r) => r.products.includes(p.id)))
             .map((p) => p.id)
         : [];
   return {
