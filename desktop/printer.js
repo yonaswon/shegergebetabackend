@@ -60,6 +60,7 @@ function printReceipt(body) {
     vouchers: built.vouchers,
     paper: built.paper,
     width: built.width,
+    geometry: built.geometry,
   };
 }
 function printStaffFood(body) {
@@ -71,7 +72,13 @@ function printStaffFood(body) {
     : escpos.resolvePaper(printerName, "80", "");
   const built = escpos.buildStaffFood(body.line, { ...options, paper });
   const sent = printBytes(body.printer || "", built.bytes);
-  return { ...sent, bytes: built.bytes.length, paper: built.paper, width: built.width };
+  return {
+    ...sent,
+    bytes: built.bytes.length,
+    paper: built.paper,
+    width: built.width,
+    geometry: built.geometry,
+  };
 }
 function printTest(body) {
   const printerName = body?.printer || defaultPrinterName();
@@ -81,10 +88,17 @@ function printTest(body) {
     body?.paper,
   );
   const built = escpos.buildTest(printerName || body?.printer || "", paper, {
+    ...(body || {}),
     cut: body?.cut !== false,
     feedLines: body?.feedLines ?? 4,
   });
   const sent = printBytes(body?.printer || "", built.bytes);
-  return { ...sent, bytes: built.bytes.length, paper, width: built.width };
+  return {
+    ...sent,
+    bytes: built.bytes.length,
+    paper: built.paper,
+    width: built.width,
+    geometry: built.geometry,
+  };
 }
 module.exports = { list, printBytes, printReceipt, printStaffFood, printTest, helperPath };

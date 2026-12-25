@@ -12,8 +12,13 @@ function internalFooter(add, raster) {
   add(INTERNAL_LINES[0], { align: "center", bold: true });
   raster(0);
 }
-function rasterCommand(r) {
-  const dots = r.widthDots === 384 ? 384 : 576;
+function rasterCommand(r, widthDots) {
+  const dots =
+    Number.isFinite(Number(widthDots)) && Number(widthDots) > 0
+      ? Math.min(1024, Math.max(64, Math.round(Number(widthDots))))
+      : r.widthDots === 384
+        ? 384
+        : 576;
   const widthBytes = Math.ceil(dots / 8);
   const srcBytes = Math.ceil(r.w / 8);
   const offset = Math.max(0, Math.floor((dots - r.w) / 2));
@@ -34,7 +39,7 @@ function rasterCommand(r) {
       const source = r.data[y * srcBytes + (x >> 3)];
       if (source & (1 << (7 - (x & 7)))) {
         const dx = x + offset;
-        row[dx >> 3] |= 1 << (7 - (dx & 7));
+        if (dx >= 0 && dx < dots) row[dx >> 3] |= 1 << (7 - (dx & 7));
       }
     }
     rows.push(row);
@@ -42,16 +47,16 @@ function rasterCommand(r) {
   return Buffer.concat([header, ...rows, Buffer.from("\n")]);
 }
 const INIT = [0x1b, 0x40];
-const LEFT_MARGIN_0 = [0x1d, 0x4c, 0x00, 0x00]; // GS L: clear printer left margin
-const CHAR_SPACING_0 = [0x1b, 0x20, 0x00]; // ESC SP: no extra gap between columns
 const ALIGN = { left: [0x1b, 0x61, 0], center: [0x1b, 0x61, 1], right: [0x1b, 0x61, 2] };
 const BOLD_ON = [0x1b, 0x45, 1], BOLD_OFF = [0x1b, 0x45, 0];
 const DOUBLE_STRIKE_ON = [0x1b, 0x47, 1], DOUBLE_STRIKE_OFF = [0x1b, 0x47, 0];
 const DOUBLE_HEIGHT = [0x1d, 0x21, 0x01], NORMAL_SIZE = [0x1d, 0x21, 0x00];
-function printAreaWidth(dots) {
-  const width = dots === 384 ? 384 : 576;
-  return [0x1d, 0x57, width & 0xff, (width >> 8) & 0xff]; // GS W: full printable width
-}
+const LINE_SPACING_DEFAULT = [0x1b, 0x32];
+const DOTS_PER_MM = 8; // 203 dpi thermal head
+const leftMargin = (dots) => [0x1d, 0x4c, dots & 0xff, (dots >> 8) & 0xff]; // GS L
+const printAreaWidth = (dots) => [0x1d, 0x57, dots & 0xff, (dots >> 8) & 0xff]; // GS W
+const charSpacing = (dots) => [0x1b, 0x20, dots & 0xff]; // ESC SP
+const lineSpacing = (dots) => [0x1b, 0x33, dots & 0xff]; // ESC 3
 const FEED = (n) => [0x1b, 0x64, Math.max(0, Math.min(255, n | 0))];
 const CUT_PARTIAL = [0x1d, 0x56, 0x42, 0x03]; // feed 3 lines and partial cut (ignored by cutterless models)
 const UNICODE_MAP = {
@@ -142,6 +147,50 @@ function normalizeTemplate(raw = {}) {
 }
 function moneyText(cents) { return money(cents); }
 
+const BOLD_MODES = ["strong", "emphasized", "double", "normal"];
+function normalizePrinterSettings(raw = {}) {
+  const o = raw && typeof raw === "object" ? raw : {};
+  const present = (k) => o[k] !== undefined && o[k] !== null && o[k] !== "";
+  const advanced = ["printWidthMm", "leftPaddingMm", "rightPaddingMm", "columns", "rollWidthMm"].some(present);
+  const legacy58 = String(o.paper || "") === "58" && !advanced;
+  const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+  const number = (key, fallback, min, max) => {
+    const value = present(key) ? Number(o[key]) : fallback;
+    return clamp(Number.isFinite(value) ? value : fallback, min, max);
+  };
+  const rollWidthMm = number("rollWidthMm", legacy58 ? 58 : 80, 20, 120);
+  const printWidthMm = number("printWidthMm", legacy58 ? 48 : 72, 10, 120);
+  const leftPaddingMm = number("leftPaddingMm", legacy58 ? 0 : 3, 0, 40);
+  const rightPaddingMm = number("rightPaddingMm", legacy58 ? 0 : 5, 0, 40);
+  const autoColumns = Math.max(16, Math.round((printWidthMm * 2) / 3));
+  const columns = Math.round(
+    number("columns", legacy58 ? 32 : autoColumns, 16, 96),
+  );
+  const charSpacingDots = Math.round(number("charSpacingDots", 0, 0, 40));
+  const lineSpacingDots = Math.round(number("lineSpacingDots", 0, 0, 255));
+  const boldMode = BOLD_MODES.includes(o.boldMode) ? o.boldMode : "strong";
+  const printWidthDots = Math.round(
+    clamp(printWidthMm * DOTS_PER_MM, 64, 1024),
+  );
+  const leftPaddingDots = Math.round(clamp(leftPaddingMm * DOTS_PER_MM, 0, 512));
+  const rightPaddingDots = Math.round(clamp(rightPaddingMm * DOTS_PER_MM, 0, 512));
+  const paper = rollWidthMm <= 62 ? "58" : "80";
+  return {
+    paper,
+    rollWidthMm,
+    printWidthMm,
+    leftPaddingMm,
+    rightPaddingMm,
+    columns,
+    charSpacingDots,
+    lineSpacingDots,
+    boldMode,
+    printWidthDots,
+    leftPaddingDots,
+    rightPaddingDots,
+  };
+}
+
 function paperFromPrinterName(printerName) {
   const name = String(printerName || "").toLowerCase();
   if (!name) return "";
@@ -169,7 +218,8 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
   const t = normalizeTemplate(rawTemplate);
   const paperOverride = String(opts.paper || "");
   const paper = paperOverride === "58" ? "58" : paperOverride === "80" ? "80" : t.paper;
-  const W = paper === "58" ? 32 : 48;
+  const W = Number(opts.columns) > 0 ? Math.round(Number(opts.columns)) : paper === "58" ? 32 : 48;
+  const widthDots = Number(opts.widthDots) > 0 ? Math.round(Number(opts.widthDots)) : paper === "58" ? 384 : 576;
   const lines = [];
   const add = (text, style = {}) => {
     for (const row of wrap(text, W)) lines.push({ text: row, ...style });
@@ -281,17 +331,18 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
       raster: {
         ...ETHIOPIC_BITMAPS[index],
         data: ETHIOPIC_DATA[index],
-        widthDots: paper === "58" ? 384 : 576,
+        widthDots,
       },
     }),
   );
-  return { lines, width: W, paper, template: t };
+  return { lines, width: W, paper, widthDots, template: t };
 }
 function layoutPickup(sale, rawTemplate, opts = {}) {
   const t = normalizeTemplate(rawTemplate);
   const paperOverride = String(opts.paper || "");
   const paper = paperOverride === "58" ? "58" : paperOverride === "80" ? "80" : t.paper;
-  const W = paper === "58" ? 32 : 48;
+  const W = Number(opts.columns) > 0 ? Math.round(Number(opts.columns)) : paper === "58" ? 32 : 48;
+  const widthDots = Number(opts.widthDots) > 0 ? Math.round(Number(opts.widthDots)) : paper === "58" ? 384 : 576;
   const lines = [];
   const add = (text, style = {}) => { for (const row of wrap(text, W)) lines.push({ text: row, ...style }); };
   const align = (text, where, style = {}) => {
@@ -337,30 +388,34 @@ function layoutPickup(sale, rawTemplate, opts = {}) {
       raster: {
         ...ETHIOPIC_BITMAPS[index],
         data: ETHIOPIC_DATA[index],
-        widthDots: paper === "58" ? 384 : 576,
+        widthDots,
       },
     }),
   );
-  return { lines, width: W, paper, template: t };
+  return { lines, width: W, paper, widthDots, template: t };
 }
-function encodeLines(lines, cut = true, feedLines = 4, paper = "80") {
+function encodeLines(lines, cut = true, feedLines = 4, settings = "80") {
   const chunks = [];
   const push = (arr) => { chunks.push(Buffer.from(arr)); };
-  const dots = String(paper) === "58" ? 384 : 576;
+  const geometry =
+    typeof settings === "string"
+      ? normalizePrinterSettings({ paper: settings })
+      : normalizePrinterSettings(settings);
+  const bold = geometry.boldMode === "strong" || geometry.boldMode === "emphasized";
+  const doubleStrike = geometry.boldMode === "strong" || geometry.boldMode === "double";
   push(INIT);
-  // Clear any margin stored in the printer and print across the full head width.
-  push(LEFT_MARGIN_0);
-  push(printAreaWidth(dots));
-  push(CHAR_SPACING_0);
+  push(leftMargin(geometry.leftPaddingDots));
+  push(printAreaWidth(geometry.printWidthDots));
+  push(charSpacing(geometry.charSpacingDots));
+  if (geometry.lineSpacingDots > 0) push(lineSpacing(geometry.lineSpacingDots));
   for (const line of lines) {
     if (line.raster) {
-      push(rasterCommand(line.raster));
+      push(rasterCommand(line.raster, geometry.printWidthDots));
       continue;
     }
     push(ALIGN[line.align || "left"] || ALIGN.left);
-    // Emphasized + double-strike keeps every letter visibly bold on thermal printers.
-    push(BOLD_ON);
-    push(DOUBLE_STRIKE_ON);
+    push(bold ? BOLD_ON : BOLD_OFF);
+    push(doubleStrike ? DOUBLE_STRIKE_ON : DOUBLE_STRIKE_OFF);
     push(line.doubleHeight ? DOUBLE_HEIGHT : NORMAL_SIZE);
     push(Buffer.from(sanitize(line.text) + "\n", "latin1"));
   }
@@ -368,6 +423,7 @@ function encodeLines(lines, cut = true, feedLines = 4, paper = "80") {
   push(BOLD_OFF);
   push(DOUBLE_STRIKE_OFF);
   push(ALIGN.left);
+  if (geometry.lineSpacingDots > 0) push(LINE_SPACING_DEFAULT);
   if (feedLines > 0) push(FEED(feedLines));
   if (cut) push(CUT_PARTIAL);
   return Buffer.concat(chunks);
@@ -375,29 +431,45 @@ function encodeLines(lines, cut = true, feedLines = 4, paper = "80") {
 /** Build complete ESC/POS byte stream for a sale (sale slip, then optional Butcher pickup slip). */
 function build(sale, rawTemplate, opts = {}) {
   const t = normalizeTemplate(rawTemplate);
-  const paper = ["58", "80"].includes(String(opts.paper || "")) ? String(opts.paper) : t.paper;
+  const paperHint = ["58", "80"].includes(String(opts.paper || ""))
+    ? String(opts.paper)
+    : t.paper;
+  const geometry = normalizePrinterSettings({ ...opts, paper: paperHint });
   const cut = opts.cut !== false;
   const feed = Math.max(0, Math.min(12, Number(opts.feedLines ?? 4) + t.bottomFeedLines));
+  const layoutOpts = {
+    ...opts,
+    paper: geometry.paper,
+    columns: geometry.columns,
+    widthDots: geometry.printWidthDots,
+  };
   const parts = [];
   const vouchers = receiptSplit.splitSale(sale);
   for (const voucher of vouchers) {
-    const saleLayout = layoutReceipt(voucher, t, { ...opts, paper });
-    parts.push(encodeLines(saleLayout.lines, cut, feed, paper));
+    const saleLayout = layoutReceipt(voucher, t, layoutOpts);
+    parts.push(encodeLines(saleLayout.lines, cut, feed, geometry));
   }
   let pickupPrinted = false;
   if (opts.pickup && sale.terminal === "Butcher" && t.pickup.enabled) {
-    const pickup = layoutPickup(sale, t, { ...opts, paper });
-    parts.push(encodeLines(pickup.lines, cut, feed, paper));
+    const pickup = layoutPickup(sale, t, layoutOpts);
+    parts.push(encodeLines(pickup.lines, cut, feed, geometry));
     pickupPrinted = true;
   }
-  return { bytes: Buffer.concat(parts), pickupPrinted, vouchers: vouchers.length, paper, width: paper === "58" ? 32 : 48 };
+  return {
+    bytes: Buffer.concat(parts),
+    pickupPrinted,
+    vouchers: vouchers.length,
+    paper: geometry.paper,
+    width: geometry.columns,
+    geometry,
+  };
 }
 function buildTest(printerName, paper, opts = {}) {
-  const width = String(paper) === "58" ? 32 : 48;
-  const t = {
-    paper: String(paper) === "58" ? "58" : "80", dividerChar: "-",
-    pickup: { enabled: false },
-  };
+  const geometry = normalizePrinterSettings({
+    ...opts,
+    paper: String(paper) === "58" ? "58" : "80",
+  });
+  const width = geometry.columns;
   const lines = [];
   const add = (s, style = {}) => { for (const row of wrap(s, width)) lines.push({ text: row, ...style }); };
   const center = (s, style = {}) => add(s, { ...style, align: "center" });
@@ -405,7 +477,13 @@ function buildTest(printerName, paper, opts = {}) {
   center("Printer test");
   lines.push({ text: "-".repeat(width) });
   add("Printer: " + (printerName || "system default"));
-  add("Paper: " + (width === 32 ? "58 mm / 32 columns" : "80 mm / 48 columns"));
+  add("Roll: " + geometry.rollWidthMm + " mm");
+  add("Print width: " + geometry.printWidthMm + " mm (" + geometry.printWidthDots + " dots)");
+  add("Padding: left " + geometry.leftPaddingMm + " mm (" + geometry.leftPaddingDots + " dots)");
+  add("Padding right: " + geometry.rightPaddingMm + " mm (" + geometry.rightPaddingDots + " dots)");
+  add("Columns: " + geometry.columns + " | char gap " + geometry.charSpacingDots + " dots");
+  add("Line spacing: " + (geometry.lineSpacingDots > 0 ? geometry.lineSpacingDots + " dots" : "printer default"));
+  add("Bold mode: " + geometry.boldMode);
   add("Mode: direct ESC/POS (RAW)");
   add("Time: " + receiptSplit.formatSaleDateTime({ time: new Date().toISOString() }));
   lines.push({ text: "-".repeat(width) });
@@ -414,15 +492,23 @@ function buildTest(printerName, paper, opts = {}) {
   add("TOTAL ETB 1234.56", { align: "right", bold: true, doubleHeight: true });
   lines.push({ text: "-".repeat(width) });
   center("Test print OK");
-  const bytes = encodeLines(lines, opts.cut !== false, Math.max(1, Number(opts.feedLines ?? 4)), paper);
-  return { bytes, paper: String(paper) === "58" ? "58" : "80", width };
+  const bytes = encodeLines(
+    lines,
+    opts.cut !== false,
+    Math.max(1, Number(opts.feedLines ?? 4)),
+    geometry,
+  );
+  return { bytes, paper: geometry.paper, width, geometry };
 }
 function buildStaffFood(line, opts = {}) {
-  const paper = String(opts.paper) === "58" ? "58" : "80";
-  const width = paper === "58" ? 32 : 48;
+  const geometry = normalizePrinterSettings({
+    ...opts,
+    paper: String(opts.paper) === "58" ? "58" : "80",
+  });
+  const width = geometry.columns;
   const text = sanitize(String(line || "").trim()).slice(0, width);
-  const bytes = encodeLines([{ text, bold: true }], opts.cut !== false, 1, paper);
-  return { bytes, paper, width };
+  const bytes = encodeLines([{ text, bold: true }], opts.cut !== false, 1, geometry);
+  return { bytes, paper: geometry.paper, width, geometry };
 }
 module.exports = {
   build,
@@ -431,6 +517,7 @@ module.exports = {
   layoutReceipt,
   layoutPickup,
   normalizeTemplate,
+  normalizePrinterSettings,
   resolvePaper,
   paperFromPrinterName,
   wrap,
