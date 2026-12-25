@@ -791,8 +791,12 @@ function create(file) {
     return row?.pending&&row.pending<=Date.now()?6:row?.cutoff??6
   }
   const db = new DatabaseSync(file);
+  // Set the busy handler before WAL/schema creation. If two processes open the
+  // same database at startup, journal_mode=WAL can briefly need an exclusive lock.
+  db.exec("pragma busy_timeout=15000");
+  db.exec("pragma journal_mode=WAL");
   db.exec(
-    "pragma journal_mode=WAL; pragma busy_timeout=5000; create table if not exists snapshots (id integer primary key, body text); create table if not exists commands(id text primary key, actor text, version integer); create table if not exists sessions(token text primary key, user text, platform text, role text, expires integer); create index if not exists sessions_user on sessions(user); create table if not exists change_events(id integer primary key autoincrement, at integer);",
+    "create table if not exists snapshots (id integer primary key, body text); create table if not exists commands(id text primary key, actor text, version integer); create table if not exists sessions(token text primary key, user text, platform text, role text, expires integer); create index if not exists sessions_user on sessions(user); create table if not exists change_events(id integer primary key autoincrement, at integer);",
   );
   db.exec("CREATE TABLE IF NOT EXISTS meal_exceptions(time TEXT, date TEXT, actor TEXT, target INTEGER, detail TEXT)");
   const changeSeq = () => db.prepare("select coalesce(max(id),0) as seq from change_events").get().seq;

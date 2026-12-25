@@ -276,6 +276,8 @@
     const https = require("node:https");
     const zlib = require("node:zlib");
     const URL = require("node:url").URL;
+    const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
+    const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16 });
     class CompatHeaders {
       constructor(init) {
         this._map = new Map();
@@ -393,6 +395,7 @@
               port: url.port || undefined,
               path: url.pathname + url.search,
               method,
+              agent: url.protocol === "https:" ? httpsAgent : httpAgent,
               headers: Object.fromEntries(requestHeaders.entries()),
             },
             (res) => {

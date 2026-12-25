@@ -37,9 +37,9 @@ function openDb() {
   }
   if (file !== ":memory:") fs.mkdirSync(path.dirname(file), { recursive: true });
   const db = new DatabaseSync(file);
+  db.exec("pragma busy_timeout=15000;");
+  db.exec("pragma journal_mode=WAL;");
   db.exec([
-    "pragma journal_mode=WAL;",
-    "pragma busy_timeout=5000;",
     "create table if not exists sms_sources (id text primary key, token_hash text not null unique, user text not null, role text not null, platform text not null, label text, device_id text, created_at text not null, last_seen_at text, active integer not null default 1);",
     "create index if not exists idx_sms_sources_user on sms_sources(user);",
     "create index if not exists idx_sms_sources_device on sms_sources(device_id);",

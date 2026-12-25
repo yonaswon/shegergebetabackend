@@ -3,19 +3,21 @@ const { spawnSync } = require("node:child_process");
 const escpos = require("./escpos");
 
 function helperPath() {
-  return path.join(process.cwd(), ".tools", "windows", "GebetaPrint.exe");
+  const relative = path.join(__dirname, "..", ".tools", "windows", "GebetaPrint.exe");
+  const fromCwd = path.join(process.cwd(), ".tools", "windows", "GebetaPrint.exe");
+  return require("node:fs").existsSync(relative) ? relative : fromCwd;
 }
 function helper(args, input = "") {
   const exe = helperPath();
   const result = spawnSync(exe, args, {
     input,
     encoding: "utf8",
-    timeout: 20000,
+    timeout: 30000,
     windowsHide: true,
     maxBuffer: 10000000,
   });
   if (result.error)
-    throw Error("Printer helper unavailable. Rebuild the Windows package. " + result.error.message);
+    throw Error("Printer helper unavailable (" + exe + "). " + result.error.message);
   if (result.status !== 0)
     throw Error(
       (result.stderr || result.stdout || "Printer helper failed").trim().slice(0, 400),

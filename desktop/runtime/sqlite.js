@@ -31,7 +31,7 @@ function isBusyError(error) {
   );
 }
 
-function retryBusy(operation, timeoutMs = 5000) {
+function retryBusy(operation, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   let delay = 5;
   for (;;) {
@@ -65,13 +65,16 @@ class NativeStatement {
     this.statement = statement;
   }
   get(...args) {
-    return this.statement.get(...args.map(normalizeParam));
+    const values = args.map(normalizeParam);
+    return retryBusy(() => this.statement.get(...values));
   }
   all(...args) {
-    return this.statement.all(...args.map(normalizeParam));
+    const values = args.map(normalizeParam);
+    return retryBusy(() => this.statement.all(...values));
   }
   run(...args) {
-    const result = this.statement.run(...args.map(normalizeParam));
+    const values = args.map(normalizeParam);
+    const result = retryBusy(() => this.statement.run(...values));
     if (result && typeof result === "object") {
       return {
         ...result,
@@ -82,7 +85,8 @@ class NativeStatement {
     return result;
   }
   iterate(...args) {
-    if (typeof this.statement.iterate === "function") return this.statement.iterate(...args.map(normalizeParam));
+    const values = args.map(normalizeParam);
+    if (typeof this.statement.iterate === "function") return retryBusy(() => this.statement.iterate(...values));
     throw new Error("Prepared statement iteration is not supported by this SQLite provider");
   }
   finalize() {
@@ -99,12 +103,12 @@ class NativeDatabaseSync {
     return !!(this.database && (this.database.inTransaction || this.database.isTransaction));
   }
   prepare(sql) {
-    const statement = new NativeStatement(this.database.prepare(sql));
+    const statement = new NativeStatement(retryBusy(() => this.database.prepare(sql)));
     this.statements.add(statement);
     return statement;
   }
   exec(sql) {
-    return this.database.exec(sql);
+    return retryBusy(() => this.database.exec(sql));
   }
   close() {
     for (const statement of this.statements) {
@@ -146,7 +150,9 @@ class WasmStatement {
   }
   iterate(...args) {
     const values = normalizeArgs(args);
-    return values === undefined ? this.statement.iterate() : this.statement.iterate(values);
+    return retryBusy(() =>
+      values === undefined ? this.statement.iterate() : this.statement.iterate(values),
+    );
   }
   finalize() {
     if (this.statement && !this.statement.isFinalized) this.statement.finalize();
@@ -173,7 +179,10 @@ class WasmDatabaseSync {
       }
       this.statements.clear();
     }
-    const statement = new WasmStatement(this.database, this.database.prepare(sql));
+    const statement = new WasmStatement(
+      this.database,
+      retryBusy(() => this.database.prepare(sql)),
+    );
     this.statements.add(statement);
     return statement;
   }

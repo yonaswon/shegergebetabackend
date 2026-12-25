@@ -26,7 +26,7 @@ defmodule Gebeta do
       {^port, {:data, data}} -> JSON.decode!(data)
       {^port, {:exit_status, _}} -> exit(:storage_stopped)
     after
-      50_000 -> exit(:storage_timeout)
+      150_000 -> exit(:storage_timeout)
     end
   end
 
@@ -291,7 +291,7 @@ defmodule Transport do
   end
 
   defp headers(socket, size, count) when count < 40 do
-    case :gen_tcp.recv(socket, 0, 5000) do
+    case :gen_tcp.recv(socket, 0, 15000) do
       {:ok, :http_eoh} ->
         size
 
@@ -310,7 +310,7 @@ defmodule Transport do
   end
 
   defp socket_headers(socket, headers) when map_size(headers) < 32 do
-    case :gen_tcp.recv(socket, 0, 5000) do
+    case :gen_tcp.recv(socket, 0, 15000) do
       {:ok, :http_eoh} ->
         headers
 
@@ -729,7 +729,7 @@ defmodule Transport do
   end
 
   defp handle(socket) do
-    case :gen_tcp.recv(socket, 0, 5000) do
+    case :gen_tcp.recv(socket, 0, 15000) do
       {:ok, {:http_request, :GET, {:abs_path, public_path = "/public/" <> _}, _}} ->
         public_request(socket, public_path)
 
@@ -848,10 +848,10 @@ defmodule Transport do
     n = headers(socket, 0, 0)
     true = n in 1..15_000_000
     :ok = :inet.setopts(socket, packet: :raw)
-    {:ok, body} = :gen_tcp.recv(socket, n, 5000)
+    {:ok, body} = :gen_tcp.recv(socket, n, 60000)
     req = JSON.decode!(body)
     true = is_map(req) and is_binary(req["op"]) and is_map(req["command"] || %{})
-    out = GenServer.call(Gebeta, req, 50_000) |> JSON.encode!()
+    out = GenServer.call(Gebeta, req, 150_000) |> JSON.encode!()
 
     :gen_tcp.send(socket, [
       "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ",
