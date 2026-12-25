@@ -269,18 +269,8 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
   head(t.title);
   divider();
   if (t.voucher) {
-    const fullVoucher = t.voucherLabel + " " + voucherNo;
-    if (sanitize(fullVoucher).length <= W) add(fullVoucher);
-    else {
-      const rawLabel = t.voucherLabel.replace(/^Sales\s+/i, "");
-      const compactLabel = rawLabel.charAt(0).toUpperCase() + rawLabel.slice(1);
-      const compactVoucher = compactLabel + " " + voucherNo;
-      if (sanitize(compactVoucher).length <= W) add(compactVoucher);
-      else {
-        add(t.voucherLabel);
-        add(voucherNo);
-      }
-    }
+    add(t.voucherLabel);
+    add(voucherNo);
   }
   if (t.showOrderCode) align("Order " + code, "center", { bold: true, doubleHeight: true });
   if (sale.stationLabel) add(sale.stationLabel, { align: "center", bold: true });
