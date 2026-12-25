@@ -155,10 +155,11 @@ function paperFromPrinterName(printerName) {
     return "80";
   return "";
 }
-/** Resolve the physical roll width: explicit override, printer model, then template. */
+/** Resolve the physical roll width: 80 mm printers (Epson TM-T20II) always print 80 mm. */
 function resolvePaper(printerName, templatePaper, requestedPaper) {
-  if (requestedPaper === "58" || requestedPaper === "80") return requestedPaper;
   const detected = paperFromPrinterName(printerName);
+  if (detected === "80") return "80";
+  if (requestedPaper === "58" || requestedPaper === "80") return requestedPaper;
   if (detected) return detected;
   return String(templatePaper) === "58" ? "58" : "80";
 }
@@ -255,7 +256,6 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
     twoCol("Paid at order",money(sale.special.paid))
   }
   if (!mealReceipt && t.showDiscount && sale.discount&&!sale.special) twoCol("Discount", "- " + money(sale.discount));
-  if (!mealReceipt && t.showTax) twoCol(t.taxLabel, money(sale.tax || 0));
   if (sale.refundedAmount) twoCol("Refunded", money(sale.refundedAmount));
   divider();
   const totalLine = "TOTAL ETB " + money(due);
