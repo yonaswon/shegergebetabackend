@@ -40,6 +40,18 @@ function credentialKey() {
 }
 
 function windowsDpapi(value, decrypt) {
+  const helper = path.join(__dirname, "..", ".tools", "windows", "GebetaCrypto.exe");
+  if (fs.existsSync(helper)) {
+    let x = spawnSync(helper, [decrypt ? "unprotect" : "protect"], {
+      input: value,
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 10000,
+    });
+    if (x.status !== 0 || !x.stdout)
+      throw Error("Windows credential protection failed" + (x.stderr ? ": " + String(x.stderr).trim() : ""));
+    return x.stdout;
+  }
   const operation = decrypt
     ? `[Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($v),$null,'CurrentUser'))`
     : `[Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($v),$null,'CurrentUser'))`;

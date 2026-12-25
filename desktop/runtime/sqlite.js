@@ -1,0 +1,268 @@
+"use strict";
+
+// SQLite compatibility layer.
+// - Standard Windows 10/11 runtime: uses built-in node:sqlite (unchanged).
+// - Legacy Windows 7/8 runtime (Electron 22 / Node 16): uses better-sqlite3
+//   when present, otherwise the pure WebAssembly node-sqlite3-wasm package.
+//   Both keep the standard SQLite file format.
+
+require("./legacy-compat");
+
+function normalizeParam(value) {
+  if (value === undefined) return null;
+  if (typeof value === "boolean") return value ? 1 : 0;
+  return value;
+}
+
+function sleepSync(milliseconds) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+  } catch {
+    const end = Date.now() + milliseconds;
+    while (Date.now() < end) {
+      // Best-effort busy wait when Atomics.wait is unavailable.
+    }
+  }
+}
+
+function isBusyError(error) {
+  return /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(
+    String((error && error.message) || error || ""),
+  );
+}
+
+function retryBusy(operation, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  let delay = 5;
+  for (;;) {
+    try {
+      return operation();
+    } catch (error) {
+      if (!isBusyError(error) || Date.now() >= deadline) throw error;
+      sleepSync(delay);
+      delay = Math.min(50, delay * 2);
+    }
+  }
+}
+
+function normalizeArgs(args) {
+  if (!args.length) return undefined;
+  if (args.length === 1) {
+    const only = args[0];
+    if (Array.isArray(only)) return only.map(normalizeParam);
+    if (only && typeof only === "object" && !Buffer.isBuffer(only) && !(only instanceof Uint8Array)) {
+      const out = {};
+      for (const [key, value] of Object.entries(only)) out[key] = normalizeParam(value);
+      return out;
+    }
+    return normalizeParam(only);
+  }
+  return args.map(normalizeParam);
+}
+
+class NativeStatement {
+  constructor(statement) {
+    this.statement = statement;
+  }
+  get(...args) {
+    return this.statement.get(...args.map(normalizeParam));
+  }
+  all(...args) {
+    return this.statement.all(...args.map(normalizeParam));
+  }
+  run(...args) {
+    const result = this.statement.run(...args.map(normalizeParam));
+    if (result && typeof result === "object") {
+      return {
+        ...result,
+        changes: Number(result.changes || 0),
+        lastInsertRowid: result.lastInsertRowid,
+      };
+    }
+    return result;
+  }
+  iterate(...args) {
+    if (typeof this.statement.iterate === "function") return this.statement.iterate(...args.map(normalizeParam));
+    throw new Error("Prepared statement iteration is not supported by this SQLite provider");
+  }
+  finalize() {
+    if (typeof this.statement.finalize === "function") this.statement.finalize();
+  }
+}
+
+class NativeDatabaseSync {
+  constructor(file, options) {
+    this.database = new this.constructor.Driver(file, options);
+    this.statements = new Set();
+  }
+  get inTransaction() {
+    return !!(this.database && (this.database.inTransaction || this.database.isTransaction));
+  }
+  prepare(sql) {
+    const statement = new NativeStatement(this.database.prepare(sql));
+    this.statements.add(statement);
+    return statement;
+  }
+  exec(sql) {
+    return this.database.exec(sql);
+  }
+  close() {
+    for (const statement of this.statements) {
+      try {
+        statement.finalize();
+      } catch {}
+    }
+    this.statements.clear();
+    return this.database.close();
+  }
+}
+
+class WasmStatement {
+  constructor(database, statement) {
+    this.database = database;
+    this.statement = statement;
+  }
+  get(...args) {
+    const values = normalizeArgs(args);
+    return retryBusy(() =>
+      values === undefined ? this.statement.get() : this.statement.get(values),
+    );
+  }
+  all(...args) {
+    const values = normalizeArgs(args);
+    return retryBusy(() =>
+      values === undefined ? this.statement.all() : this.statement.all(values),
+    );
+  }
+  run(...args) {
+    const values = normalizeArgs(args);
+    const result = retryBusy(() =>
+      values === undefined ? this.statement.run() : this.statement.run(values),
+    );
+    return {
+      changes: Number((result && result.changes) || 0),
+      lastInsertRowid: result ? result.lastInsertRowid : undefined,
+    };
+  }
+  iterate(...args) {
+    const values = normalizeArgs(args);
+    return values === undefined ? this.statement.iterate() : this.statement.iterate(values);
+  }
+  finalize() {
+    if (this.statement && !this.statement.isFinalized) this.statement.finalize();
+  }
+}
+
+class WasmDatabaseSync {
+  constructor(file, options) {
+    if (options && (options.readOnly || options.readonly)) {
+      this.database = new this.constructor.Driver(file || ":memory:", { readOnly: true });
+    } else {
+      this.database = new this.constructor.Driver(file || ":memory:");
+    }
+    this.statements = new Set();
+  }
+  prepare(sql) {
+    // SQLite cannot VACUUM while other prepared statements are still active.
+    // Finalize cached statements before starting a VACUUM statement.
+    if (/^\s*vacuum\b/i.test(sql)) {
+      for (const open of this.statements) {
+        try {
+          open.finalize();
+        } catch {}
+      }
+      this.statements.clear();
+    }
+    const statement = new WasmStatement(this.database, this.database.prepare(sql));
+    this.statements.add(statement);
+    return statement;
+  }
+  exec(sql) {
+    if (/(^|;)\s*vacuum\b/i.test(sql)) {
+      for (const open of this.statements) {
+        try {
+          open.finalize();
+        } catch {}
+      }
+      this.statements.clear();
+    }
+    return retryBusy(() => this.database.exec(sql));
+  }
+  close() {
+    for (const statement of this.statements) {
+      try {
+        statement.finalize();
+      } catch {}
+    }
+    this.statements.clear();
+    return this.database.close();
+  }
+}
+
+let cachedProvider = null;
+
+function selectProvider() {
+  if (cachedProvider) return cachedProvider;
+  const forced = String(process.env.SG_SQLITE_PROVIDER || "").toLowerCase();
+  if (forced !== "wasm" && forced !== "wasm:node-sqlite3-wasm") {
+    try {
+      const native = require("node:sqlite");
+      if (native && typeof native.DatabaseSync === "function") {
+        class NodeDatabaseSync extends NativeDatabaseSync {}
+        NodeDatabaseSync.Driver = function Driver(file, options) {
+          return options === undefined
+            ? new native.DatabaseSync(file)
+            : new native.DatabaseSync(file, options);
+        };
+        cachedProvider = { name: "node:sqlite", DatabaseSync: NodeDatabaseSync };
+        return cachedProvider;
+      }
+    } catch {
+      // Older Node (Electron 22 / Node 16) has no node:sqlite.
+    }
+  }
+  if (forced !== "wasm" && forced !== "wasm:node-sqlite3-wasm" && forced !== "node" && forced !== "node:sqlite") {
+    try {
+      const BetterSqlite3 = require("better-sqlite3");
+      if (typeof BetterSqlite3 === "function") {
+        class BetterDatabaseSync extends NativeDatabaseSync {}
+        BetterDatabaseSync.Driver = function Driver(file, options) {
+          return options === undefined
+            ? new BetterSqlite3(file)
+            : new BetterSqlite3(file, options);
+        };
+        cachedProvider = { name: "better-sqlite3", DatabaseSync: BetterDatabaseSync };
+        return cachedProvider;
+      }
+    } catch {
+      // better-sqlite3 is optional; fall through to WASM.
+    }
+  }
+  try {
+    const wasm = require("node-sqlite3-wasm");
+    if (wasm && typeof wasm.Database === "function") {
+      class WasmProviderDatabaseSync extends WasmDatabaseSync {}
+      WasmProviderDatabaseSync.Driver = wasm.Database;
+      cachedProvider = { name: "node-sqlite3-wasm", DatabaseSync: WasmProviderDatabaseSync };
+      return cachedProvider;
+    }
+  } catch (error) {
+    throw new Error(
+      "No SQLite provider is available. Standard builds use Node's built-in node:sqlite; legacy builds require node-sqlite3-wasm or better-sqlite3. " +
+        (error && error.message ? error.message : ""),
+    );
+  }
+  throw new Error("No SQLite provider is available for this Node runtime");
+}
+
+class DatabaseSync {
+  constructor(file, options) {
+    const provider = selectProvider();
+    return new provider.DatabaseSync(file, options);
+  }
+}
+
+module.exports = {
+  DatabaseSync,
+  providerName: () => selectProvider().name,
+};

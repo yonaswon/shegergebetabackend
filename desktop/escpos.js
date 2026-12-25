@@ -42,9 +42,16 @@ function rasterCommand(r) {
   return Buffer.concat([header, ...rows, Buffer.from("\n")]);
 }
 const INIT = [0x1b, 0x40];
+const LEFT_MARGIN_0 = [0x1d, 0x4c, 0x00, 0x00]; // GS L: clear printer left margin
+const CHAR_SPACING_0 = [0x1b, 0x20, 0x00]; // ESC SP: no extra gap between columns
 const ALIGN = { left: [0x1b, 0x61, 0], center: [0x1b, 0x61, 1], right: [0x1b, 0x61, 2] };
 const BOLD_ON = [0x1b, 0x45, 1], BOLD_OFF = [0x1b, 0x45, 0];
+const DOUBLE_STRIKE_ON = [0x1b, 0x47, 1], DOUBLE_STRIKE_OFF = [0x1b, 0x47, 0];
 const DOUBLE_HEIGHT = [0x1d, 0x21, 0x01], NORMAL_SIZE = [0x1d, 0x21, 0x00];
+function printAreaWidth(dots) {
+  const width = dots === 384 ? 384 : 576;
+  return [0x1d, 0x57, width & 0xff, (width >> 8) & 0xff]; // GS W: full printable width
+}
 const FEED = (n) => [0x1b, 0x64, Math.max(0, Math.min(255, n | 0))];
 const CUT_PARTIAL = [0x1d, 0x56, 0x42, 0x03]; // feed 3 lines and partial cut (ignored by cutterless models)
 const UNICODE_MAP = {
@@ -135,6 +142,27 @@ function normalizeTemplate(raw = {}) {
 }
 function moneyText(cents) { return money(cents); }
 
+function paperFromPrinterName(printerName) {
+  const name = String(printerName || "").toLowerCase();
+  if (!name) return "";
+  if (/(?:^|[^0-9])58(?:\s*mm)?(?:[^0-9]|$)|xp-?58|pos-?58|tm-?p20|tm-?p60|m-?p20/.test(name))
+    return "58";
+  if (
+    /(?:^|[^0-9])80(?:\s*mm)?(?:[^0-9]|$)|xp-?80|pos-?80|tm-?t20|tm-?t70|tm-?t82|tm-?t88|tm-?m30|tm-?u220/.test(
+      name,
+    )
+  )
+    return "80";
+  return "";
+}
+/** Resolve the physical roll width: explicit override, printer model, then template. */
+function resolvePaper(printerName, templatePaper, requestedPaper) {
+  if (requestedPaper === "58" || requestedPaper === "80") return requestedPaper;
+  const detected = paperFromPrinterName(printerName);
+  if (detected) return detected;
+  return String(templatePaper) === "58" ? "58" : "80";
+}
+
 /** Build a plain-text line description; printer.js turns this into ESC/POS bytes. */
 function layoutReceipt(sale, rawTemplate, opts = {}) {
   const t = normalizeTemplate(rawTemplate);
@@ -148,8 +176,7 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
   const blank = () => lines.push({ text: "" });
   const align = (text, where, style = {}) => {
     const clean = sanitize(text).slice(0, W);
-    const pad = where === "center" ? Math.max(0, Math.floor((W - clean.length) / 2)) : 0;
-    lines.push({ text: " ".repeat(pad) + clean, ...style });
+    lines.push({ text: clean, align: where, ...style });
   };
   const divider = (style = {}) => lines.push({ text: t.dividerChar.repeat(W), ...style });
   const twoCol = (left, right, style = {}) => {
@@ -157,7 +184,7 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
     const room = W - r.length - 1;
     if (room < 8) {
       for (const row of wrap(l, W)) lines.push({ text: row, ...style });
-      lines.push({ text: r.padStart(W), ...style });
+      lines.push({ text: r, align: "right", ...style });
       return;
     }
     const chunks = wrap(l, room);
@@ -178,7 +205,7 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
   };
   const codeDigits = t.codeDigits;
   const code = String(sale.code ?? "").padStart(codeDigits, "0");
-  const voucherNo = `${t.prefix}-${sale.terminal}-${sale.date}-${Number(sale.series || 0)}-${code}${sale.voucherSuffix ? "-" + sale.voucherSuffix : ""}`;
+  const voucherNo = `${t.prefix}-${receiptSplit.terminalLabel(sale.terminal)}-${sale.date}-${Number(sale.series || 0)}-${code}${sale.voucherSuffix ? "-" + sale.voucherSuffix : ""}`;
   const total = sale.total ?? (sale.lines || []).reduce((n, l) => n + (l.amount ?? Math.round((l.price || 0) * (l.n || 0))), 0);
   const due = Math.max(0, (sale.due || 0) - (sale.refundedAmount || 0));
 
@@ -189,9 +216,10 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
   if (t.showOrderCode) align("Order " + code, "center", { bold: true, doubleHeight: true });
   if (sale.stationLabel) add(sale.stationLabel, { align: "center", bold: true });
   const meta = [];
-  if (t.showDate) meta.push(["Date", sale.date]);
-  if (t.showTerminal) meta.push(["Counter", sale.terminal]);
+  if (t.showDate) meta.push(["Date", receiptSplit.formatSaleDateTime(sale) || sale.date]);
+  if (sale.actor) meta.push(["User", sale.actor]);
   if (t.showWaiter && sale.name&&!sale.mealInfo) meta.push([sale.tender === "delivery" ? "Delivery" : "Waiter", sale.deliveryApp || sale.name]);
+  if (t.showTerminal) meta.push(["Counter", receiptSplit.terminalLabel(sale.terminal)]);
   if (t.showInvoice && sale.invoice) meta.push(["Document", sale.invoice]);
   if (t.showCustomer && sale.customerName) meta.push(["Customer", sale.customerName]);
   if (t.showTable && sale.table) meta.push([sale.service || "Service", sale.table]);
@@ -207,11 +235,16 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
     const qty = String(l.n ?? 1) + (l.unit === "kg" ? "kg" : "");
     const name = l.name ?? "";
     const amount = l.amount ?? Math.round((l.price || 0) * (l.n || 0));
-    let left = (t.columnsQty ? qty + " x " : "") + name;
-    if (!mealReceipt && t.columnsAmount) twoCol(left, money(amount));
-    else for (const row of wrap(left, W)) lines.push({ text: row });
-    if (!mealReceipt && t.columnsPrice && l.price !== undefined)
-      lines.push({ text: ("@ " + money(l.price) + (l.unit === "kg" ? "/kg" : "")).padStart(W) });
+    if (mealReceipt) {
+      const left = (t.columnsQty ? qty + " x " : "") + name;
+      for (const row of wrap(left, W)) lines.push({ text: row });
+    } else {
+      for (const row of wrap(name, W)) lines.push({ text: row });
+      const unitPrice = l.price ?? (Number(l.n) ? amount / Number(l.n) : 0);
+      const calc = qty + " x " + money(unitPrice);
+      if (t.columnsAmount) twoCol(calc, money(amount));
+      else for (const row of wrap(calc, W)) lines.push({ text: row });
+    }
     if (t.showNote && l.note)
       for (const row of wrap("* " + l.note, W - 2)) lines.push({ text: "  " + row });
   }
@@ -227,10 +260,10 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
   divider();
   const totalLine = "TOTAL ETB " + money(due);
   if (sanitize(totalLine).length <= W)
-    lines.push({ text: sanitize(totalLine).padStart(W), bold: true, doubleHeight: true });
+    lines.push({ text: sanitize(totalLine), align: "right", bold: true, doubleHeight: true });
   else {
-    lines.push({ text: "TOTAL".padStart(W), bold: true });
-    lines.push({ text: ("ETB " + money(due)).padStart(W), bold: true, doubleHeight: true });
+    lines.push({ text: "TOTAL", align: "right", bold: true });
+    lines.push({ text: "ETB " + money(due), align: "right", bold: true, doubleHeight: true });
   }
   if (t.showPaymentSummary && (sale.cash || sale.bank || sale.tip)) {
     const parts = [];
@@ -263,8 +296,7 @@ function layoutPickup(sale, rawTemplate, opts = {}) {
   const add = (text, style = {}) => { for (const row of wrap(text, W)) lines.push({ text: row, ...style }); };
   const align = (text, where, style = {}) => {
     const clean = sanitize(text).slice(0, W);
-    const pad = where === "center" ? Math.max(0, Math.floor((W - clean.length) / 2)) : 0;
-    lines.push({ text: " ".repeat(pad) + clean, ...style });
+    lines.push({ text: clean, align: where, ...style });
   };
   const divider = () => lines.push({ text: t.dividerChar.repeat(W) });
   const code = String(sale.code ?? "").padStart(t.codeDigits, "0");
@@ -275,7 +307,7 @@ function layoutPickup(sale, rawTemplate, opts = {}) {
   divider();
   align("ORDER " + code, "center", { bold: true, doubleHeight: true });
   const meta = [];
-  if (t.showDate) meta.push("Date: " + sale.date);
+  if (t.showDate) meta.push("Date: " + (receiptSplit.formatSaleDateTime(sale) || sale.date));
   if (t.showTerminal) meta.push("Counter: " + sale.terminal);
   if (!sale.mealInfo && t.showWaiter && sale.name) meta.push("Waiter: " + sale.name);
   if (t.showCustomer && sale.customerName) meta.push("Customer: " + sale.customerName);
@@ -294,7 +326,7 @@ function layoutPickup(sale, rawTemplate, opts = {}) {
   }
   if (t.pickup.showTotal) {
     const totalLine = "TOTAL ETB " + money(Math.max(0, (sale.due || 0) - (sale.refundedAmount || 0)));
-    if (sanitize(totalLine).length <= W) lines.push({ text: sanitize(totalLine).padStart(W), bold: true, doubleHeight: true });
+    if (sanitize(totalLine).length <= W) lines.push({ text: sanitize(totalLine), align: "right", bold: true, doubleHeight: true });
     else align(totalLine, "right", { bold: true });
   }
   if (t.pickup.footer) add(t.pickup.footer, { align: "center" });
@@ -311,22 +343,30 @@ function layoutPickup(sale, rawTemplate, opts = {}) {
   );
   return { lines, width: W, paper, template: t };
 }
-function encodeLines(lines, cut = true, feedLines = 4) {
+function encodeLines(lines, cut = true, feedLines = 4, paper = "80") {
   const chunks = [];
   const push = (arr) => { chunks.push(Buffer.from(arr)); };
+  const dots = String(paper) === "58" ? 384 : 576;
   push(INIT);
+  // Clear any margin stored in the printer and print across the full head width.
+  push(LEFT_MARGIN_0);
+  push(printAreaWidth(dots));
+  push(CHAR_SPACING_0);
   for (const line of lines) {
     if (line.raster) {
       push(rasterCommand(line.raster));
       continue;
     }
     push(ALIGN[line.align || "left"] || ALIGN.left);
-    push(line.bold ? BOLD_ON : BOLD_OFF);
+    // Emphasized + double-strike keeps every letter visibly bold on thermal printers.
+    push(BOLD_ON);
+    push(DOUBLE_STRIKE_ON);
     push(line.doubleHeight ? DOUBLE_HEIGHT : NORMAL_SIZE);
     push(Buffer.from(sanitize(line.text) + "\n", "latin1"));
   }
   push(NORMAL_SIZE);
   push(BOLD_OFF);
+  push(DOUBLE_STRIKE_OFF);
   push(ALIGN.left);
   if (feedLines > 0) push(FEED(feedLines));
   if (cut) push(CUT_PARTIAL);
@@ -342,12 +382,12 @@ function build(sale, rawTemplate, opts = {}) {
   const vouchers = receiptSplit.splitSale(sale);
   for (const voucher of vouchers) {
     const saleLayout = layoutReceipt(voucher, t, { ...opts, paper });
-    parts.push(encodeLines(saleLayout.lines, cut, feed));
+    parts.push(encodeLines(saleLayout.lines, cut, feed, paper));
   }
   let pickupPrinted = false;
   if (opts.pickup && sale.terminal === "Butcher" && t.pickup.enabled) {
     const pickup = layoutPickup(sale, t, { ...opts, paper });
-    parts.push(encodeLines(pickup.lines, cut, feed));
+    parts.push(encodeLines(pickup.lines, cut, feed, paper));
     pickupPrinted = true;
   }
   return { bytes: Buffer.concat(parts), pickupPrinted, vouchers: vouchers.length, paper, width: paper === "58" ? 32 : 48 };
@@ -367,21 +407,34 @@ function buildTest(printerName, paper, opts = {}) {
   add("Printer: " + (printerName || "system default"));
   add("Paper: " + (width === 32 ? "58 mm / 32 columns" : "80 mm / 48 columns"));
   add("Mode: direct ESC/POS (RAW)");
-  add("Time: " + new Date().toISOString());
+  add("Time: " + receiptSplit.formatSaleDateTime({ time: new Date().toISOString() }));
   lines.push({ text: "-".repeat(width) });
   center("If this line is complete and not clipped,", {});
   center("the receipt width is configured correctly.");
   add("TOTAL ETB 1234.56", { align: "right", bold: true, doubleHeight: true });
   lines.push({ text: "-".repeat(width) });
   center("Test print OK");
-  const bytes = encodeLines(lines, opts.cut !== false, Math.max(1, Number(opts.feedLines ?? 4)));
+  const bytes = encodeLines(lines, opts.cut !== false, Math.max(1, Number(opts.feedLines ?? 4)), paper);
   return { bytes, paper: String(paper) === "58" ? "58" : "80", width };
 }
 function buildStaffFood(line, opts = {}) {
   const paper = String(opts.paper) === "58" ? "58" : "80";
   const width = paper === "58" ? 32 : 48;
   const text = sanitize(String(line || "").trim()).slice(0, width);
-  const bytes = encodeLines([{ text, bold: true }], opts.cut !== false, 1);
+  const bytes = encodeLines([{ text, bold: true }], opts.cut !== false, 1, paper);
   return { bytes, paper, width };
 }
-module.exports = { build, buildTest, buildStaffFood, layoutReceipt, layoutPickup, normalizeTemplate, wrap, sanitize, money, encodeLines };
+module.exports = {
+  build,
+  buildTest,
+  buildStaffFood,
+  layoutReceipt,
+  layoutPickup,
+  normalizeTemplate,
+  resolvePaper,
+  paperFromPrinterName,
+  wrap,
+  sanitize,
+  money,
+  encodeLines,
+};

@@ -1,6 +1,18 @@
 const hour = 3600000;
+const ADDIS_OFFSET_MS = 3 * hour;
 function dateAt(ms = Date.now(), cutoff = 6) {
   return new Date(ms + (3 - cutoff) * hour).toISOString().slice(0, 10);
+}
+/** ISO timestamp written with the Africa/Addis_Ababa (+03:00) offset. */
+function addisIso(value = Date.now()) {
+  const ms =
+    typeof value === "number"
+      ? value
+      : value instanceof Date
+        ? value.getTime()
+        : Date.parse(String(value));
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms + ADDIS_OFFSET_MS).toISOString().replace("Z", "+03:00");
 }
 const start = (date, cutoff = 6) =>
   Date.parse(date + "T00:00:00Z") + (cutoff - 3) * hour;
@@ -114,6 +126,7 @@ function businessDate(cfg, ms = Date.now()) {
 }
 module.exports = {
   dateAt,
+  addisIso,
   start,
   scheduled,
   split,

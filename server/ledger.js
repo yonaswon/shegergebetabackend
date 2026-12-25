@@ -1,3 +1,4 @@
+require("../desktop/runtime/legacy-compat");
 const vipPricing=require("../desktop/ui/vip");
 const collections=require("./collections");
 const menu = require("./menu");
@@ -6,6 +7,16 @@ function saleVoucherCount(sale) {
   if (Number.isSafeInteger(sale?.voucherCount) && sale.voucherCount > 0)
     return sale.voucherCount;
   return Math.max(1, receiptSplit.splitSale(sale).length);
+}
+function saleTimestamp(value) {
+  const business = require("./business");
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && Math.abs(Date.now() - parsed) < 32 * 24 * 3600 * 1000) {
+      return business.addisIso(parsed);
+    }
+  }
+  return business.addisIso(Date.now());
 }
 function nextSaleCode(s, date, terminal, series) {
   return (
@@ -45,7 +56,7 @@ const stations = require("./stations");
 const receiptSplit = require("../desktop/ui/receiptSplit");
 const wastage = require("./wastage");
 const staffFood = require("./staff-food");
-const { DatabaseSync } = require("node:sqlite");
+const { DatabaseSync } = require("../desktop/runtime/sqlite");
 const {
   randomBytes,
   scryptSync,
@@ -4440,7 +4451,7 @@ function create(file) {
           );
           let sale = add(s.sales, {
             shift:mode==="float"?shift?.id:undefined,visit:visit.key,mode,tableConflict:visit.conflict,
-            time: new Date().toISOString(),
+            time: saleTimestamp(c.time),
             service: deliveryApp
               ? "Delivery"
               : c.service === "Dine-in"
@@ -5206,6 +5217,7 @@ function create(file) {
           const saved=s.sales.find(x=>x.eventKey===c.key);
           if(saved.vip)event.vipVersion=saved.vipVersion;
           event.dailyVersion=saved.dailyVersion;event.paymentMode=saved.mode;event.shift=saved.shift;
+          if(saved.time)event.time=saved.time;
           if(saved.visit===c.key)event.newVisit=true;
           else if(saved.visit)event.visit=saved.visit;
         }

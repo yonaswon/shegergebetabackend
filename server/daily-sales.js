@@ -844,7 +844,11 @@ function project(s, u, out, report, receipts, balance) {
     ...Object.keys(s.transferFeed || {}),
     ...(s.returns || []).map((x) => x.businessDate).filter(Boolean),
   ]);
-  const salesByDay = Map.groupBy(rows, (x) => x.date);
+  const salesByDay = new Map();
+  for (const row of rows) {
+    if (!salesByDay.has(row.date)) salesByDay.set(row.date, []);
+    salesByDay.get(row.date).push(row);
+  }
   result.days = [];
   for (const date of dates) {
     const sales = salesByDay.get(date) || [],
@@ -893,14 +897,15 @@ function project(s, u, out, report, receipts, balance) {
         ),
         (x) => x.refundAmount ?? x.amount ?? 0,
       );
+      const deliveryGroups = new Map();
+      for (const l of matched.filter((x) => x.status === "Confirmed")) {
+        const name = String(l.name ?? "");
+        if (!deliveryGroups.has(name)) deliveryGroups.set(name, []);
+        deliveryGroups.get(name).push(l);
+      }
       summary.terminals.push({
         terminal,
-        deliveryByApp: Object.entries(
-          Object.groupBy(
-            matched.filter((l) => l.status === "Confirmed"),
-            (l) => l.name,
-          ),
-        ).map(([name, list]) => ({ name, amount: sum(list, (l) => l.amount) })),
+        deliveryByApp: [...deliveryGroups.entries()].map(([name, list]) => ({ name, amount: sum(list, (l) => l.amount) })),
         payable,
         transfers,
         deliveryTotal,

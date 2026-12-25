@@ -25,6 +25,13 @@ function helper(args, input = "") {
 function list() {
   return JSON.parse(helper(["list"]));
 }
+function defaultPrinterName() {
+  try {
+    return list().default || "";
+  } catch {
+    return "";
+  }
+}
 function printBytes(printer, bytes) {
   const info = JSON.parse(
     helper(["print", String(printer || "")], Buffer.from(bytes).toString("base64")),
@@ -33,7 +40,18 @@ function printBytes(printer, bytes) {
 }
 function printReceipt(body) {
   if (!body || !body.sale) throw Error("No receipt to print");
-  const built = escpos.build(body.sale, body.template || {}, body.options || {});
+  const template = body.template || {};
+  const normalized = escpos.normalizeTemplate(template);
+  const printerName = body.printer || defaultPrinterName();
+  const paper = escpos.resolvePaper(
+    printerName,
+    normalized.paper,
+    body.options?.paper,
+  );
+  const built = escpos.build(body.sale, template, {
+    ...(body.options || {}),
+    paper,
+  });
   const sent = printBytes(body.printer || "", built.bytes);
   return {
     ...sent,
@@ -46,13 +64,23 @@ function printReceipt(body) {
 }
 function printStaffFood(body) {
   if (!body || !body.line) throw Error("No staff food slip to print");
-  const built = escpos.buildStaffFood(body.line, body.options || {});
+  const options = body.options || {};
+  const printerName = body.printer || defaultPrinterName();
+  const paper = ["58", "80"].includes(String(options.paper))
+    ? String(options.paper)
+    : escpos.resolvePaper(printerName, "80", "");
+  const built = escpos.buildStaffFood(body.line, { ...options, paper });
   const sent = printBytes(body.printer || "", built.bytes);
   return { ...sent, bytes: built.bytes.length, paper: built.paper, width: built.width };
 }
 function printTest(body) {
-  const paper = String(body?.paper) === "58" ? "58" : "80";
-  const built = escpos.buildTest(body?.printer || "", paper, {
+  const printerName = body?.printer || defaultPrinterName();
+  const paper = escpos.resolvePaper(
+    printerName,
+    body?.templatePaper,
+    body?.paper,
+  );
+  const built = escpos.buildTest(printerName || body?.printer || "", paper, {
     cut: body?.cut !== false,
     feedLines: body?.feedLines ?? 4,
   });

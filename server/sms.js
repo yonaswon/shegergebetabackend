@@ -1,8 +1,9 @@
 // SMS source registry, SQLite storage and receipt-link enrichment worker.
 // Parsing is pure and lives in sms-parser.js; link scraping lives in sms-links.js.
+require("../desktop/runtime/legacy-compat");
 const fs = require("node:fs");
 const path = require("node:path");
-const { DatabaseSync } = require("node:sqlite");
+const { DatabaseSync } = require("../desktop/runtime/sqlite");
 const crypto = require("node:crypto");
 const parser = require("./sms-parser");
 const links = require("./sms-links");

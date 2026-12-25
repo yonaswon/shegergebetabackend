@@ -17,6 +17,40 @@
   ];
   const lineAmount = (l) =>
     l.amount ?? Math.round((l.price || 0) * (l.n || 0));
+  function terminalLabel(terminal) {
+    if (terminal === "Main") return "Restaurant";
+    if (terminal === "Butcher") return "Butcher";
+    return String(terminal || "");
+  }
+  function formatSaleDateTime(sale) {
+    const time = sale && sale.time ? new Date(sale.time) : null;
+    if (time && !Number.isNaN(time.getTime())) {
+      // Restaurant timezone: Africa/Addis_Ababa (UTC+03:00, no daylight saving).
+      // 12-hour clock with AM/PM, matching the PC display time in East Africa.
+      const local = new Date(time.getTime() + 3 * 3600000);
+      const pad = (n) => String(n).padStart(2, "0");
+      const hours = local.getUTCHours();
+      const hour12 = hours % 12 || 12;
+      return (
+        pad(local.getUTCDate()) +
+        "/" +
+        pad(local.getUTCMonth() + 1) +
+        "/" +
+        local.getUTCFullYear() +
+        " " +
+        pad(hour12) +
+        ":" +
+        pad(local.getUTCMinutes()) +
+        ":" +
+        pad(local.getUTCSeconds()) +
+        " " +
+        (hours >= 12 ? "PM" : "AM")
+      );
+    }
+    const date = String((sale && sale.date) || "");
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+    return match ? match[3] + "/" + match[2] + "/" + match[1] : date;
+  }
   const stationRank = (key) =>
     key === "Kitchen" ? 0 : key === "Bar" ? 1 : 2;
   function splitSale(sale) {
@@ -113,5 +147,7 @@
     INTERNAL_NOTE,
     INTERNAL_LINES,
     ETHIOPIC_BITMAPS,
+    terminalLabel,
+    formatSaleDateTime,
   };
 });

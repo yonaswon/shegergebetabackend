@@ -45,6 +45,102 @@ if (!process.env.SG_TEST_ROOT && !process.env.SG_DB && (!process.env.SG_PORT || 
 }
 let pending = Buffer.alloc(0);
 let smsPendingEnqueued = false;
+function replicaFor(user, role) {
+  const r = store.load();
+  const u0 = r.users.find((x) => x.user === user && x.active);
+  if (!u0 || !role.endsWith("cashier") || !(u0.roles || [u0.role]).includes(role))
+    throw Error("Only cashier accounts can provision terminals");
+  const u = { ...u0, role, roles: [role] };
+  const today = require("./business").dateAt(Date.now(), r.dailyConfig?.cutoff);
+  const terminal = role.split(" ")[0];
+  if(r.dailyConfig){
+    const view=store.view(user,role);
+    r.mealReplica=view.meals;
+    r.dailyReplica=view.dailySales;
+    r.dailyConfig={cutoff:r.dailyConfig.cutoff};
+    delete r.transferFeed;delete r.deliveryLinks;
+  }else if(r.allowanceConfig){
+    const view=store.view(user,role);
+    r.mealReplica=view.meals;
+    r.dailyReplica=view.dailySales;
+    delete r.allowanceConfig;
+  }else r.mealReplica=require("./meals").project(r,today,role);
+  r.opsReplica=require("./operations").view(r,u,accessOf(r,role))||{days:r.ops.days.map(({date,status})=>({date,status})),shifts:[]};
+  r.inboxReplica=require("./inbox").project(r,u,accessOf(r,role),today);
+  delete r.ops;
+  r.proofEnabled = !!r.payproof;
+  delete r.payproof;
+  r.demo=false;r.proofs=r.proofs.map(p=>p.state==="Simulated"?{id:p.id,state:"Simulated"}:p);r.imports = [];delete r.paymentGroups;
+  r.suppliers = [];
+  r.orders = [];
+  r.bankAccounts = [];
+  r.bankLines = [];
+  r.budgets = [];
+  r.leaves = [];
+  r.penalties = [];
+  r.supplierReturns = [];
+  r.extractions = [];
+  delete r.gemini;
+  r.loans = [];
+  r.counts = [];
+  r.users = [u];
+  r.roles = { [u.role]: r.roles[u.role] };
+  r.syncedAt=new Date().toISOString();
+  const grants=require("./inventory").rights(u, r);
+  r.moves=r.moves.filter(m=>["read","write"].includes(grants[m.store]));
+  r.access = { [u.role]: accessOf(r, u.role) };
+  r.people = r.people.map(
+    ({ id, name, role, active, cash, meal, mealRates, code }) => ({code,
+      id,
+      name,
+      role,
+      active,
+      cash,
+      meal,
+      mealRates,
+    }),
+  );
+  r.products = r.products.filter(x => x.terminal === terminal || x.terminal==="Both");
+  delete r.vipHistory; delete r.previousRecipes; delete r.materials; delete r.codeHistory; delete r.catalogWarnings;
+  r.units = r.units || [];
+  r.packTrees = r.packTrees || [];
+  r.deliveryApps = r.deliveryApps || [];
+  r.batches = (r.batches || []).filter((b) => r.stock.some((i) => i.id === b.itemId));
+  const required=new Set(r.products.flatMap(p=>p.recipe.map(([id])=>id)));
+  r.stock=r.stock.filter(i=>required.has(i.id)||["read","write"].includes(grants[i.store])).map(i=>{
+    if(!["read","write"].includes(grants[i.store]))return {id:i.id,store:i.store,name:"Recipe ingredient",q:i.q,cost:0,unit:"unit"};
+    return grants.cost||grants.value?i:{...i,cost:0};
+  });
+  r.orders=[];
+  r.sharedVisits=require("./collections").project({...r,sales:r.sales.filter(x=>x.terminal!==terminal)});
+  r.cashEvents=[];r.openings=[];r.cashClosings=[];
+  r.saleHighWater=r.sales.at(-1)?.id||0;
+  r.sales = r.sales.filter((x) => x.terminal === terminal && (x.date===today||x.state==="Pending"));
+  r.tickets = [];
+  r.returns = r.returns.filter((x) => r.sales.some((y) => y.id === x.sale));
+  for (let k of [
+    "audit",
+    "attendance",
+    "attendanceConfig",
+    "attendanceMappings",
+    "attendanceGroups",
+    "attendanceShifts",
+    "attendanceAssignments",
+    "attendancePolicies",
+    "attendanceCorrections",
+    "attendanceHolidays",
+    "attendancePunches",
+    "attendanceDays",
+    "payroll",
+    "purchases",
+    "purchaseReviews",
+    "funds",
+    "requests",
+    "journals",
+  ])
+    r[k] = k === "attendanceConfig" || k.startsWith("attendance") && k !== "attendance" ? undefined : [];
+  return r;
+}
 function smsStore() {
   const mod = require("./sms");
   if (!smsPendingEnqueued) {
@@ -117,7 +213,16 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   u={...u,role,roles:[role]};
   if(["deviceAdmin","deviceEnroll"].includes(op)){
     if(platform!=="windows")throw Error("Paired Windows required");
-    return store.devices.handle(op,c,state,u);
+    const result=store.devices.handle(op,c,state,u);
+    if(op==="deviceAdmin"&&c.scope&&result.accounts){
+      const snapshots={};
+      for(const terminal of ["Main","Butcher"]){
+        const account=result.accounts.find(a=>a.role===terminal+" cashier");
+        if(account) snapshots[terminal]=replicaFor(account.user,account.role);
+      }
+      return {...result,snapshots};
+    }
+    return result;
   }
   const accessKeys=()=>accessOf(state,role).permissions||[];
   if (op === "smsSourceRegister") {

@@ -26,15 +26,31 @@ def parse(data):
     def cents(s):
         return int(dec(s)*100)
     rows=[]
+    rowPattern = r"(P-\d+)\s+(.+?)\s+([\d,.]+)\s+([\d,.]+)\s+([\d,.]+)"
+    def appendRow(value, page):
+        match = re.fullmatch(rowPattern, value)
+        if not match:
+            raise ValueError("Unreadable item on page "+str(page))
+        code,label,q,average,total = match.groups()
+        rows.append(dict(page=page,code=code,label=label,qty=str(dec(q)),amount=cents(total)))
     for page,text in enumerate(pages,1):
+        pending = None
         for line in text.splitlines():
-            if not line.strip().startswith("P-"):
-                continue
-            match = re.fullmatch(r"(P-\d+)\s+(.+?)\s+([\d,.]+)\s+([\d,.]+)\s+([\d,.]+)",line.strip())
-            if not match:
-                raise ValueError("Unreadable item on page "+str(page))
-            code,label,q,average,total = match.groups()
-            rows.append(dict(page=page,code=code,label=label,qty=str(dec(q)),amount=cents(total)))
+            stripped = line.strip()
+            if stripped.startswith("P-"):
+                if pending:
+                    appendRow(pending, page)
+                pending = stripped
+                if re.fullmatch(rowPattern, pending):
+                    appendRow(pending, page)
+                    pending = None
+            elif pending and stripped:
+                pending = pending + " " + stripped
+                if re.fullmatch(rowPattern, pending):
+                    appendRow(pending, page)
+                    pending = None
+        if pending:
+            appendRow(pending, page)
     def control(label):
         return cents(re.search(re.escape(label)+r"\s+([\d,.]+)",pages[-1]).group(1))
     net,tax,gross = map(control,["Sub Total","Total Tax","Grand Total"])
