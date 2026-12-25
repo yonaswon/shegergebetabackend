@@ -184,7 +184,7 @@ function publicMenu(s, rawTableKey = "", assetLookup = null) {
   const categoryIds = new Set(categories.map((category) => category.id));
   const products = [];
   for (const p of s.products || []) {
-    if (p.active === false || p.menuVisible === false) continue;
+    if (p.active === false || p.menuVisible === false || p.allowanceOnly) continue;
     const menuCategoryId = separate ? p.menuCategoryId : p.categoryId;
     if (menuCategoryId == null || !categoryIds.has(menuCategoryId)) continue;
     const name = cleanText(p.menuName, 100) || String(p.name || "").trim();

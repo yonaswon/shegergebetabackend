@@ -17,7 +17,6 @@ server {
     client_max_body_size 15m;
     access_log off;
     error_log /var/log/nginx/shegergebeta-error.log warn;
-    worker_shutdown_timeout 75s;
     add_header X-Content-Type-Options nosniff always;
     proxy_http_version 1.1;
     proxy_read_timeout 75s;

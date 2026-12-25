@@ -1,7 +1,7 @@
 defmodule Gebeta do
   use GenServer
 
-  @mobile ~w(dailySales assignMeals operations approveOrder cancelOrder approveBudget reviewLeave approvePenalty fetchProof collect declarePayment closeVisit moveVisit assignVisit replenish openDay ticket request return fund replace tip purchase supplier customer category mergeCategory supplierReturn purchaseDoc receiveOrder asset extractReceipt transfer count minimum waste stock materialUpdate pack product unitCatalog materialPrice deliveryApp deliverySettle ptCost ptReverse punch payroll release draft post reject reverse close)
+  @mobile ~w(dailySales assignMeals operations approveOrder cancelOrder approveBudget reviewLeave approvePenalty fetchProof collect declarePayment closeVisit moveVisit assignVisit replenish openDay ticket request return fund replace tip purchase supplier customer category mergeCategory supplierReturn purchaseDoc receiveOrder asset extractReceipt transfer count minimum waste stock materialUpdate pack product unitCatalog materialPrice deliveryApp deliverySettle ptCost ptReverse punch payroll release draft post reject reverse close station wastageApprove staffFoodProduct staffFoodProgram staffFoodLimit staffFoodServe staffFoodReprint)
   @cashier ["Main cashier", "Butcher cashier"]
   def start_link(key), do: GenServer.start_link(__MODULE__, key, name: __MODULE__)
 

@@ -1,64 +1,206 @@
 // Shared pure calculation. All values are integer cents.
 function staffQuote(account, items) {
-  const rules = account.staff.available.map((r) => ({ ...r }));
-  const limit = account.plan.limit,
-    used = account.used;
-  let remaining = Math.max(0, limit - used),
-    covered = 0;
-  const allocations = items.map(({ p, n, amount: retail }) => {
-    const eligible = rules.filter((r) => r.products.includes(p.id));
-    const section = eligible.find((r) => r.free),
-      limits = eligible.filter((r) => !r.free);
-    const usage = [];
-    let free = section ? Math.min(n, section.qty) : 0;
-    if (free) {
-      section.qty -= free;
-      usage.push({ id: section.id, qty: free, spent: 0 });
-    }
-    const allowance = Math.min(retail, Math.round(free * p.price) + remaining);
-    remaining -= allowance - Math.round(free * p.price);
-    covered += allowance;
-    const left = Math.max(0, n - allowance / p.price);
-    const cost = account.staff.prices[p.id];
-    const step = p.unit === "kg" ? 1000 : 1;
-    let discounted =
-      limits.length && cost
-        ? Math.min(
-            left,
-            ...limits.map((r) =>
-              Math.min(
-                r.qty ?? Infinity,
-                r.money == null ? Infinity : r.money / cost,
-              ),
-            ),
-          )
-        : 0;
-    discounted = Math.floor(discounted * step + 1e-8) / step;
-    const spent = Math.round(discounted * (cost || 0));
-    if (discounted)
-      for (const r of limits) {
-        if (r.qty != null) r.qty -= discounted;
-        if (r.money != null) r.money -= spent;
-        usage.push({ id: r.id, qty: discounted, spent });
-      }
-    const amount = retail - Math.round(discounted * p.price) + spent;
-    return {
+  const mode =
+    account.mode === "inherit"
+      ? account.globalMode || "money"
+      : account.mode || "money";
+  const rules = (account.staff?.available || []).map((r) => ({ ...r }));
+  const prices = account.staff?.prices || {};
+  const limit = account.plan?.limit || 0;
+  const used = account.used || 0;
+  const planName = account.plan?.name || "No allowance";
+  const blockedQuote = (blocked) => ({
+    type: "staff",
+    mode,
+    planName,
+    used,
+    limit,
+    remaining: mode === "money" ? Math.max(0, limit - used) : 0,
+    covered: 0,
+    blocked,
+    allocations: items.map(({ p, n, amount }) => ({
       product: p.id,
       amount,
-      covered: allowance,
-      usage,
-      discounted,
+      covered: 0,
+      usage: [],
+      discounted: 0,
+      spent: 0,
+      missing: false,
+    })),
+  });
+  if (mode === "none")
+    return blockedQuote({
+      code: "none",
+      message: "Stop: no allowance is configured for this employee",
+    });
+  if (mode === "money") {
+    const gross = items.reduce((n, x) => n + x.amount, 0);
+    const remaining = Math.max(0, limit - used);
+    if (gross > remaining)
+      return blockedQuote({
+        code: "money",
+        message:
+          "Stop: money allowance limit reached (ETB " +
+          (remaining / 100).toFixed(2) +
+          " left)",
+        remaining,
+        requested: gross,
+      });
+    let covered = 0;
+    const allocations = items.map(({ p, amount }) => {
+      covered += amount;
+      return {
+        product: p.id,
+        amount,
+        covered: amount,
+        usage: [],
+        discounted: 0,
+        spent: 0,
+        missing: false,
+      };
+    });
+    return {
+      type: "staff",
+      mode,
+      planName,
+      used,
+      limit,
+      remaining: Math.max(0, remaining - gross),
+      covered,
+      blocked: null,
+      allocations,
+    };
+  }
+  if (mode !== "product")
+    return blockedQuote({
+      code: "none",
+      message: "Stop: no allowance is configured for this employee",
+    });
+  const itemRules = items.map((item) => {
+    const eligible = rules.filter((r) => r.products.includes(item.p.id));
+    const section = eligible.find((r) => r.free) || null;
+    const limits = eligible.filter((r) => !r.free);
+    return { item, section, limits };
+  });
+  const sectionTotals = new Map();
+  for (const { item, section } of itemRules)
+    if (section)
+      sectionTotals.set(
+        section.id,
+        (sectionTotals.get(section.id) || 0) + item.n,
+      );
+  for (const { section } of itemRules)
+    if (section) {
+      const requested = sectionTotals.get(section.id) || 0;
+      if (section.qty != null && requested > section.qty + 1e-9)
+        return blockedQuote({
+          code: "section",
+          ruleId: section.id,
+          message:
+            "Stop: " +
+            section.name +
+            " allowance limit reached (" +
+            section.qty +
+            " left, " +
+            requested +
+            " requested)",
+          remaining: section.qty,
+          requested,
+        });
+    }
+  const limitQty = new Map(),
+    limitSpent = new Map();
+  for (const { item, section, limits } of itemRules) {
+    if (section) continue;
+    if (!limits.length)
+      return blockedQuote({
+        code: "not_allowed",
+        message:
+          "Stop: " + item.p.name + " is not in this employee's allowance",
+      });
+    const cost = prices[item.p.id];
+    if (!(cost > 0))
+      return blockedQuote({
+        code: "missing_price",
+        productId: item.p.id,
+        message: "Stop: buying price missing for " + item.p.name,
+      });
+    for (const r of limits) {
+      limitQty.set(r.id, (limitQty.get(r.id) || 0) + item.n);
+      limitSpent.set(
+        r.id,
+        (limitSpent.get(r.id) || 0) + Math.round(item.n * cost),
+      );
+    }
+  }
+  for (const r of rules.filter((r) => !r.free)) {
+    const qty = limitQty.get(r.id) || 0;
+    const spent = limitSpent.get(r.id) || 0;
+    if (r.qty != null && qty > r.qty + 1e-9)
+      return blockedQuote({
+        code: "limit_qty",
+        ruleId: r.id,
+        message:
+          "Stop: " +
+          r.name +
+          " purchase limit reached (" +
+          r.qty +
+          " left, " +
+          qty +
+          " requested)",
+        remaining: r.qty,
+        requested: qty,
+      });
+    if (r.money != null && spent > r.money + 0.5)
+      return blockedQuote({
+        code: "limit_money",
+        ruleId: r.id,
+        message:
+          "Stop: " +
+          r.name +
+          " purchase limit reached (ETB " +
+          (r.money / 100).toFixed(2) +
+          " left)",
+        remaining: r.money,
+        requested: spent,
+      });
+  }
+  let covered = 0;
+  const allocations = itemRules.map(({ item, section, limits }) => {
+    const { p, n, amount } = item;
+    if (section) {
+      covered += amount;
+      return {
+        product: p.id,
+        amount,
+        covered: amount,
+        usage: [{ id: section.id, qty: n, spent: 0 }],
+        discounted: 0,
+        spent: 0,
+        missing: false,
+      };
+    }
+    const cost = prices[p.id];
+    const spent = Math.round(n * cost);
+    return {
+      product: p.id,
+      amount: spent,
+      covered: 0,
+      usage: limits.map((r) => ({ id: r.id, qty: n, spent })),
+      discounted: n,
       spent,
-      missing: !!(limits.length && left && !cost),
+      missing: false,
     };
   });
   return {
     type: "staff",
-    planName: account.plan.name,
+    mode,
+    planName,
     used,
     limit,
-    remaining,
+    remaining: 0,
     covered,
+    blocked: null,
     allocations,
   };
 }

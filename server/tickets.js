@@ -1,5 +1,14 @@
-// The former trackKitchen flag controlled ticket creation, not progress.
-function tracked(settings, ticket) {
+const stations = require("./stations");
+
+function tracked(settings, ticket, state) {
+  const station = stations.get(state, ticket.station);
+  if (station) {
+    if (station.id === "Kitchen" || station.id === "Bar") {
+      const key = "progress" + station.id;
+      return settings[key] === true && ticket.date >= (settings[key + "From"] || "");
+    }
+    return station.progress === true && ticket.date >= (station.progressFrom || "");
+  }
   if (!["Kitchen", "Bar"].includes(ticket.station)) return true;
   const key = "progress" + ticket.station;
   return settings[key] === true && ticket.date >= (settings[key + "From"] || "");

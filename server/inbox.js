@@ -4,7 +4,6 @@ const { rights } = require("./inventory");
 function project(s, u, access, today) {
   if (s.opsReplica) return s.inboxReplica || { items: [], alerts: [] };
   const o = s.ops;
-  if (!o) return { items: [], alerts: [] };
   const role = u.role,
     user = u.user,
     admin = role === "Admin",
@@ -15,6 +14,37 @@ function project(s, u, access, today) {
     butcher = admin || role === "Butcher cashier" || (customRole && (can("dispatchCash") || can("submitCount"))),
     grants = rights(u,s),
     items = [];
+  if (admin)
+    for (const r of s.wastageRecords || []) {
+      if (!r.overThreshold) continue;
+      put(
+        "wastage",
+        r,
+        r.name + " wastage is more than its threshold · " + r.store,
+        "Stock",
+        r.state === "Pending" ? "wastageApprove" : null,
+        {
+          amount: r.wastageValue,
+          details:
+            r.wastagePercent +
+            "% · threshold " +
+            r.threshold +
+            "% · used " +
+            r.used / 1000 +
+            " " +
+            r.unit +
+            " · waste " +
+            r.wastage / 1000 +
+            " " +
+            r.unit +
+            " · food " +
+            r.foodCount,
+          state: r.state,
+          done: r.state !== "Pending",
+        },
+      );
+    }
+  if (!o) return { items, alerts: [] };
 
   function put(kind, r, title, category, action, extra = {}) {
     const row = typeof r === "string" ? { date: r } : r || {};

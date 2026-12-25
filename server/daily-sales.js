@@ -3,6 +3,28 @@ const prices = require("./staff-prices"),
   business = require("./business"),
   attendance = require("./attendance");
 const sum = (a, fn) => a.reduce((n, x) => n + fn(x), 0);
+const clone = (v) => (v === undefined ? undefined : structuredClone(v));
+function nextRuleId(cfg) {
+  cfg.nextRuleId = Math.max(1, +cfg.nextRuleId || 1);
+  return cfg.nextRuleId++;
+}
+function freshRules(cfg, rules) {
+  return (rules || []).map((r) => ({ ...clone(r), id: nextRuleId(cfg) }));
+}
+function ensureAssignment(cfg, id) {
+  cfg.assignments ??= {};
+  const a = (cfg.assignments[id] ??= {
+    money: 0,
+    sections: [],
+    limits: [],
+    overrides: {},
+  });
+  a.money ??= 0;
+  a.sections ??= [];
+  a.limits ??= [];
+  a.overrides ??= {};
+  return a;
+}
 function initial(s) {
   return {
     cutoff: 6,
@@ -16,7 +38,84 @@ function initial(s) {
     waiters: {},
     Main: "",
     Butcher: "",
+    allowanceSchema: 3,
+    nextRuleId: 1,
   };
+}
+function migrate(s, cfg = s.dailyConfig || s.allowanceConfig) {
+  if (!cfg) return false;
+  let changed = false;
+  if ((cfg.allowanceSchema || 0) < 2) {
+    cfg.groups = Array.isArray(cfg.groups) ? cfg.groups : [];
+    cfg.limits = Array.isArray(cfg.limits) ? cfg.limits : [];
+    cfg.overrides = cfg.overrides || {};
+    cfg.assignments = cfg.assignments || {};
+    const legacyLimits = clone(cfg.limits);
+    const legacyOverrides = clone(cfg.overrides);
+    let max = 0;
+    const seen = (rules) => {
+      for (const r of rules || []) max = Math.max(max, +r.id || 0);
+    };
+    seen(cfg.limits);
+    for (const g of cfg.groups) {
+      g.sections = Array.isArray(g.sections) ? g.sections : [];
+      if (!Array.isArray(g.limits)) g.limits = clone(legacyLimits);
+      if (!g.overrides) g.overrides = clone(legacyOverrides);
+      seen(g.sections);
+      seen(g.limits);
+    }
+    const migrateAssignment = (id, cur = {}) => {
+      const group = cfg.groups.find((g) => g.id === cur.group) || null;
+      cur.mode = cur.mode ?? cfg.mode ?? "money";
+      cur.money = cur.money ?? 0;
+      if (cur.sections === undefined) {
+        cur.sections = clone(group?.sections || []);
+        cur.limits = clone(group?.limits ?? legacyLimits);
+        cur.overrides = clone(group?.overrides ?? legacyOverrides);
+        cur.templateId = group?.id ?? null;
+        cur.templateName = group?.name ?? "";
+      } else {
+        cur.limits ??= clone(legacyLimits);
+        cur.overrides ??= clone(legacyOverrides);
+      }
+      seen(cur.sections);
+      seen(cur.limits);
+      delete cur.group;
+      cfg.assignments[id] = cur;
+    };
+    for (const p of s.people || [])
+      migrateAssignment(p.id, cfg.assignments[p.id]);
+    for (const [id, cur] of Object.entries(cfg.assignments))
+      if (cur && cur.sections === undefined) migrateAssignment(id, cur);
+    cfg.nextRuleId = Math.max(+cfg.nextRuleId || 0, max + 1);
+    cfg.allowanceSchema = 2;
+    changed = true;
+  }
+  if ((cfg.allowanceSchema || 0) < 3) {
+    for (const a of Object.values(cfg.assignments || {})) {
+      if (!a) continue;
+      if (!a.mode || a.mode === "inherit" || a.mode === cfg.mode)
+        a.mode = "inherit";
+    }
+    cfg.allowanceSchema = 3;
+    changed = true;
+  }
+  return changed;
+}
+function propagateLegacyLimits(cfg) {
+  for (const [id, a] of Object.entries(cfg.assignments || {})) {
+    const next = ensureAssignment(cfg, id);
+    next.limits = clone(cfg.limits || []);
+  }
+}
+function propagateLegacyOverride(cfg, productId, amount) {
+  if (amount) cfg.overrides[productId] = amount;
+  else delete cfg.overrides[productId];
+  for (const [id, a] of Object.entries(cfg.assignments || {})) {
+    const next = ensureAssignment(cfg, id);
+    if (amount) next.overrides[productId] = amount;
+    else delete next.overrides[productId];
+  }
 }
 function migrateCash(s, day, journal) {
   const cfg = s.dailyConfig;
@@ -118,6 +217,7 @@ function apply(ctx) {
   const main = admin || u.role === "Main cashier",
     time = new Date().toISOString();
   const cfg = s.dailyConfig || s.allowanceConfig || initial(s);
+  migrate(s, cfg);
   const log = (text, role) =>
     require("./operations").notify(s.ops, [role], text, d);
   if (c.op === "settings") {
@@ -383,6 +483,12 @@ function apply(ctx) {
     }
     case "group": {
       requirePerm("allowances.plan.manage");
+      if (c.id && c.remove) {
+        const i = cfg.groups.findIndex((g) => String(g.id) === String(c.id));
+        check(i >= 0, "Missing template");
+        cfg.groups.splice(i, 1);
+        break;
+      }
       const label = String(c.name || "").trim();
       const current = c.id ? find(cfg.groups, c.id) : null;
       check(
@@ -395,16 +501,43 @@ function apply(ctx) {
           id: cfg.groups.reduce((m, g) => Math.max(m, +g.id || 0), 0) + 1,
           name: label,
           sections: [],
+          limits: [],
+          overrides: {},
         });
       break;
     }
     case "rule": {
-      requirePerm("allowances.plan.manage");
-      const list = c.group ? find(cfg.groups, c.group).sections : cfg.limits;
+      const employeeTarget = c.employee != null;
+      const groupTarget = c.group != null;
+      const isLimit = employeeTarget
+        ? !!c.limit
+        : groupTarget
+          ? !!c.limit
+          : true;
+      let list;
+      let legacy = false;
+      if (employeeTarget) {
+        requirePerm("allowances.assign");
+        const p = find(s.people, c.employee);
+        const a = ensureAssignment(cfg, p.id);
+        list = isLimit ? a.limits : a.sections;
+        if (!isLimit) a.mode = a.mode && a.mode !== "none" ? a.mode : "product";
+      } else if (groupTarget) {
+        requirePerm("allowances.plan.manage");
+        const g = find(cfg.groups, c.group);
+        g.sections ??= [];
+        g.limits ??= [];
+        list = isLimit ? g.limits : g.sections;
+      } else {
+        requirePerm("allowances.plan.manage");
+        list = cfg.limits;
+        legacy = true;
+      }
       if (c.remove) {
         const i = list.findIndex((x) => String(x.id) === String(c.remove));
         check(i >= 0, "Missing rule");
         list.splice(i, 1);
+        if (legacy) propagateLegacyLimits(cfg);
         break;
       }
       const current = c.id
@@ -412,9 +545,7 @@ function apply(ctx) {
         : null;
       check(!c.id || current, "Missing rule");
       const rule = {
-        id:
-          current?.id ??
-          list.reduce((m, x) => Math.max(m, +x.id || 0), 0) + 1,
+        id: current?.id ?? nextRuleId(cfg),
         name: String(c.name || "").trim(),
         period: c.period,
         from: c.from,
@@ -431,7 +562,7 @@ function apply(ctx) {
         rule.name &&
           Number.isFinite(rule.qty) &&
           rule.qty >= 0 &&
-          (rule.qty || (!c.group && rule.money)) &&
+          (rule.qty || (isLimit && rule.money)) &&
           (rule.all || rule.products.length || rule.categories.length),
         "Select products and a limit",
       );
@@ -443,20 +574,63 @@ function apply(ctx) {
       );
       if (current) Object.assign(current, rule);
       else list.push(rule);
+      if (legacy) propagateLegacyLimits(cfg);
       break;
     }
     case "assign": {
       requirePerm("allowances.assign");
       const p = find(s.people, c.id);
-      cfg.assignments[p.id] = {
-        group: c.group ? find(cfg.groups, c.group).id : null,
-        money: money(c.money || 0, true),
-      };
+      const a = ensureAssignment(cfg, p.id);
+      if (c.clear) {
+        a.mode = "none";
+        a.money = 0;
+        a.sections = [];
+        a.limits = [];
+        a.overrides = {};
+        a.templateId = null;
+        a.templateName = "";
+      } else {
+        const templateId = c.template ?? c.group;
+        if (templateId) {
+          const g = find(cfg.groups, templateId);
+          a.templateId = g.id;
+          a.templateName = g.name;
+          a.sections = freshRules(cfg, g.sections || []);
+          a.limits = freshRules(cfg, g.limits || []);
+          a.overrides = clone(g.overrides || {});
+          a.mode = c.mode || "product";
+        } else if (c.mode) {
+          check(
+            ["money", "product", "none", "inherit"].includes(c.mode),
+            "Choose a valid allowance type",
+          );
+          a.mode = c.mode;
+        }
+        if (c.money !== undefined) a.money = money(c.money || 0, true);
+      }
+      a.updatedAt = time;
       break;
     }
     case "override": {
-      requirePerm("allowances.plan.manage");
-      cfg.overrides[find(s.products, c.id).id] = money(c.amount || 0, true);
+      const amount = money(c.amount || 0, true);
+      if (c.employee != null) {
+        requirePerm("allowances.assign");
+        const p = find(s.people, c.employee);
+        const a = ensureAssignment(cfg, p.id);
+        const product = find(s.products, c.id);
+        if (amount) a.overrides[product.id] = amount;
+        else delete a.overrides[product.id];
+      } else if (c.group != null) {
+        requirePerm("allowances.plan.manage");
+        const g = find(cfg.groups, c.group);
+        g.overrides ??= {};
+        const product = find(s.products, c.id);
+        if (amount) g.overrides[product.id] = amount;
+        else delete g.overrides[product.id];
+      } else {
+        requirePerm("allowances.plan.manage");
+        propagateLegacyOverride(cfg, find(s.products, c.id).id, amount);
+      }
       break;
     }
     case "staff": {
@@ -523,11 +697,16 @@ function apply(ctx) {
 }
 
 function validateConfig(s) {
-  if (s.dailyConfig||s.allowanceConfig) prices.validate(s, s.dailyConfig||s.allowanceConfig);
+  const cfg = s.dailyConfig || s.allowanceConfig;
+  if (!cfg) return;
+  migrate(s, cfg);
+  prices.validate(s, cfg);
 }
 
 function project(s, u, out, report, receipts, balance) {
   if (s.dailyReplica) return s.dailyReplica;
+  if (s.dailyConfig) migrate(s, s.dailyConfig);
+  else if (s.allowanceConfig) migrate(s, s.allowanceConfig);
   const cfg = s.dailyConfig,
     admin = u.role === "Admin",
     main = admin || u.role === "Main cashier",
@@ -598,6 +777,7 @@ function project(s, u, out, report, receipts, balance) {
   if (report)
     result.sales = rows.map((x) => ({
       id: x.id,
+      code: x.code || null,
       net: x.deliveryAppId
         ? (x.deliverySettled || 0) - (x.refundedAmount || 0)
         : x.due - (x.refundedAmount || 0),
@@ -615,6 +795,10 @@ function project(s, u, out, report, receipts, balance) {
       plan: x.mealInfo?.planName || "",
       app: x.deliveryApp,
       mode: x.mode || "",
+      state: x.state || "",
+      invoice: x.invoice || "",
+      table: x.table || "",
+      quantity: sum(x.lines, (l) => Number(l.n) || 0),
       retail: sum(x.lines, (l) =>
         Math.round((l.catalogPrice ?? l.price) * l.n),
       ),
@@ -669,6 +853,12 @@ function project(s, u, out, report, receipts, balance) {
     const summary = {
       date,
       total,
+      vouchers: sales.length,
+      quantity: sum(sales, (x) => sum(x.lines || [], (l) => Number(l.n) || 0)),
+      refunds: sum(sales, (x) => x.refundedAmount || 0),
+      net: sum(sales, (x) => (x.due || 0) - (x.refundedAmount || 0)),
+      cash: sum(sales, (x) => x.cash || 0),
+      bank: sum(sales, (x) => x.bank || 0),
       invoice,
       other:
         invoice.synced && date >= cfg.since ? total - invoice.amount : null,
@@ -733,4 +923,4 @@ function project(s, u, out, report, receipts, balance) {
   }
   return result;
 }
-module.exports = { apply, project, initial, migrateCash, validateConfig };
+module.exports = { apply, project, initial, migrate, migrateCash, validateConfig };

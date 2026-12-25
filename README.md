@@ -8,4 +8,8 @@ The backend listens on 127.0.0.1 port 4498. HTTPS serves /public/menu, /public/m
 
 Windows update releases are stored separately from backend releases under /opt/shegergebeta/updates/desktop/stable; create that storage once with deploy/setup-updates.sh. Publishing a Windows update from the dev PC uses desktop/publish-update.ps1 and does not restart the backend. See DEPLOYMENT.md for the signing key, rollout and recovery rules.
 
+The backend normally runs as two systemd template instances, shegergebeta@4498 and shegergebeta@4499, behind the shegergebeta_backend Nginx upstream. Use deploy/publish-backend.ps1 (which invokes deploy/bluegreen-deploy.sh) for zero-downtime releases; the one-time conversion is deploy/bluegreen-setup.sh with deploy/shegergebeta@.service and the upstream in deploy/shegergebeta.nginx. Sessions and change hints are stored in SQLite so both instances accept the same sign-ins and live subscriptions during a switch.
+
+Desktop POS orders are allowed even when stock is insufficient; recipe stock may become negative after a sale and is corrected by purchases, transfers or counts.
+
 Keep the pairing file and company database out of source control. Provision the pairing file on authorized Windows computers through a private transfer. Android uses account sign-in. Preserve the database and pairing file on upgrades. Take a consistent SQLite backup before changing releases.

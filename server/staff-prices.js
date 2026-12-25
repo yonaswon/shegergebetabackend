@@ -11,19 +11,26 @@ function includes(s, rule, p) {
   }
   return false;
 }
+function checkSections(s, rules, label) {
+  for (const p of s.products) {
+    const sections = (rules || []).filter((r) => includes(s, r, p));
+    if (sections.length > 1)
+      throw Error(
+        p.name +
+          " belongs to multiple sections in " +
+          label +
+          ": " +
+          sections.map((r) => r.name).join(", "),
+      );
+  }
+}
 function validate(s, cfg) {
-  for (const group of cfg.groups) {
-    for (const p of s.products) {
-      const sections = group.sections.filter((r) => includes(s, r, p));
-      if (sections.length > 1)
-        throw Error(
-          p.name +
-            " belongs to multiple sections in " +
-            group.name +
-            ": " +
-            sections.map((r) => r.name).join(", "),
-        );
-    }
+  for (const group of cfg.groups || [])
+    checkSections(s, group.sections, group.name);
+  for (const [id, a] of Object.entries(cfg.assignments || {})) {
+    if (!Array.isArray(a.sections)) continue;
+    const person = (s.people || []).find((p) => p.id === +id);
+    checkSections(s, a.sections, (person?.name || "Employee") + " allowance");
   }
 }
 function period(rule, date) {
@@ -49,17 +56,59 @@ function price(s, p) {
   }
   return Math.round(cents) || null;
 }
-function account(s, id, date) {
-  const cfg = s.dailyConfig||s.allowanceConfig,
-    assignment = cfg.assignments[id] || {},
-    group = cfg.groups.find((g) => g.id === assignment.group);
+function allowanceView(s, cfg, id) {
+  const assignment = cfg.assignments?.[id] || {};
+  const group = cfg.groups?.find((g) => g.id === assignment.group);
+  const setting =
+    assignment.mode && assignment.mode !== "inherit"
+      ? assignment.mode
+      : "inherit";
+  const globalMode = cfg.mode || "money";
+  const mode = setting === "inherit" ? globalMode : setting;
+  const sections =
+    assignment.sections !== undefined
+      ? assignment.sections || []
+      : group?.sections || [];
+  const limits =
+    assignment.limits !== undefined
+      ? assignment.limits || []
+      : cfg.limits || [];
+  const overrides =
+    assignment.overrides !== undefined
+      ? assignment.overrides || {}
+      : cfg.overrides || {};
+  return {
+    assignment,
+    group,
+    mode,
+    modeSetting: setting,
+    globalMode,
+    sections,
+    limits,
+    overrides,
+  };
+}
+function account(s, id, date, options = {}) {
+  const discountOnly = !!options.discountOnly;
+  const cfg = s.dailyConfig || s.allowanceConfig,
+    {
+      assignment,
+      group,
+      mode,
+      modeSetting,
+      globalMode,
+      sections,
+      limits,
+      overrides,
+    } = allowanceView(s, cfg, id);
   const past = s.sales.filter(
     (x) => x.employee === id && x.state !== "Cancelled" && x.date <= date,
   );
-  const rules = [
-    ...(cfg.mode === "product" ? group?.sections || [] : []),
-    ...cfg.limits,
-  ];
+  const rules = discountOnly
+    ? [...limits]
+    : mode === "none"
+      ? []
+      : [...(mode === "product" ? sections : []), ...limits];
   const available = [];
   for (const r of rules) {
     const from = period(r, date);
@@ -77,22 +126,64 @@ function account(s, id, date) {
         }
     available.push({
       id: r.id,
-      free: !!group?.sections.includes(r),
+      free: !discountOnly && mode === "product" && sections.includes(r),
       name: r.name,
+      period: r.period,
+      from,
       qty: r.qty ? Math.max(0, r.qty - qty) : null,
       money: r.money ? Math.max(0, r.money - spent) : null,
+      qtyLimit: r.qty || 0,
+      moneyLimit: r.money || 0,
+      usedQty: qty,
+      usedMoney: spent,
+      locked:
+        (!!r.qty && qty >= r.qty - 1e-9) ||
+        (!!r.money && spent >= r.money - 0.5),
       products: s.products.filter((p) => includes(s, r, p)).map((p) => p.id),
     });
   }
   const used = past
     .filter((x) => x.date === date)
     .reduce((a, x) => a + x.covered - (x.restored || 0), 0);
-  const limit = cfg.mode === "money" ? assignment.money || 0 : 0;
+  const effectiveMode = discountOnly ? "product" : mode;
+  const limit =
+    !discountOnly && mode === "money" ? assignment.money || 0 : 0;
+  const active = discountOnly
+    ? rules.length > 0
+    : mode === "money"
+      ? (assignment.money || 0) > 0
+      : mode === "product"
+        ? rules.length > 0
+        : false;
+  const allowedProducts = discountOnly
+    ? s.products
+        .filter((p) => rules.some((r) => includes(s, r, p)))
+        .map((p) => p.id)
+    : mode === "money"
+      ? null
+      : mode === "product"
+        ? s.products
+            .filter((p) => rules.some((r) => includes(s, r, p)))
+            .map((p) => p.id)
+        : [];
   return {
     id,
     used,
+    mode: effectiveMode,
+    discountOnly,
+    modeSetting,
+    globalMode,
+    active,
+    allowedProducts,
+    templateName: assignment.templateName || "",
     plan: {
-      name: cfg.mode === "money" ? "Daily money" : group?.name || "No group",
+      name: discountOnly
+        ? "Employee discount"
+        : mode === "money"
+          ? "Daily money"
+          : assignment.templateName ||
+            group?.name ||
+            (rules.length ? "Custom allowance" : "No allowance"),
       limit,
       type: "staff",
     },
@@ -103,15 +194,29 @@ function account(s, id, date) {
           .filter((p) =>
             available.some((r) => !r.free && r.products.includes(p.id)),
           )
-          .map((p) => [p.id, cfg.overrides[p.id] || price(s, p)]),
+          .map((p) => [p.id, overrides[p.id] || price(s, p)]),
       ),
     },
   };
 }
 function checkout(ctx) {
-  const { s, c, d, lines, find, check, add } = ctx;
+  const { s, c, d, lines, find, check } = ctx;
   const person = find(s.people, c.employee);
-  const a = account(s, person.id, d);
+  const a = account(s, person.id, d, { discountOnly: !!c.discountOnly });
+  if (a.mode === "product") {
+    const allowed = new Set(a.allowedProducts || []);
+    check(
+      lines.every((l) => allowed.has(+l.product)),
+      c.discountOnly
+        ? "Select only products in this employee discount"
+        : "Select only foods in this employee's allowance",
+    );
+  } else if (a.mode === "none") {
+    check(
+      lines.every((l) => !find(s.products, l.product).allowanceOnly),
+      "This product requires an employee allowance",
+    );
+  }
   const info = require("../desktop/ui/mealCalc")(
     a,
     lines.map((l) => ({
@@ -119,6 +224,10 @@ function checkout(ctx) {
       n: l.n,
       amount: l.amount,
     })),
+  );
+  check(
+    !info.blocked,
+    info.blocked?.message || "Stop: allowance limit reached",
   );
   check(
     person.active && JSON.stringify(info) === c.quote,
@@ -162,4 +271,12 @@ function checkout(ctx) {
     state: "Settled",
   };
 }
-module.exports = { includes, validate, period, price, account, checkout };
+module.exports = {
+  includes,
+  validate,
+  period,
+  price,
+  account,
+  allowanceView,
+  checkout,
+};

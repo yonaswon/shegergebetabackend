@@ -26,6 +26,7 @@ const LEGACY_VIEW_KEYS = [
   "orders", "suppliers", "ledger", "journal", "reports", "taxes", "cashflow",
   "ptcosts", "assets", "bankrec", "budgets", "periods", "aging", "customers",
   "employees", "leaves", "penalties", "attendance", "payroll", "users", "audit", "settings",
+  "staffFood",
 ];
 
 const LEGACY_ACTION_KEYS = [
@@ -40,6 +41,8 @@ const LEGACY_ACTION_KEYS = [
   "customer", "supplier", "stock", "materialUpdate", "pack", "unitCatalog",
   "materialPrice", "deliveryApp", "deliverySettle", "waste", "count", "transfer",
   "request", "product", "category", "mergeCategory", "receiptSettings", "person",
+  "station", "wastageApprove",
+  "staffFoodProduct", "staffFoodProgram", "staffFoodLimit", "staffFoodServe", "staffFoodReprint",
   "employeeDoc", "punch", "attendanceShift", "attendanceGroup", "attendanceAssign",
   "attendanceHoliday", "attendanceMap", "attendanceSchedule", "attendanceMapping", "attendancePolicy", "attendanceCorrection",
   "attendanceRecalculate", "attendanceCollector", "leave", "reviewLeave", "penalty",
@@ -53,6 +56,8 @@ const LEGACY_ACTION_KEYS = [
 
 const list = [];
 const byKey = new Map();
+const LEGACY_ACTION_TO_PERMISSIONS = new Map();
+const LEGACY_VIEW_TO_PERMISSIONS = new Map();
 function add(key, label, category, opts = {}) {
   if (!key || byKey.has(key)) throw new Error("Duplicate permission key: " + key);
   if (!CATEGORIES.some((c) => c.id === category)) throw new Error("Unknown category for " + key);
@@ -75,6 +80,19 @@ function add(key, label, category, opts = {}) {
   };
   list.push(def);
   byKey.set(key, def);
+  for (const action of def.legacy.actions) {
+    if (!LEGACY_ACTION_TO_PERMISSIONS.has(action)) LEGACY_ACTION_TO_PERMISSIONS.set(action, []);
+    LEGACY_ACTION_TO_PERMISSIONS.get(action).push(def.key);
+  }
+  for (const view of def.legacy.views) {
+    if (!LEGACY_VIEW_TO_PERMISSIONS.has(view)) LEGACY_VIEW_TO_PERMISSIONS.set(view, []);
+    LEGACY_VIEW_TO_PERMISSIONS.get(view).push(def.key);
+  }
+}
+function ensure(key, label, category, opts = {}) {
+  if (byKey.has(key)) return byKey.get(key);
+  add(key, label, category, opts);
+  return byKey.get(key);
 }
 
 // ---- Screen / list views ----
@@ -113,6 +131,7 @@ const VIEWS = {
   penalties: ["penalties.view", "View penalties", "people"],
   attendance: ["attendance.view", "View attendance", "people"],
   payroll: ["payroll.view", "View payroll", "people"],
+  staffFood: ["staff_food.view", "Open staff food", "people"],
   users: ["users_roles.view", "View roles & users", "administration"],
   audit: ["audit_history.view", "View audit history", "administration"],
   settings: ["settings.view", "View settings", "administration"],
@@ -166,6 +185,8 @@ add("tickets.advance", "Advance a station ticket", "sales", { actions: ["ticket"
 add("tickets.station.bar", "Operate Bar station tickets", "sales", { description: "See and advance Bar station tickets." });
 add("tickets.station.kitchen", "Operate Kitchen station tickets", "sales", { description: "See and advance Kitchen station tickets." });
 add("tickets.station.all", "See all station tickets", "sales", { description: "See tickets for both Bar and Kitchen." });
+add("stations.manage", "Manage preparation stations", "administration", { actions: ["station"], adminOnly: true });
+add("inventory.wastage.approve", "Approve station wastage", "inventory", { actions: ["wastageApprove"], adminOnly: true });
 
 // ---- Cash, drawers, operations and audit ----
 add("cash.day_ops", "Open and reconcile business days", "cash", { actions: ["dayOps"] });
@@ -241,6 +262,7 @@ for (const loc of [
   ["bar", "Bar"],
   ["kitchen", "Kitchen"],
   ["butcher", "Butcher"],
+  ["staffkitchen", "Staff Kitchen"],
 ]) {
   add(`inventory.location.${loc[0]}.read`, `Read ${loc[1]} inventory`, "inventory", { kind: "view", data: true });
   add(`inventory.location.${loc[0]}.write`, `Write ${loc[1]} inventory`, "inventory", { risk: "medium" });
@@ -332,6 +354,11 @@ add("payroll.loan.issue", "Issue staff loan", "people", { actions: ["loan"] });
 add("payroll.loan.repay", "Record loan repayment", "people", { actions: ["repay"] });
 add("allowances.assign", "Assign employee allowances", "people", { actions: ["assignMeals"] });
 add("allowances.plan.manage", "Manage employee allowance plans", "people", { actions: ["mealPlan"], adminOnly: true });
+add("staff_food.products.edit", "Edit staff food products and recipes", "people", { actions: ["staffFoodProduct"], requires: ["staff_food.view"] });
+add("staff_food.program.edit", "Edit staff food weekly program and meal times", "people", { actions: ["staffFoodProgram"], requires: ["staff_food.view"] });
+add("staff_food.limits.edit", "Edit staff food employee limits", "people", { actions: ["staffFoodLimit"], requires: ["staff_food.view"] });
+add("staff_food.post", "Issue staff food at the post", "people", { actions: ["staffFoodServe", "staffFoodReprint"], requires: ["staff_food.view"] });
+add("staff_food.analysis.view", "View staff food analysis", "people", { kind: "view", requires: ["staff_food.view"] });
 
 // ---- SMS ----
 add("bank_sms.settings.view", "View SMS source settings", "sms", { kind: "view", screen: "smsSettings" });
@@ -373,23 +400,33 @@ add("settings.backup.create", "Create encrypted backup", "administration", { act
 add("settings.backup.restore", "Restore encrypted backup", "administration", { actions: ["restoreBackup"], adminOnly: true });
 
 // Exports / helpers. The registry is validated in tests against ledger VIEW_KEYS/ACTION_KEYS.
-const LEGACY_ACTION_TO_PERMISSIONS = new Map();
 for (const def of list) {
   for (const action of def.legacy.actions) {
     if (!LEGACY_ACTION_TO_PERMISSIONS.has(action)) LEGACY_ACTION_TO_PERMISSIONS.set(action, []);
-    LEGACY_ACTION_TO_PERMISSIONS.get(action).push(def.key);
+    if (!LEGACY_ACTION_TO_PERMISSIONS.get(action).includes(def.key))
+      LEGACY_ACTION_TO_PERMISSIONS.get(action).push(def.key);
   }
-}
-const LEGACY_VIEW_TO_PERMISSIONS = new Map();
-for (const def of list) {
   for (const view of def.legacy.views) {
     if (!LEGACY_VIEW_TO_PERMISSIONS.has(view)) LEGACY_VIEW_TO_PERMISSIONS.set(view, []);
-    LEGACY_VIEW_TO_PERMISSIONS.get(view).push(def.key);
+    if (!LEGACY_VIEW_TO_PERMISSIONS.get(view).includes(def.key))
+      LEGACY_VIEW_TO_PERMISSIONS.get(view).push(def.key);
   }
 }
 
 const BUILTIN_EXTRA_PERMISSIONS = {
   Admin: ["*"],
+  "Staff Kitchen": [
+    "staff_food.view",
+    "inventory.view",
+    "inventory.request.view",
+    "inventory.request.create",
+    "inventory.location.staffkitchen.read",
+    "inventory.location.staffkitchen.write",
+    "inventory.transfer.create",
+    "inventory.count.adjust",
+    "inventory.waste.record",
+  ],
+  "Staff Food": ["staff_food.view", "staff_food.post"],
   "Finance & Accounting": [
     "bank_sms.settings.view", "bank_sms.source.manage", "bank_sms.messages.view",
     "bank_sms.messages.summary.view", "bank_sms.messages.filter", "bank_sms.messages.search",
@@ -408,7 +445,7 @@ for (const role of Object.keys(VIEWS)) {
 const SMS_SOURCE_DEFAULTS = ["bank_sms.settings.view", "bank_sms.source.manage"];
 for (const role of [
   "Finance & Accounting", "Main cashier", "Butcher cashier", "Bar", "Chef", "F&B",
-  "Stock", "Purchaser", "HR", "Auditor", "Waiter",
+  "Stock", "Purchaser", "HR", "Auditor", "Waiter", "Staff Kitchen", "Staff Food",
 ]) {
   const current = BUILTIN_EXTRA_PERMISSIONS[role] || [];
   BUILTIN_EXTRA_PERMISSIONS[role] = [...new Set([...current, ...SMS_SOURCE_DEFAULTS])];
@@ -421,6 +458,8 @@ const BUILTIN_ROLE_TRAITS = {
   "Butcher cashier": { cashier: true, terminal: "Butcher", butcherCashier: true, mobile: false, windows: true },
   Bar: { bar: true, mobile: true, windows: false },
   Chef: { kitchen: true, mobile: true, windows: true },
+  "Staff Kitchen": { kitchen: true, mobile: true, windows: true },
+  "Staff Food": { mobile: true, windows: true },
   "F&B": { mobile: true, windows: true },
   Stock: { mobile: true, windows: true },
   Purchaser: { mobile: true, windows: true },
@@ -544,6 +583,7 @@ module.exports = {
   BUILTIN_PLATFORMS,
   get,
   isKnown,
+  ensure,
   allKeys,
   expandDependencies,
   permissionsFromLegacy,

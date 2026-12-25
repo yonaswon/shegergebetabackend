@@ -2,12 +2,49 @@ const vipPricing=require("../desktop/ui/vip");
 const collections=require("./collections");
 const menu = require("./menu");
 const productsV2 = require("./product-rules");
+function saleVoucherCount(sale) {
+  if (Number.isSafeInteger(sale?.voucherCount) && sale.voucherCount > 0)
+    return sale.voucherCount;
+  return Math.max(1, receiptSplit.splitSale(sale).length);
+}
+function nextSaleCode(s, date, terminal, series) {
+  return (
+    (s.sales || [])
+      .filter(
+        (x) =>
+          x.date === date &&
+          x.terminal === terminal &&
+          (x.series || 0) === series,
+      )
+      .reduce((total, x) => total + saleVoucherCount(x), 0) + 1
+  );
+}
+function materialSource(s, c) {
+  const id = c?.item ?? c?.id;
+  let found = null;
+  if (id !== undefined && id !== null && id !== "") {
+    found = (+id < 0 ? s.materials || [] : s.stock || []).find(
+      (i) => i.id === +id,
+    );
+  }
+  if (!found && c?.materialId !== undefined && c?.materialId !== null) {
+    found =
+      (s.materials || []).find((m) => m.materialId === +c.materialId) ||
+      (s.stock || []).find((i) => i.materialId === +c.materialId);
+  }
+  if (!found) throw Error("Material is unavailable");
+  return found;
+}
 const inventory = require("./inventory");
 const units = require("./units");
 const fifo = require("./fifo");
 const delivery = require("./delivery");
 const attendance = require("./attendance");
 const permissions = require("./permissions");
+const stations = require("./stations");
+const receiptSplit = require("../desktop/ui/receiptSplit");
+const wastage = require("./wastage");
+const staffFood = require("./staff-food");
 const { DatabaseSync } = require("node:sqlite");
 const {
   randomBytes,
@@ -79,6 +116,7 @@ const accounts = {
   1081: "Bar inventory",
   1082: "Kitchen inventory",
   1083: "Butcher inventory",
+  1084: "Staff Kitchen inventory",
   1090: "Input VAT",
   1100: "Staff loans",
   1200: "Equipment",
@@ -122,6 +160,8 @@ const roles = {
   "Butcher cashier": ["pos", "sales", "bank", "refund", "stock"],
   Bar: ["tickets", "request"],
   Chef: ["tickets"],
+  "Staff Kitchen": ["staffFood", "stock", "request"],
+  "Staff Food": ["staffFood"],
   "F&B": ["stock", "purchases", "tickets", "request", "close"],
   Stock: ["stock", "request"],
   Purchaser: ["purchases"],
@@ -170,6 +210,7 @@ const VIEW_DEFS = [
   ["users", "Roles & users"],
   ["audit", "Audit history"],
   ["settings", "Settings"],
+  ["staffFood", "Staff food"],
 ];
 const operations=require('./operations');
 const pt=require('./pt');
@@ -274,6 +315,13 @@ const ACTION_DEFS = {
   role: "Edit role permissions",
   settings: "Edit company settings",
   proof: "Simulated proof (training only)",
+  station: "Manage preparation stations",
+  wastageApprove: "Approve station wastage",
+  staffFoodProduct: "Edit staff food products",
+  staffFoodProgram: "Edit staff food program",
+  staffFoodLimit: "Edit staff food limits",
+  staffFoodServe: "Issue staff food",
+  staffFoodReprint: "Reprint staff food slip",
 };
 const VIEW_KEYS = VIEW_DEFS.map((x) => x[0]);
 const ACTION_KEYS = Object.keys(ACTION_DEFS);
@@ -296,6 +344,8 @@ const ADMIN_ONLY = new Set(["reviewSpecial","mealPlan","paymentPolicy","register
   "role",
   "settings",
   "proof",
+  "station",
+  "wastageApprove",
 ]);
 const LEGACY_ACTIONS = {
   pos: ["sale", "resetCode"],
@@ -458,6 +508,8 @@ const ROLE_PURPOSE = {
   "Butcher cashier": "Butcher counter point of sale and collections",
   Bar: "Bar station tickets and requests",
   Chef: "Kitchen station tickets",
+  "Staff Kitchen": "Staff food preparation, stock and requests",
+  "Staff Food": "Staff food post and meal slips",
   "F&B": "Food and beverage operations",
   Stock: "Stock balances, transfers and requests",
   Purchaser: "Purchasing, suppliers and purchase orders",
@@ -617,8 +669,8 @@ function legacyTokens(access) {
   return [...tokens];
 }
 const day = () => new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 10);
-const STOCK_ACCOUNTS = { Store: 1080, Bar: 1081, Kitchen: 1082, Butcher: 1083 };
-const stockAccount = (store) => STOCK_ACCOUNTS[store] || 1080;
+const STOCK_ACCOUNTS = { Store: 1080, Bar: 1081, Kitchen: 1082, Butcher: 1083, StaffKitchen: 1084 };
+const stockAccount = (store, state) => stations.accountFor(state, store) || STOCK_ACCOUNTS[store] || 1080;
 const dateLocked = (s, date) =>
   (s.closed || []).includes(date) ||
   (s.periods || []).some(
@@ -634,10 +686,10 @@ const eachDate = (start, end) => {
   }
   return out;
 };
-function stockLinesByStore(rows) {
+function stockLinesByStore(rows, state) {
   const totals = {};
   for (const row of rows) {
-    const acct = stockAccount(row.store);
+    const acct = stockAccount(row.store, state);
     totals[acct] = (totals[acct] || 0) + row.value;
   }
   return Object.entries(totals)
@@ -838,6 +890,11 @@ function create(file) {
       state.accounts ||= {};
       for (const [code, label] of Object.entries(accounts))
         if (!state.accounts[code]) state.accounts[code] = label;
+      const staffFoodVersion = state.staffFoodVersion || 0;
+      if (staffFoodVersion < 2 && Array.isArray(state.rolePermissions?.["Staff Kitchen"]))
+        state.rolePermissions["Staff Kitchen"] = state.rolePermissions["Staff Kitchen"].filter((k) => k !== "staff_food.post");
+      state.staffFoodVersion = 2;
+      stations.migrate(state);
       normalizeAccess(state);
       inventory.migrate(state,accessOf);
       let tableKeysMissing = false;
@@ -850,16 +907,21 @@ function create(file) {
         seenTableKeys.add(table.publicKey);
       }
       collections.init(state);operations.init(state);pt.init(state);require('./meals').init(state);
-      units.init(state);fifo.init(state);delivery.init(state);attendance.init(state);
+      units.init(state);fifo.init(state);delivery.init(state);attendance.init(state);staffFood.init(state);
       if(state.dailyConfig?.pendingCutoff?.at<=Date.now()){state.dailyConfig.cutoff=state.dailyConfig.pendingCutoff.value;delete state.dailyConfig.pendingCutoff}
       if(state.dailyConfig)business.open(state,business.dateAt(Date.now(),state.dailyConfig.cutoff));
       const cashMigrated = state.dailyConfig
         ? dailySales.migrateCash(state, business.dateAt(Date.now(), state.dailyConfig.cutoff))
         : false;
+      const allowanceMigrated = dailySales.migrate(state);
       // Persist migrated table QR keys immediately so two reads never return different keys.
       const migrated=productsV2.migrate(state);
+      const stationMigrated=stations.migrate(state);
+      const staffFoodMigrated = staffFoodVersion < 2;
+      staffFood.init(state);
+      if (staffFoodMigrated) state.staffFoodVersion = 2;
       if(migrated && upgrading) state.version++;
-      if (migrated || tableKeysMissing || cashMigrated || menuMigrated) save(state);
+      if (migrated || stationMigrated || staffFoodMigrated || tableKeysMissing || cashMigrated || allowanceMigrated || menuMigrated) save(state);
     }
     return state;
   }
@@ -945,7 +1007,15 @@ function create(file) {
       closed: [],
       audit: [],
       demo: !!demo,
+      stations: stations.builtins(),
+      wastageRecords: [],
+      priceHistory: [],
+      staffFoodProducts: [],
+      staffFoodServes: [],
+      staffFoodLimits: [],
     };
+    stations.migrate(s);
+    staffFood.init(s);
     if (demo) {
       s.people.push(
         {
@@ -1108,6 +1178,8 @@ function create(file) {
     delivery.init(s);
     pt.init(s);
     attendance.init(s);
+    staffFood.init(s);
+    s.staffFoodVersion = 2;
     save(s);
   }
   function post(s, actor, date, memo, lines, extra = {}) {
@@ -1338,7 +1410,7 @@ function create(file) {
       const destItem = (source, {item, store}) => {
         let found = item ? find(s.stock, item) : null;
         const location = store ?? found?.store;
-        check(inventory.locations.includes(location), "Choose a valid inventory location");
+        check(inventory.locationsOf(s).includes(location), "Choose a valid inventory location");
         writable(location);
         if (found) check(found.store === location, "Destination location changed");
         else found = s.stock.find(x => x.name === source.name && x.store === location);
@@ -1454,7 +1526,7 @@ function create(file) {
       const writable=loc=>check(rights[loc]==="write","Permission denied for inventory "+loc);
       const movement = (id, n, reason, reference, other) => {
         let i = find(s.stock, id);
-        if(!["sale","employeeSale","specialSale","cancelSale","return","refund"].includes(c.action))writable(i.store);
+        if(!["sale","employeeSale","specialSale","cancelSale","return","refund","staffFoodServe"].includes(c.action))writable(i.store);
         // Orders always flow at the counter. Stock is allowed to go negative on
         // sales and is reconciled by later purchases, transfers or counts.
         if(!["sale","employeeSale","specialSale"].includes(c.action))check(i.q + n >= 0, "Insufficient " + i.name + " at " + i.store);
@@ -1549,7 +1621,7 @@ function create(file) {
       if(["settle","cancelSale"].includes(c.action))check(!s.sales.find(x=>x.id===+c.id)?.grouped,"Review payment allocations first");
       const purchasing = require("./purchase-flow");
       const flow = c.action==="purchase" && c.purchaseVersion===3
-        ? purchasing.prepare({s,c,user,role:u.role,admin,d,find,add,files,writable,money,movement,stockAccount,journal}) : null;
+        ? purchasing.prepare({s,c,user,role:u.role,admin,d,find,add,files,writable,money,movement,stockAccount:(store)=>stockAccount(store,s),journal}) : null;
       if(flow?.post)c={action:"purchase",date:d,version:c.version,key:c.key,...flow.post};
       if(flow&&!flow.post)detail=flow.detail;
       else switch (c.action) {
@@ -1662,14 +1734,14 @@ function create(file) {
             if(person&&assigned.includes("Waiter"))s.dailyConfig.waiters[id]=person.id;
           }
           if(c.inventory!==undefined){
-            const grants=inventory.none();
-            for(const loc of inventory.locations){
+            const grants=inventory.none(s);
+            for(const loc of inventory.locationsOf(s)){
               const level=c.inventory[loc]??"none";
               check(["none","read","write"].includes(level),"Invalid inventory access");
               grants[loc]=level;
             }
             values.inventory={...grants,cost:c.inventory.cost===true,value:c.inventory.value===true};
-          } else if(!old) values.inventory=inventory.none();
+          } else if(!old) values.inventory=inventory.none(s);
           if (!old || c.newPassword)
             Object.assign(values, credential(c.newPassword));
           if (old) Object.assign(old, values);
@@ -2122,7 +2194,115 @@ function create(file) {
             daily: +c.daily,
             offlineHours,
           };
+          stations.migrate(s);
           break;
+        case "station": {
+          authorize();
+          stations.migrate(s);
+          if (c.op === "update") {
+            const st = stations.get(s, c.id);
+            check(st, "Station not found");
+            if (c.progress !== undefined) {
+              st.progress = c.progress === true || c.progress === "on";
+              if (st.progress) st.progressFrom = st.progressFrom || d;
+              if (st.id === "Kitchen") s.settings.progressKitchen = st.progress;
+              if (st.id === "Bar") s.settings.progressBar = st.progress;
+            }
+            if (!st.builtin && c.name) {
+              const next = stations.validName(c.name);
+              check(!s.stations.some((x) => x.id !== st.id && x.name.toLowerCase() === next.toLowerCase()), "Station already exists");
+              st.name = next;
+            }
+            if (!st.builtin && Array.isArray(c.platforms)) st.platforms = c.platforms.filter((p) => ["windows", "android"].includes(p));
+            if (!st.builtin && st.role && s.roleMeta[st.role]) s.roleMeta[st.role].platforms = st.platforms;
+            detail = st.name;
+            break;
+          }
+          const stationName = stations.validName(c.name);
+          check(!s.stations.some((x) => x.name.toLowerCase() === stationName.toLowerCase() || x.id.toLowerCase() === stationName.toLowerCase()), "Station already exists");
+          check(!Object.keys(s.roles).some((r) => r.toLowerCase() === stationName.toLowerCase()), "A role with this name already exists");
+          const ownInventory = c.ownInventory !== false && c.ownInventory !== "off";
+          const progress = c.progress === true || c.progress === "on";
+          const platforms = Array.isArray(c.platforms) && c.platforms.length
+            ? c.platforms.filter((p) => ["windows", "android"].includes(p))
+            : ["windows", "android"];
+          check(platforms.length, "Choose Windows, Android, or both");
+          const account = ownInventory ? stations.nextAccount(s) : null;
+          const st = {
+            id: stationName,
+            name: stationName,
+            builtin: false,
+            ownInventory,
+            progress,
+            progressFrom: progress ? d : "",
+            role: stationName,
+            platforms,
+            account,
+            active: true,
+          };
+          s.stations.push(st);
+          stations.registerStationPermissions(st);
+          if (ownInventory) s.accounts[account] = stationName + " inventory";
+          const perms = stations.rolePermissions(st);
+          s.roles[stationName] = [];
+          s.rolePermissions[stationName] = perms;
+          s.roleMeta[stationName] = {
+            builtin: false,
+            description: stationName + " station tickets" + (ownInventory ? " and inventory" : ""),
+            platforms,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            createdBy: user,
+            station: stationName,
+          };
+          s.access[stationName] = permissions.deriveLegacyPermissions(perms);
+          if (ownInventory && s.rolePermissions.Stock) {
+            const slug = stations.slug(stationName);
+            s.rolePermissions.Stock = permissions.expandDependencies([
+              ...(s.rolePermissions.Stock || []),
+              "inventory.location." + slug + ".read",
+              "inventory.location." + slug + ".write",
+            ]);
+            s.access.Stock = permissions.deriveLegacyPermissions(s.rolePermissions.Stock);
+          }
+          detail = stationName;
+          break;
+        }
+        case "staffFoodProduct": {
+          check(admin || canPerm("staff_food.products.edit"), "Permission denied: Edit staff food products");
+          detail = staffFood.saveProduct(s, c, () => true);
+          break;
+        }
+        case "staffFoodProgram": {
+          check(admin || canPerm("staff_food.program.edit"), "Permission denied: Edit staff food program");
+          detail = staffFood.saveProgram(s, c);
+          break;
+        }
+        case "staffFoodLimit": {
+          check(admin || canPerm("staff_food.limits.edit"), "Permission denied: Edit staff food limits");
+          detail = staffFood.saveLimit(s, c);
+          break;
+        }
+        case "staffFoodServe": {
+          check(admin || canPerm("staff_food.post"), "Permission denied: Issue staff food");
+          detail = staffFood.serve({ s, c, d, user, check, find, movement, journal, stockAccount: (store) => stockAccount(store, s) }).detail;
+          break;
+        }
+        case "staffFoodReprint": {
+          check(admin || canPerm("staff_food.post"), "Permission denied: Reprint staff food slip");
+          detail = staffFood.reprint({ s, c, d, user, check, find, movement, journal, stockAccount: (store) => stockAccount(store, s) }).detail;
+          break;
+        }
+        case "wastageApprove": {
+          authorize();
+          const rec = find(s.wastageRecords || [], c.id);
+          check(rec.state === "Pending", "This wastage record is already reviewed");
+          rec.state = "Approved";
+          rec.reviewedBy = user;
+          rec.reviewedAt = new Date().toISOString();
+          detail = rec.name + " · " + rec.store;
+          break;
+        }
         case "supplierReturn": {
           const b = find(s.purchases, c.id);
           check(b.state !== "Reversed", "Cannot return a reversed purchase");
@@ -2743,7 +2923,7 @@ function create(file) {
         }
         case "stock": {
           if(c.op==="materialCategory"){
-            check(admin||inventory.locations.some(loc=>rights[loc]==="write"),"Stock access required");
+            check(admin||inventory.locationsOf(s).some(loc=>rights[loc]==="write"),"Stock access required");
             const categories=s.materialCategories||=[];
             const label=name(c.name).trim();
             check(label&&!categories.some(x=>x.id!==+c.id&&x.name.toLowerCase()===label.toLowerCase()),"Enter a unique category name");
@@ -2756,9 +2936,9 @@ function create(file) {
           let item = name(c.name),
             store = c.store ? name(c.store) : null,
             unit = name(c.unit);
-          if(store) check(inventory.locations.includes(store));
+          if(store) check(inventory.locationsOf(s).includes(store));
           else {
-            check(inventory.locations.some(loc=>rights[loc]==="write"),"Permission denied for inventory");
+            check(inventory.locationsOf(s).some(loc=>rights[loc]==="write"),"Permission denied for inventory");
             check(!s.materials.some(m=>m.name.toLowerCase()===item.toLowerCase()),"Material already exists");
           }
           check(
@@ -2802,17 +2982,47 @@ function create(file) {
               c.allowDecimal,
               units.defaultAllowDecimal(s, unit),
             ),
+            wastageThreshold: c.wastageThreshold == null || c.wastageThreshold === "" ? 5 : Number(c.wastageThreshold),
           };
+          check(definition.wastageThreshold >= 0 && definition.wastageThreshold <= 100, "Check wastage threshold");
           productsV2.link(s,definition);
+          wastage.recordPrice(s, s.materials.find(m=>m.materialId===definition.materialId) || definition, user, new Date().toISOString());
           if(store) add(s.stock,definition);
           break;
         }
         case "materialUpdate": {
           need("stock");
-          const i = productsV2.source(s,c.item);
+          if (c.wastageThresholdAll !== undefined) {
+            check(admin, "Administrator required");
+            const threshold = Number(c.wastageThresholdAll);
+            check(threshold >= 0 && threshold <= 100, "Check wastage threshold");
+            for (const row of [
+              ...(s.materials || []),
+              ...(s.stock || []),
+            ])
+              row.wastageThreshold = threshold;
+            detail = "Wastage threshold · all materials";
+            if (
+              c.item === undefined ||
+              c.item === null ||
+              c.item === ""
+            )
+              break;
+          }
+          const i = materialSource(s, c);
           if(i.store) writable(i.store);
           for(const row of s.stock.filter(row=>row.materialId===i.materialId)) writable(row.store);
-          check(inventory.locations.some(loc=>rights[loc]==="write"),"Permission denied");
+          check(inventory.locationsOf(s).some(loc=>rights[loc]==="write"),"Permission denied");
+          if (c.name !== undefined) {
+            const nextName = name(c.name);
+            check(nextName && nextName.length <= 120, "Enter material name");
+            i.name = nextName;
+          }
+          if (c.unit !== undefined) {
+            const nextUnit = name(c.unit);
+            check(nextUnit, "Choose base unit");
+            i.unit = nextUnit;
+          }
           if (c.aliases !== undefined)
             i.aliases = String(c.aliases || "")
               .split(",")
@@ -2834,16 +3044,68 @@ function create(file) {
           if (c.allowDecimal !== undefined)
             i.allowDecimal = units.parseAllowDecimal(c.allowDecimal, i.allowDecimal !== false);
           if(c.materialCategory!==undefined)i.materialCategory=c.materialCategory?find(s.materialCategories||[],c.materialCategory).id:null;
-          productsV2.syncDefinition(s,i,["materialCategory","aliases","packTree","packs","defaultPack","allowDecimal"]);
+          if (c.wastageThreshold !== undefined) {
+            const threshold = Number(c.wastageThreshold);
+            check(threshold >= 0 && threshold <= 100, "Check wastage threshold");
+            i.wastageThreshold = threshold;
+          }
+          check(
+            !s.materials.some(
+              (m) =>
+                m.materialId !== i.materialId &&
+                m.name.toLowerCase() === i.name.toLowerCase() &&
+                m.unit === i.unit,
+            ) &&
+              !s.stock.some(
+                (row) =>
+                  row.materialId !== i.materialId &&
+                  row.name.toLowerCase() === i.name.toLowerCase() &&
+                  row.unit === i.unit,
+              ),
+            "Material already exists",
+          );
+          for (const row of s.stock.filter(
+            (row) => row.materialId === i.materialId,
+          )) {
+            check(
+              !s.stock.some(
+                (other) =>
+                  other !== row &&
+                  other.materialId !== i.materialId &&
+                  other.store === row.store &&
+                  other.name.toLowerCase() === i.name.toLowerCase() &&
+                  other.unit === i.unit,
+              ),
+              "Location already has this item",
+            );
+          }
+          if (c.buyingPrice !== undefined && c.buyingPrice !== "") {
+            const priceCents = money(c.buyingPrice, true);
+            const nextUnit = String(c.buyingUnit || i.buyingUnit || i.unit).trim() || i.unit;
+            const currentRate = units.buyingRate(i);
+            const changedPrice =
+              priceCents !== currentRate.priceCents ||
+              nextUnit !== (currentRate.unit || i.unit);
+            if (changedPrice)
+              check(admin || canAct("materialPrice"), "Permission denied: Edit material buying price");
+            units.setBuyingPrice(s, i, priceCents, nextUnit);
+            wastage.recordPrice(s, i, user, new Date().toISOString());
+          } else if (c.unit !== undefined && i.buyingPrice != null) {
+            i.buyingUnit = i.unit;
+            i.buyingPriceExact = i.buyingPrice;
+            i.buyingPriceFactor = 1000;
+          }
+          productsV2.syncDefinition(s,i,["name","unit","materialCategory","aliases","packTree","packs","defaultPack","allowDecimal","wastageThreshold","buyingPrice","buyingUnit","buyingPriceExact","buyingPriceFactor"]);
+          for(const row of s.stock.filter(row=>row.materialId===i.materialId)) fifo.refreshItem(s,row);
           detail = i.name;
           break;
         }
         case "materialPrice": {
           need("stock");
-          const i = productsV2.source(s,c.item);
+          const i = materialSource(s, c);
           if(i.store) writable(i.store);
           for(const row of s.stock.filter(row=>row.materialId===i.materialId)) writable(row.store);
-          check(inventory.locations.some(loc=>rights[loc]==="write"),"Permission denied");
+          check(inventory.locationsOf(s).some(loc=>rights[loc]==="write"),"Permission denied");
           const buyingUnit = String(c.buyingUnit || i.unit).trim() || i.unit;
           units.setBuyingPrice(
             s,
@@ -2852,6 +3114,7 @@ function create(file) {
             buyingUnit,
           );
           productsV2.syncDefinition(s,i,["buyingPrice","buyingUnit","buyingPriceExact","buyingPriceFactor"]);
+          wastage.recordPrice(s, i, user, new Date().toISOString());
           for(const row of s.stock.filter(row=>row.materialId===i.materialId)) fifo.refreshItem(s,row);
           detail = i.name;
           break;
@@ -3400,21 +3663,108 @@ function create(file) {
             check(r.state === "Requested" && r.item === b.id && r.qty === q);
             r.state = "Received";r.reviewedBy=user;r.reviewedAt=new Date().toISOString();
           }
+          if (a.store === "Store" && stations.isPreparationInventory(s, b.store) && b.q !== 0) {
+            check(c.remaining !== undefined && c.remaining !== "" && c.wastage !== undefined && c.wastage !== "",
+              "Record currently available and wastage before replenishing");
+            const counted = +c.remaining === 0 ? 0 : qtyFor(b, c.remaining);
+            const wasteQty = +c.wastage === 0 ? 0 : qtyFor(b, c.wastage);
+            check(counted >= 0 && wasteQty >= 0, "Check remaining and wastage");
+            const record = wastage.buildRecord(s, b, { counted, wastage: wasteQty, actor: user, date: d, transferQty: q });
+            if (wasteQty) {
+              movement(b.id, -wasteQty, "Replenishment wastage", c.key);
+              const consumed = fifo.consume(s, b, wasteQty);
+              if (consumed.value)
+                journal("Wastage · " + b.name + " · " + b.store, [
+                  [stockAccount(b.store, s), -consumed.value],
+                  [5010, consumed.value],
+                ]);
+            }
+            const delta = counted - b.q;
+            if (delta) {
+              movement(b.id, delta, "Replenishment count", c.key);
+              if (delta > 0) fifo.receive(s, b, delta, Math.round((delta * (b.cost || b.buyingPrice || 0)) / 1000), "count", d);
+              else fifo.consume(s, b, -delta);
+            }
+            s.wastageRecords ||= [];
+            add(s.wastageRecords, record);
+          }
           const moved = fifo.transfer(s, a, b, q, d);
           const transferValue = moved.value;
           movement(a.id, -q, "To " + b.store,c.key,b.store);
           movement(b.id, q, "From " + a.store,c.key,a.store);
           detail = a.name + " · " + q / 1000 + " " + a.unit + " · " + a.store + " → " + b.store;
-          if (transferValue && stockAccount(a.store) !== stockAccount(b.store))
+          if (transferValue && stockAccount(a.store, s) !== stockAccount(b.store, s))
             journal("Stock transfer · " + a.name + " · " + a.store + " → " + b.store, [
-              [stockAccount(b.store), transferValue],
-              [stockAccount(a.store), -transferValue],
+              [stockAccount(b.store, s), transferValue],
+              [stockAccount(a.store, s), -transferValue],
             ]);
           break;
         }
         case "count":
         case "waste": {
           need("stock");
+          if (c.kind === "add" && Array.isArray(c.additions)) {
+            check(admin, "Administrator required");
+            const material =
+              (s.materials || []).find(
+                (m) => m.materialId === +c.materialId,
+              ) ||
+              (s.stock || []).find((m) => m.materialId === +c.materialId);
+            check(material, "Choose a material");
+            const rows = c.additions;
+            check(
+              rows.length > 0 && rows.length <= 100,
+              "Add at least one stock location",
+            );
+            const seen = new Set();
+            const reason = name(c.reason);
+            const reference =
+              String(c.reference || "").trim().slice(0, 120) ||
+              "Manual add";
+            for (const row of rows) {
+              const store = name(row.store);
+              check(
+                store && inventory.locationsOf(s).includes(store),
+                "Choose a valid inventory location",
+              );
+              check(!seen.has(store), "Use one line per location");
+              seen.add(store);
+              writable(store);
+              const i = destItem(material, { store });
+              const { q } = baseQty(i, {
+                qty: row.qty,
+                pack: row.pack,
+                unit: row.unit,
+              });
+              movement(i.id, q, reason, reference);
+              const mv = s.moves.at(-1);
+              if (mv) mv.type = "Manual add";
+              const unitCost = i.cost || i.buyingPrice || 0;
+              const value = Math.round((q * unitCost) / 1000);
+              fifo.receive(s, i, q, value, "Manual add", d);
+              if (value)
+                journal(
+                  "Manual stock add · " +
+                    i.name +
+                    " · " +
+                    i.store +
+                    " · " +
+                    reason,
+                  [
+                    [stockAccount(i.store, s), value],
+                    [5060, -value],
+                  ],
+                );
+            }
+            detail =
+              material.name +
+              " · " +
+              rows.length +
+              (rows.length === 1 ? " location" : " locations") +
+              " · " +
+              reason;
+            break;
+          }
           if (c.kind === "add" || c.kind === "decrease") {
             check(admin, "Administrator required");
             const add = c.kind === "add";
@@ -3422,7 +3772,7 @@ function create(file) {
             if (i && c.store && i.store !== name(c.store)) i = null;
             const store = c.store ? name(c.store) : i?.store;
             check(
-              store && inventory.locations.includes(store),
+              store && inventory.locationsOf(s).includes(store),
               "Choose a valid inventory location",
             );
             writable(store);
@@ -3463,7 +3813,7 @@ function create(file) {
                     " · " +
                     reason,
                   [
-                    [stockAccount(i.store), value],
+                    [stockAccount(i.store, s), value],
                     [5060, -value],
                   ],
                 );
@@ -3478,7 +3828,7 @@ function create(file) {
                     " · " +
                     reason,
                   [
-                    [stockAccount(i.store), -consumed.value],
+                    [stockAccount(i.store, s), -consumed.value],
                     [5060, consumed.value],
                   ],
                 );
@@ -3503,7 +3853,7 @@ function create(file) {
           } else value = -fifo.consume(s, i, -q).value;
           if (value)
             journal(c.action + " · " + i.name + " · " + c.reason, [
-              [stockAccount(i.store), value],
+              [stockAccount(i.store, s), value],
               [c.action === "count" ? 5060 : 5010, -value],
             ]);
           break;
@@ -3594,7 +3944,9 @@ function create(file) {
             c.menuImage !== undefined &&
             (c.menuImage || "") !== (existingProduct.menuImage || "")
           ) requirePerm("products.edit.menu_image");
-          const station=productsV2.route(c.terminal,c.station);
+          const station=productsV2.route(c.terminal,c.station,s);
+          const mixStations=productsV2.mixMode(s,c.terminal,station,c.mixStations);
+          c.mixStations=mixStations;
           check(!c.id || !c.revision || existingProduct.revision===+c.revision,"Product changed. Reopen it before saving.");
           check(c.terminal==="Main"||!service,"Services require Main");
           check(!c.unit || c.unit==="piece","Use whole portions and set weight in the recipe");
@@ -3652,9 +4004,9 @@ function create(file) {
             aliases: String(c.aliases || "")
               .trim()
               .slice(0, 200),
-            favorite: !!c.favorite, isService:service, age, defaultQty, image:c.image||"",color:c.color||"",description:String(c.description||"").trim().slice(0,500),comment:String(c.comment||"").trim().slice(0,500),taxExempt:!!c.taxExempt,
+            favorite: !!c.favorite, isService:service, age, defaultQty, image:c.image||"",color:c.color||"",description:String(c.description||"").trim().slice(0,500),comment:String(c.comment||"").trim().slice(0,500),taxExempt:!!c.taxExempt,allowanceOnly:!!c.allowanceOnly,
             unit:"piece", reviewRecipe:false,
-            price:money(c.price),station,terminal:c.terminal,recipe,recipeInputs,
+            price:money(c.price),station,terminal:c.terminal,recipe,recipeInputs,mixStations,
             revision:(existingProduct?.revision||0)+1,
             cratePack:existingProduct?.cratePack??null,
             active: c.active !== false,
@@ -3667,7 +4019,7 @@ function create(file) {
             }
             if ((old?.price ?? 0) !== fields.price) requirePerm("products.edit.price");
             if (!!old?.taxExempt !== !!fields.taxExempt) requirePerm("products.edit.tax");
-            if (changed(["terminal", "station", "isService", "age", "defaultQty"])) requirePerm("products.edit.settings");
+            if (changed(["terminal", "station", "mixStations", "isService", "age", "defaultQty", "allowanceOnly"])) requirePerm("products.edit.settings");
             if (JSON.stringify(old?.recipe || []) !== JSON.stringify(fields.recipe || []) ||
                 JSON.stringify(old?.recipeInputs || []) !== JSON.stringify(fields.recipeInputs || [])) {
               requirePerm("products.edit.recipe");
@@ -3986,6 +4338,7 @@ function create(file) {
               return { item, q: scaled, value: taken.value, store: i.store, layers: taken.layers };
             });
             const amount = Math.round((unitPrice * Math.round(n * 1000)) / 1000);
+            if (!meal) check(!p.allowanceOnly, "Employee allowance required for this product");
             const currentRate=vip?vipPricing.rate(activeRates,terminal,pid):0;
             const normalNow=vip?vipPricing.unit(current.price,currentRate):current.price;
             priceVariance += amount - Math.round(normalNow*Math.round(n*1000)/1000);
@@ -4013,7 +4366,7 @@ function create(file) {
               station: p.station,
               used,
             });
-            if (!p.isService && ["Kitchen","Bar"].includes(p.station))
+            if (!p.isService && stations.ticketStations(s).includes(p.station))
               add(s.tickets, {
                 sale: id,
                 station:p.station,
@@ -4081,6 +4434,10 @@ function create(file) {
             c.expectedDue === undefined || c.expectedDue === due,
             "Total changed. Review the amount before receiving cash.",
           );
+          const voucherCount = Math.max(
+            1,
+            receiptSplit.splitSale({ terminal, lines }).length,
+          );
           let sale = add(s.sales, {
             shift:mode==="float"?shift?.id:undefined,visit:visit.key,mode,tableConflict:visit.conflict,
             time: new Date().toISOString(),
@@ -4101,6 +4458,7 @@ function create(file) {
             waiter: waiter.id,
             name: waiter.name,
             employee: +c.employee || null,
+            ...(c.discountOnly ? { employeeDiscount: true } : {}),
             invoice:simple?undefined:deliveryApp ? "Invoice" : c.invoice,
             dailyVersion:simple?1:undefined,
             deliveryMarkup:deliveryApp?.markup,deliveryCommission:deliveryApp?.commission,
@@ -4128,13 +4486,8 @@ function create(file) {
             refundedAmount: 0,
             state: simple || deliveryApp || !(due && !special) ? "Settled" : "Pending",...payment,
             ...(special?{cash:due,settledAt:new Date().toISOString(),special:{status:"Pending",amount:requested,paid:due,reason:name(c.discountReason).slice(0,160)}}:{}),
-            code:
-              s.sales.filter(
-                (x) =>
-                  x.date === d &&
-                  x.terminal === terminal &&
-                  (x.series || 0) === series,
-              ).length + 1,
+            voucherCount,
+            code: nextSaleCode(s, d, terminal, series),
           });
           let net = due - tax,
             drink = meal?Math.round(net*lines.reduce((a,l)=>a+(l.station==="Bar"?l.amount-l.covered:0),0)/(due||1)):Math.round((net * sumDrink(lines)) / total);
@@ -4162,7 +4515,7 @@ function create(file) {
             const cogsByStore = {};
             for (const l of lines)
               for (const z of l.used) {
-                const acct = stockAccount(z.store);
+                const acct = stockAccount(z.store, s);
                 cogsByStore[acct] = (cogsByStore[acct] || 0) + z.value;
               }
             let j = journal("Sale #" + id + " · " + waiter.name, [
@@ -4225,11 +4578,9 @@ function create(file) {
         case "ticket": {
           need("tickets");
           let t = find(s.tickets, c.id);
-          check(require("./tickets").tracked(s.settings,t), "Progress tracking is off for this ticket");
-          check(
-            (u.role !== "Chef" || t.station === "Kitchen") &&
-              (u.role !== "Bar" || t.station === "Bar"),
-          );
+          check(require("./tickets").tracked(s.settings,t,s), "Progress tracking is off for this ticket");
+          const stationRole = stations.stationForRole(s, u.role);
+          check(!stationRole || t.station === stationRole, "Wrong station");
           let next = {
             New: "Accepted",
             Accepted: "Preparing",
@@ -4826,7 +5177,7 @@ function create(file) {
             ) &&
               !s.journals.some((x) => x.date === d && x.state === "Draft") &&
               !s.returns.some((x) => x.date === d && x.state === "Received") &&
-              !s.tickets.some((x) => x.date === d && require("./tickets").tracked(s.settings,x) && !["Handed over","Cancelled"].includes(x.state)),
+              !s.tickets.some((x) => x.date === d && require("./tickets").tracked(s.settings,x,s) && !["Handed over","Cancelled"].includes(x.state)),
             "Resolve outstanding sales, service, returns, payouts and draft journals first",
           );
           detail = name(c.reason);
@@ -4983,6 +5334,7 @@ function create(file) {
       role: u.role,
       user,
       demo: s.demo,
+      stations: s.stations || stations.builtins(),
     };
     const roleBuiltin = s.roleMeta?.[u.role]?.builtin !== false;
     const fullPeople = hasView("employees", "attendance", "payroll") ||
@@ -4994,6 +5346,8 @@ function create(file) {
       out.actionOptions = ACTION_DEFS;
       out.adminOnly = [...ADMIN_ONLY];
       out.permissionCatalog = require("./permissions").PERMISSIONS;
+      out.wastageRecords = s.wastageRecords || [];
+      out.priceHistory = s.priceHistory || [];
       out.permissionCategories = require("./permissions").CATEGORIES;
       out.rolePermissions = s.rolePermissions;
       out.roleMeta = s.roleMeta;
@@ -5031,8 +5385,8 @@ function create(file) {
       Object.assign(out, { accounts: s.accounts, journals: s.journals });
     if (
       fullPeople ||
-      hasView("pos", "funds", "close", "leaves", "penalties") ||
-      hasAction("sale", "fund", "replace", "tip", "loan", "repay", "leave", "reviewLeave", "penalty", "approvePenalty")
+      hasView("pos", "funds", "close", "leaves", "penalties", "staffFood") ||
+      hasAction("sale", "fund", "replace", "tip", "loan", "repay", "leave", "reviewLeave", "penalty", "approvePenalty", "staffFoodServe")
     )
       out.people = s.people.map((p) => {
         let row = fullPeople
@@ -5139,13 +5493,12 @@ function create(file) {
     if(hasView("stock","request")||hasAction("request","transfer","count","waste"))
       out.requests=s.requests.filter(x=>inv.stores.includes(x.store));
     if (hasView("tickets", "close") || hasAction("ticket", "countCash", "close"))
-      out.tickets = s.tickets.filter((t) =>
-        u.role === "Bar"
-          ? t.station === "Bar"
-          : u.role === "Chef"
-            ? t.station === "Kitchen"
-            : true,
-      ).map(t=>({...t,tracked:require("./tickets").tracked(s.settings,t)}));
+      out.tickets = s.tickets.filter((t) => {
+        const stationRole = stations.stationForRole(s, u.role);
+        return !stationRole || t.station === stationRole;
+      }).map(t=>({...t,tracked:require("./tickets").tracked(s.settings,t,s)}));
+    if (admin || hasView("stock") || hasAction("transfer", "stock"))
+      out.wastageRecords = (s.wastageRecords || []).filter((r) => admin || inv.stores.includes(r.store));
     if (
       hasView("refund", "close") ||
       hasAction("return", "refund")
@@ -5233,6 +5586,8 @@ function create(file) {
     }
     if(hasView("funds","close")){out.cashEvents=s.cashEvents;out.openings=s.openings;out.cashClosings=s.cashClosings||[];out.drawers={Main:balanceView(1010),Butcher:balanceView(1020)}}
     if(["Admin","Finance & Accounting","HR","Auditor","Main cashier","Butcher cashier"].includes(u.role)||hasView("meals")||hasPerm("allowances.view")||hasAction("assignMeals"))out.meals=s.mealReplica||require("./meals").project(s,out.day,u.role,hasAction("assignMeals"),access);
+    if (hasView("staffFood") || hasPerm("staff_food.view") || hasAction("staffFoodServe", "staffFoodProduct", "staffFoodProgram", "staffFoodLimit"))
+      out.staffFood = staffFood.project(s, u.role, admin || hasPerm("staff_food.products.edit") || hasPerm("staff_food.program.edit") || hasPerm("staff_food.limits.edit"), admin || hasPerm("staff_food.post"), admin || hasPerm("staff_food.analysis.view"));
       out.operations=operations.view(s,u,access);
       if(s.dailyConfig&&out.operations?.invoiceDays){
         for(const d of Object.keys(out.operations.invoiceDays)){
@@ -5337,6 +5692,7 @@ function create(file) {
       (p) =>
         p.active !== false &&
         p.menuVisible !== false &&
+        !p.allowanceOnly &&
         p.menuImage === hash &&
         (s.categories || []).some((category) => category.id === p.categoryId && category.active !== false),
     );

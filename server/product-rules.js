@@ -1,10 +1,12 @@
 // Stock IDs identify physical balances. Material IDs identify a catalog entry.
 // A negative picker ID refers to a material that has no stock at this location.
 const units = require("./units");
+const stations = require("./stations");
+const inventory = require("./inventory");
 const normalized = text => String(text).trim().toLowerCase();
 const same = (a,b) => normalized(a.name) === normalized(b.name) && a.unit === b.unit;
 const definitionKeys = ["materialCategory","name","unit","aliases","packs","defaultPack","packTree",
-  "allowDecimal","buyingUnit","buyingPriceExact","buyingPriceFactor","buyingPrice"];
+  "allowDecimal","buyingUnit","buyingPriceExact","buyingPriceFactor","buyingPrice","wastageThreshold"];
 function copyFields(source, keys=definitionKeys) {
   return structuredClone(Object.fromEntries(keys.filter(k => source[k] !== undefined).map(k=>[k,source[k]])));
 }
@@ -26,7 +28,7 @@ function source(s,id) {
   return line;
 }
 function at(s,material,store) {
-  if (!["Store","Kitchen","Bar","Butcher"].includes(store)) throw Error("Invalid inventory location");
+  if (!inventory.locationsOf(s).includes(store)) throw Error("Invalid inventory location");
   const existing=s.stock.find(i=>i.store===store && normalized(i.name)===normalized(material.name));
   if (existing) {
     if (!same(existing,material)) throw Error("Choose matching item and unit at another location");
@@ -51,7 +53,7 @@ function code(s) {
   return result;
 }
 function snapshot(p) {
-  const keys=["id","name","station","terminal","recipe","unit","taxExempt","isService","age","category","categoryId","price","revision"];
+  const keys=["id","name","station","terminal","recipe","unit","taxExempt","isService","age","category","categoryId","price","revision","mixStations"];
   return copyFields(p,keys);
 }
 function remember(s,p) {
@@ -62,25 +64,35 @@ function versionFor(s,current,quoted) {
   const versions=[current,...(s.previousRecipes?.[current.id]||[])];
   const match=versions.find(p=>p.revision===quoted.revision && p.price===quoted.price &&
     p.terminal===quoted.terminal && p.station===quoted.station &&
+    !!p.mixStations===!!quoted.mixStations &&
     JSON.stringify(p.recipe)===JSON.stringify(quoted.recipe));
   if (!match) throw Error("Offline recipe changed. Review this receipt before synchronizing.");
   return match;
 }
-function route(terminal,station) {
+function mixMode(s,terminal,station,mixStations) {
+  if (terminal==="Both") return false;
+  if (station==="Bar" || station==="Direct") return false;
+  if (!stations.hasInventory(s, station==="Direct"?"Butcher":station)) return true;
+  if (terminal==="Butcher") return station!=="Direct";
+  return !!mixStations;
+}
+function route(terminal,station,s) {
   if (terminal==="Both" && station==="Kitchen") return "Kitchen";
-  if (terminal==="Butcher" && ["Direct","Kitchen"].includes(station)) return station;
-  if (terminal==="Main" && ["Bar","Kitchen"].includes(station)) return station;
+  if (terminal==="Butcher" && station==="Direct") return "Direct";
+  const allowed=stations.ticketStations(s||{stations:stations.builtins()});
+  if (terminal==="Butcher" && allowed.includes(station)) return station;
+  if (terminal==="Main" && allowed.includes(station)) return station;
   throw Error("Check station and counter");
 }
 function recipe(s,c,station,canUse) {
   if(!Array.isArray(c.recipe) || !c.recipe.length) throw Error("Add ingredients");
   const entered=[];
+  const mixed=mixMode(s,c.terminal,station,c.mixStations);
   const rows=c.recipe.map(([id,qty,unit,location])=>{
     const mat=source(s,id);
-    const split=c.terminal==="Butcher" && station==="Kitchen";
-    const store=split ? location || mat.store : station==="Direct"?"Butcher":station;
-    if (split && !["Kitchen","Butcher"].includes(store)) throw Error("Choose Butcher or Kitchen for each ingredient");
-    if (location && location!==store) throw Error("Ingredient location does not match the product route");
+    const store=mixed ? location || mat.store : station==="Direct"?"Butcher":station;
+    if (mixed && !inventory.locationsOf(s).includes(store)) throw Error("Choose a valid inventory for each ingredient");
+    if (!mixed && location && location!==store) throw Error("Ingredient location does not match the product route");
     if (!canUse(store) || (mat.store&&!canUse(mat.store))) throw Error("Permission denied for recipe inventory");
     const dest=at(s,mat,store);
     const label=unit || mat.unit;
@@ -129,12 +141,13 @@ function migrate(s) {
     const inputs=p.recipe.map(([id])=>source(s,id));
     if (p.terminal==="Butcher") p.station=p.station==="Kitchen" || inputs.some(i=>i.store==="Kitchen") ? "Kitchen":"Direct";
     if (p.terminal==="Both") p.station="Kitchen";
-    route(p.terminal,p.station);
+    p.mixStations = p.terminal==="Butcher" && p.station==="Kitchen";
+    route(p.terminal,p.station,s);
     p.recipe=p.recipe.map(([id,q],i)=>{
       const from=inputs[i];
-      const mixed=p.terminal==="Butcher" && p.station==="Kitchen";
+      const mixed=p.mixStations;
       const store=mixed?from.store:p.station==="Direct"?"Butcher":p.station;
-      if (mixed && !["Kitchen","Butcher"].includes(store)) throw Error("Review ingredient source for "+p.name);
+      if (mixed && !inventory.locationsOf(s).includes(store)) throw Error("Review ingredient source for "+p.name);
       const dest=at(s,from,store);
       if(dest.id!==id) s.catalogWarnings.push({product:p.id,from:id,to:dest.id,reason:"Route correction"});
       return [dest.id,q];
@@ -143,4 +156,4 @@ function migrate(s) {
   s.productRulesVersion=2;
   return true;
 }
-module.exports={link,source,at,syncDefinition,code,remember,versionFor,route,recipe,migrate,same};
+module.exports={link,source,at,syncDefinition,code,remember,versionFor,route,recipe,migrate,same,mixMode};

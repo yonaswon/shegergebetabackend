@@ -140,6 +140,8 @@ if ! wait_public 40; then
 fi
 printf '%s\n' "$standby" > "$STATE/active.tmp"
 mv -f "$STATE/active.tmp" "$STATE/active"
+ln -s "$NEW" "$BASE/current.next-$$"
+mv -Tf "$BASE/current.next-$$" "$BASE/current"
 echo "Switched public traffic to $standby. Draining old connections for ${DRAIN_SECONDS}s..."
 
 if [ "$DRAIN_SECONDS" -gt 0 ]; then sleep "$DRAIN_SECONDS"; fi

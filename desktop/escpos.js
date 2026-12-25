@@ -1,6 +1,46 @@
 /* Direct ESC/POS receipt builder for thermal receipt printers.
    Default layout: EPSON TM-T20II, 80 mm paper = 48 columns at Font A (32 at 58 mm).
    Every text line is wrapped to the column width so amounts never clip. */
+const receiptSplit = require("./ui/receiptSplit");
+const INTERNAL_NOTE = receiptSplit.INTERNAL_NOTE;
+const INTERNAL_LINES = receiptSplit.INTERNAL_LINES;
+const ETHIOPIC_BITMAPS = receiptSplit.ETHIOPIC_BITMAPS;
+const ETHIOPIC_DATA = ETHIOPIC_BITMAPS.map((b) =>
+  Buffer.from(b.b64, "base64"),
+);
+function internalFooter(add, raster) {
+  add(INTERNAL_LINES[0], { align: "center", bold: true });
+  raster(0);
+}
+function rasterCommand(r) {
+  const dots = r.widthDots === 384 ? 384 : 576;
+  const widthBytes = Math.ceil(dots / 8);
+  const srcBytes = Math.ceil(r.w / 8);
+  const offset = Math.max(0, Math.floor((dots - r.w) / 2));
+  const header = Buffer.from([
+    0x1d,
+    0x76,
+    0x30,
+    0x00,
+    widthBytes & 0xff,
+    (widthBytes >> 8) & 0xff,
+    r.h & 0xff,
+    (r.h >> 8) & 0xff,
+  ]);
+  const rows = [];
+  for (let y = 0; y < r.h; y++) {
+    const row = Buffer.alloc(widthBytes);
+    for (let x = 0; x < r.w; x++) {
+      const source = r.data[y * srcBytes + (x >> 3)];
+      if (source & (1 << (7 - (x & 7)))) {
+        const dx = x + offset;
+        row[dx >> 3] |= 1 << (7 - (dx & 7));
+      }
+    }
+    rows.push(row);
+  }
+  return Buffer.concat([header, ...rows, Buffer.from("\n")]);
+}
 const INIT = [0x1b, 0x40];
 const ALIGN = { left: [0x1b, 0x61, 0], center: [0x1b, 0x61, 1], right: [0x1b, 0x61, 2] };
 const BOLD_ON = [0x1b, 0x45, 1], BOLD_OFF = [0x1b, 0x45, 0];
@@ -138,7 +178,7 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
   };
   const codeDigits = t.codeDigits;
   const code = String(sale.code ?? "").padStart(codeDigits, "0");
-  const voucherNo = `${t.prefix}-${sale.terminal}-${sale.date}-${Number(sale.series || 0)}-${code}`;
+  const voucherNo = `${t.prefix}-${sale.terminal}-${sale.date}-${Number(sale.series || 0)}-${code}${sale.voucherSuffix ? "-" + sale.voucherSuffix : ""}`;
   const total = sale.total ?? (sale.lines || []).reduce((n, l) => n + (l.amount ?? Math.round((l.price || 0) * (l.n || 0))), 0);
   const due = Math.max(0, (sale.due || 0) - (sale.refundedAmount || 0));
 
@@ -147,6 +187,7 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
   divider();
   if (t.voucher) add(t.voucherLabel + " " + voucherNo);
   if (t.showOrderCode) align("Order " + code, "center", { bold: true, doubleHeight: true });
+  if (sale.stationLabel) add(sale.stationLabel, { align: "center", bold: true });
   const meta = [];
   if (t.showDate) meta.push(["Date", sale.date]);
   if (t.showTerminal) meta.push(["Counter", sale.terminal]);
@@ -200,6 +241,17 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
   }
   if (t.footer) add(t.footer, { align: "center" });
   if (t.footer2) add(t.footer2, { align: "center" });
+  internalFooter(add, (index) =>
+    lines.push({
+      text: "",
+      align: "center",
+      raster: {
+        ...ETHIOPIC_BITMAPS[index],
+        data: ETHIOPIC_DATA[index],
+        widthDots: paper === "58" ? 384 : 576,
+      },
+    }),
+  );
   return { lines, width: W, paper, template: t };
 }
 function layoutPickup(sale, rawTemplate, opts = {}) {
@@ -246,6 +298,17 @@ function layoutPickup(sale, rawTemplate, opts = {}) {
     else align(totalLine, "right", { bold: true });
   }
   if (t.pickup.footer) add(t.pickup.footer, { align: "center" });
+  internalFooter(add, (index) =>
+    lines.push({
+      text: "",
+      align: "center",
+      raster: {
+        ...ETHIOPIC_BITMAPS[index],
+        data: ETHIOPIC_DATA[index],
+        widthDots: paper === "58" ? 384 : 576,
+      },
+    }),
+  );
   return { lines, width: W, paper, template: t };
 }
 function encodeLines(lines, cut = true, feedLines = 4) {
@@ -253,6 +316,10 @@ function encodeLines(lines, cut = true, feedLines = 4) {
   const push = (arr) => { chunks.push(Buffer.from(arr)); };
   push(INIT);
   for (const line of lines) {
+    if (line.raster) {
+      push(rasterCommand(line.raster));
+      continue;
+    }
     push(ALIGN[line.align || "left"] || ALIGN.left);
     push(line.bold ? BOLD_ON : BOLD_OFF);
     push(line.doubleHeight ? DOUBLE_HEIGHT : NORMAL_SIZE);
@@ -272,15 +339,18 @@ function build(sale, rawTemplate, opts = {}) {
   const cut = opts.cut !== false;
   const feed = Math.max(0, Math.min(12, Number(opts.feedLines ?? 4) + t.bottomFeedLines));
   const parts = [];
-  const saleLayout = layoutReceipt(sale, t, { ...opts, paper });
-  parts.push(encodeLines(saleLayout.lines, cut, feed));
+  const vouchers = receiptSplit.splitSale(sale);
+  for (const voucher of vouchers) {
+    const saleLayout = layoutReceipt(voucher, t, { ...opts, paper });
+    parts.push(encodeLines(saleLayout.lines, cut, feed));
+  }
   let pickupPrinted = false;
   if (opts.pickup && sale.terminal === "Butcher" && t.pickup.enabled) {
     const pickup = layoutPickup(sale, t, { ...opts, paper });
     parts.push(encodeLines(pickup.lines, cut, feed));
     pickupPrinted = true;
   }
-  return { bytes: Buffer.concat(parts), pickupPrinted, paper, width: paper === "58" ? 32 : 48 };
+  return { bytes: Buffer.concat(parts), pickupPrinted, vouchers: vouchers.length, paper, width: paper === "58" ? 32 : 48 };
 }
 function buildTest(printerName, paper, opts = {}) {
   const width = String(paper) === "58" ? 32 : 48;
@@ -307,4 +377,11 @@ function buildTest(printerName, paper, opts = {}) {
   const bytes = encodeLines(lines, opts.cut !== false, Math.max(1, Number(opts.feedLines ?? 4)));
   return { bytes, paper: String(paper) === "58" ? "58" : "80", width };
 }
-module.exports = { build, buildTest, layoutReceipt, layoutPickup, normalizeTemplate, wrap, sanitize, money, encodeLines };
+function buildStaffFood(line, opts = {}) {
+  const paper = String(opts.paper) === "58" ? "58" : "80";
+  const width = paper === "58" ? 32 : 48;
+  const text = sanitize(String(line || "").trim()).slice(0, width);
+  const bytes = encodeLines([{ text, bold: true }], opts.cut !== false, 1);
+  return { bytes, paper, width };
+}
+module.exports = { build, buildTest, buildStaffFood, layoutReceipt, layoutPickup, normalizeTemplate, wrap, sanitize, money, encodeLines };

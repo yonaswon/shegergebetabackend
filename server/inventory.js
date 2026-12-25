@@ -1,25 +1,30 @@
 const fifo = require("./fifo");
+const stations = require("./stations");
 const locations = ["Store", "Bar", "Kitchen", "Butcher"];
-const none = () => Object.fromEntries(locations.map((l) => [l, "none"]));
+function locationsOf(s) {
+  return stations.locations(s);
+}
+const none = (s) => Object.fromEntries(locationsOf(s).map((l) => [l, "none"]));
 function rights(user, state = null) {
+  const locs = locationsOf(state);
   if (user.role === "Admin")
     return {
-      ...Object.fromEntries(locations.map((l) => [l, "write"])),
+      ...Object.fromEntries(locs.map((l) => [l, "write"])),
       cost: true,
       value: true,
     };
-  const base = { ...none(), ...user.inventory };
+  const base = { ...none(state), ...user.inventory };
   if (state?.rolePermissions?.[user.role]) {
     const keys = state.rolePermissions[user.role];
-    const fromRole = { ...none() };
+    const fromRole = { ...none(state) };
     let anyLocation = false;
-    for (const loc of locations) {
-      const lower = loc.toLowerCase();
+    for (const loc of locs) {
+      const lower = stations.slug(loc);
       if (keys.includes(`inventory.location.${lower}.write`)) { fromRole[loc] = "write"; anyLocation = true; }
       else if (keys.includes(`inventory.location.${lower}.read`)) { fromRole[loc] = "read"; anyLocation = true; }
     }
     const explicit = user.inventory && (
-      locations.some((loc) => user.inventory[loc] && user.inventory[loc] !== "none") ||
+      locs.some((loc) => user.inventory[loc] && user.inventory[loc] !== "none") ||
       user.inventory.cost || user.inventory.value
     );
     if (anyLocation && !explicit) {
@@ -28,7 +33,7 @@ function rights(user, state = null) {
       return { ...base, ...fromRole };
     }
     if (anyLocation) {
-      for (const loc of locations) {
+      for (const loc of locs) {
         if (!base[loc] || base[loc] === "none") base[loc] = fromRole[loc];
       }
     }
@@ -94,6 +99,7 @@ const typeOf = (action, n) =>
     return: "Customer return",
     refund: "Customer return",
     supplierReturn: "Supplier return",
+    staffFoodServe: "Staff food",
   })[action] || "Unclassified";
 function menu(s, visible, role) {
   const byId = new Map(s.stock.map((i) => [i.id, i]));
@@ -143,7 +149,7 @@ function menu(s, visible, role) {
 }
 function query(s, u, day, params = {}) {
   const access = rights(u, s),
-    stores = locations.filter((l) => ["read", "write"].includes(access[l]));
+    stores = locationsOf(s).filter((l) => ["read", "write"].includes(access[l]));
   const stock = s.stock
     .filter((i) => stores.includes(i.store))
     .map(({ cost, batches, ...i }) => {
@@ -260,4 +266,4 @@ function query(s, u, day, params = {}) {
     syncedAt: s.syncedAt || new Date().toISOString(),
   };
 }
-module.exports = { locations, rights, none, migrate, query, typeOf };
+module.exports = { locations, locationsOf, rights, none, migrate, query, typeOf };

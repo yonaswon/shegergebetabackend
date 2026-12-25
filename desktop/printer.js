@@ -39,9 +39,16 @@ function printReceipt(body) {
     ...sent,
     bytes: built.bytes.length,
     pickupPrinted: built.pickupPrinted,
+    vouchers: built.vouchers,
     paper: built.paper,
     width: built.width,
   };
+}
+function printStaffFood(body) {
+  if (!body || !body.line) throw Error("No staff food slip to print");
+  const built = escpos.buildStaffFood(body.line, body.options || {});
+  const sent = printBytes(body.printer || "", built.bytes);
+  return { ...sent, bytes: built.bytes.length, paper: built.paper, width: built.width };
 }
 function printTest(body) {
   const paper = String(body?.paper) === "58" ? "58" : "80";
@@ -52,4 +59,4 @@ function printTest(body) {
   const sent = printBytes(body?.printer || "", built.bytes);
   return { ...sent, bytes: built.bytes.length, paper, width: built.width };
 }
-module.exports = { list, printBytes, printReceipt, printTest, helperPath };
+module.exports = { list, printBytes, printReceipt, printStaffFood, printTest, helperPath };
