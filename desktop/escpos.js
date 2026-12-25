@@ -162,10 +162,6 @@ function normalizePrinterSettings(raw = {}) {
   const printWidthMm = number("printWidthMm", legacy58 ? 48 : 72, 10, 120);
   const leftPaddingMm = number("leftPaddingMm", legacy58 ? 0 : 3, 0, 40);
   const rightPaddingMm = number("rightPaddingMm", legacy58 ? 0 : 5, 0, 40);
-  const autoColumns = Math.max(16, Math.round((printWidthMm * 2) / 3));
-  const columns = Math.round(
-    number("columns", legacy58 ? 32 : autoColumns, 16, 96),
-  );
   const charSpacingDots = Math.round(number("charSpacingDots", 0, 0, 40));
   const lineSpacingDots = Math.round(number("lineSpacingDots", 0, 0, 255));
   const boldMode = BOLD_MODES.includes(o.boldMode) ? o.boldMode : "strong";
@@ -174,6 +170,15 @@ function normalizePrinterSettings(raw = {}) {
   );
   const leftPaddingDots = Math.round(clamp(leftPaddingMm * DOTS_PER_MM, 0, 512));
   const rightPaddingDots = Math.round(clamp(rightPaddingMm * DOTS_PER_MM, 0, 512));
+  // Thermal printers use wider glyph cells than 12 dots on many 80 mm models.
+  // 42 columns is the safe full-width default for 72 mm print width / 3 mm left padding.
+  const autoColumns = Math.max(
+    16,
+    Math.min(96, Math.floor(Math.max(0, printWidthDots - leftPaddingDots) / 13)),
+  );
+  const columns = Math.round(
+    number("columns", legacy58 ? 32 : autoColumns, 16, 96),
+  );
   const paper = rollWidthMm <= 62 ? "58" : "80";
   return {
     paper,
@@ -218,7 +223,7 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
   const t = normalizeTemplate(rawTemplate);
   const paperOverride = String(opts.paper || "");
   const paper = paperOverride === "58" ? "58" : paperOverride === "80" ? "80" : t.paper;
-  const W = Number(opts.columns) > 0 ? Math.round(Number(opts.columns)) : paper === "58" ? 32 : 48;
+  const W = Number(opts.columns) > 0 ? Math.round(Number(opts.columns)) : paper === "58" ? 32 : 42;
   const widthDots = Number(opts.widthDots) > 0 ? Math.round(Number(opts.widthDots)) : paper === "58" ? 384 : 576;
   const lines = [];
   const add = (text, style = {}) => {
@@ -263,7 +268,20 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
   copyMark();
   head(t.title);
   divider();
-  if (t.voucher) add(t.voucherLabel + " " + voucherNo);
+  if (t.voucher) {
+    const fullVoucher = t.voucherLabel + " " + voucherNo;
+    if (sanitize(fullVoucher).length <= W) add(fullVoucher);
+    else {
+      const rawLabel = t.voucherLabel.replace(/^Sales\s+/i, "");
+      const compactLabel = rawLabel.charAt(0).toUpperCase() + rawLabel.slice(1);
+      const compactVoucher = compactLabel + " " + voucherNo;
+      if (sanitize(compactVoucher).length <= W) add(compactVoucher);
+      else {
+        add(t.voucherLabel);
+        add(voucherNo);
+      }
+    }
+  }
   if (t.showOrderCode) align("Order " + code, "center", { bold: true, doubleHeight: true });
   if (sale.stationLabel) add(sale.stationLabel, { align: "center", bold: true });
   const meta = [];
@@ -341,7 +359,7 @@ function layoutPickup(sale, rawTemplate, opts = {}) {
   const t = normalizeTemplate(rawTemplate);
   const paperOverride = String(opts.paper || "");
   const paper = paperOverride === "58" ? "58" : paperOverride === "80" ? "80" : t.paper;
-  const W = Number(opts.columns) > 0 ? Math.round(Number(opts.columns)) : paper === "58" ? 32 : 48;
+  const W = Number(opts.columns) > 0 ? Math.round(Number(opts.columns)) : paper === "58" ? 32 : 42;
   const widthDots = Number(opts.widthDots) > 0 ? Math.round(Number(opts.widthDots)) : paper === "58" ? 384 : 576;
   const lines = [];
   const add = (text, style = {}) => { for (const row of wrap(text, W)) lines.push({ text: row, ...style }); };
