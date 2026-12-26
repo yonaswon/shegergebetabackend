@@ -251,11 +251,14 @@ function checkout(ctx) {
     "Allowance changed. Refresh and confirm the new amount.",
   );
   if (cached) {
-    cached.used += info.covered;
+    cached.used = (cached.used || 0) + info.covered;
+    cached.paid = (cached.paid || 0) + info.allocations.reduce(
+      (n, line) => n + line.amount - line.covered, 0,
+    );
     for (const line of info.allocations) for (const use of line.usage || []) {
       const rule = cached.staff.available.find(r => r.id === use.id);
-      rule.usedQty += use.qty;
-      rule.usedMoney += use.spent;
+      rule.usedQty = (rule.usedQty || 0) + use.qty;
+      rule.usedMoney = (rule.usedMoney || 0) + use.spent;
       if (rule.qty != null) rule.qty = Math.max(0, rule.qty - use.qty);
       if (rule.money != null) rule.money = Math.max(0, rule.money - use.spent);
       rule.locked = (rule.qty != null && rule.qty < 1e-9) || (rule.money != null && rule.money < 0.5);

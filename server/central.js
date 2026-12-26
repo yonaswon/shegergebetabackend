@@ -336,15 +336,18 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   if (op === "push") {
     if (
       !u.role.endsWith("cashier") ||
-      !["sale", "employeeSale", "settle", "collect", "count", "waste"].includes(c.action) ||
-      (c.action === "employeeSale" && (c.provider || c.proof || c.terminal+" cashier" !== u.role))
+      !["sale", "employeeSale", "specialSale", "settle", "collect", "count", "waste"].includes(c.action) ||
+      (["employeeSale", "specialSale"].includes(c.action) && (c.provider || c.proof || c.terminal+" cashier" !== u.role))
     )
       throw Error("Invalid terminal command");
-    if(state.ops.days.length&&c.date&& (c.action==="sale"&&c.shift&&!state.ops.shifts.some(t=>t.id===c.shift&&!t.end&&t.waiter===+c.waiter)||c.date<today||state.ops.days.some(x=>x.date===c.date&&x.status!=="Open"))){
+    const quotedSale = c.action === "sale" || c.action === "specialSale";
+    if (c.action === "specialSale" && (!c.date || !c.key || !Number.isSafeInteger(c.expectedDue)))
+      throw Error("Invalid special discount receipt");
+    if(state.ops.days.length&&c.date&& (quotedSale&&c.shift&&!state.ops.shifts.some(t=>t.id===c.shift&&!t.end&&t.waiter===+c.waiter)||c.date<today||state.ops.days.some(x=>x.date===c.date&&x.status!=="Open"))){
       store.run(user,{action:"operations",op:"late",key:c.key,version:state.version,date:today,original:c},false,null,role);
       return {review:true}
     }
-    if (c.action === "sale") {
+    if (quotedSale) {
       let previous = state.sales.find((x) => x.eventKey === c.key);
       if (!previous) {
         // A queued receipt was already paid and printed at the terminal price.

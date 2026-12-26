@@ -263,8 +263,14 @@ function checkout({
   add,
   id,
 }) {
-  const p = find(s.people, c.employee),
-    a = account(s, p, d);
+  const p = find(s.people, c.employee);
+  // A terminal stores only its own vouchers. Its provisioned account also
+  // includes allowance already consumed at other counters on this day.
+  const cached = s.mealReplica?.accounts?.find((x) => x.id === p.id);
+  if (s.mealReplica)
+    check(s.mealReplica.day === d && cached && !cached.staff,
+      "Refresh today's employee allowance before checkout.");
+  const a = cached || account(s, p, d);
   const info = quote(
     a,
     lines.map((l) => ({
@@ -328,6 +334,10 @@ function checkout({
     );
     staffCost += l.staffCost;
   });
+  if (cached) {
+    cached.used = (cached.used || 0) + info.covered;
+    cached.paid = (cached.paid || 0) + cash + bank;
+  }
   return {
     planSnapshot: a.plan,
     mealInfo: { ...info, name: p.name, code: p.code, role: p.role },

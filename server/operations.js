@@ -329,7 +329,7 @@ function apply({
   if (op === "late") {
     check(
       c.original &&
-        ["settle", "collect", "sale", "employeeSale", "count", "waste"].includes(
+        ["settle", "collect", "sale", "employeeSale", "specialSale", "count", "waste"].includes(
           c.original.action,
         ),
       "Invalid late entry",

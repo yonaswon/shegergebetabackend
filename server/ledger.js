@@ -4270,7 +4270,12 @@ function create(file) {
         case "sale": {
           const simple=!!s.dailyConfig&&(!c.catalog||c.dailyVersion===1);
           const special=c.action==="specialSale"
-          if(special)check(!enqueue&&d===day()&&!c.catalog&&canAct("discount")&&canAct("settle")&&!+c.discount,"Online special discount permission required")
+          if (special) {
+            check(d === day() && canAct("discount") && canAct("settle"),
+              "Current day and special discount permission required");
+            check(!+c.discount && !c.employee && !c.provider && !c.proof && !c.deliveryAppId,
+              "Use a cash order for a special discount");
+          }
           const meal=c.action==="employeeSale";
           if(meal)check((!enqueue || (s.mealReplica?.day===d && !c.provider && !c.proof))&&d===day()&&c.employee&&!c.catalog&&!+c.discount&&!c.customer&&!c.table&&(!c.provider||canAct("settle")&&canAct("fetchProof")),"Use online employee checkout");
           else check(!c.employee,"Use Employee Allowance");
@@ -4523,7 +4528,7 @@ function create(file) {
             const fullTax=Math.round(taxable*Number(s.settings.vat)/(100+Number(s.settings.vat)))
             Object.assign(sale.special,{fullTax,fullDrink:Math.round((total-fullTax)*sumDrink(lines)/total),paidDrink:drink})
             cashEvent("Special discount · paid cash",{sale:id,waiter:waiter.id,drawer,cash:due,amount:0})
-            operations.notify(s.ops,["Admin"],"Special discount #"+id+" · ETB "+requested/100,d)
+            if (!enqueue) operations.notify(s.ops,["Admin"],"Special discount #"+id+" · ETB "+requested/100,d)
           }
           if(meal&&sale.cash)cashEvent("Employee payment",{sale:id,employee:sale.employee,amount:sale.cash,drawer});
           if (due || cost) {
@@ -5217,7 +5222,7 @@ function create(file) {
       }
       if (enqueue) {
         let event = { ...c, date: d };
-        if (["sale","employeeSale"].includes(c.action)){
+        if (["sale","employeeSale","specialSale"].includes(c.action)){
           const saved=s.sales.find(x=>x.eventKey===c.key);
           if(saved.vip)event.vipVersion=saved.vipVersion;
           event.dailyVersion=saved.dailyVersion;event.paymentMode=saved.mode;event.shift=saved.shift;
@@ -5225,7 +5230,7 @@ function create(file) {
           if(saved.visit===c.key)event.newVisit=true;
           else if(saved.visit)event.visit=saved.visit;
         }
-        if (c.action === "sale")
+        if (c.action === "sale" || c.action === "specialSale")
           event.catalog = c.cart.map(([id]) => {const {image,comment,description,...item}=find(s.products,id);return item});
         if(c.action==="collect")event.saleKeys=c.ids.map(id=>find(s.sales,id).eventKey);
         if (c.action === "settle") event.saleKey = find(s.sales, c.id).eventKey;
