@@ -1258,6 +1258,7 @@ function create(file) {
         "Another user changed the records. Refresh and review before saving.",
       );
       const admin = u.role === "Admin",
+        cashierQueue = !!enqueue && String(u.role || "").endsWith("cashier"),
         access = accessOf(s, u.role),
         canAct = (a) => admin || access.actions.includes(a),
         canPerm = (k) => admin || (access.permissions || []).includes(k),
@@ -1642,7 +1643,7 @@ function create(file) {
       if(flow&&!flow.post)detail=flow.detail;
       else switch (c.action) {
         case "dailySales":
-          check(!enqueue&&d===day(),"Use current business day online");
+          check(!cashierQueue&&d===day(),"Use current business day online");
           if(c.op==="vip"){
             check(admin,"Administrator required");
             vipPricing.configure(s,c);
@@ -1652,13 +1653,13 @@ function create(file) {
           dailySales.apply({s,c,d,u,admin,check,find,add,journal,balance,money,requirePerm});
           detail=c.op;break;
         case "mealPlan":case "assignMeals":
-          check((admin||(c.action==="assignMeals"&&canAct("assignMeals")))&&!enqueue&&d===day(),"Allowance administration requires online access");
+          check((admin||(c.action==="assignMeals"&&canAct("assignMeals")))&&!cashierQueue&&d===day(),"Allowance administration requires online access");
           require("./meals").configure({s,c,d,add,money,find,check,notify:operations.notify});break;
         case "operations":
-          check(!enqueue,"Online only");
+          check(!cashierQueue,"Online only");
           detail=operations.apply({s,c,d,today:day(),user,u,check,find,add,journal,balance,money,qty,qtyFor,verified,canAct});break;
         case "ptDeposit": case "ptCost": case "ptReverse": case "ptCategory":
-          check(!enqueue,"PT entries require a connection");
+          check(!cashierQueue,"PT entries require a connection");
           detail=pt.apply({action:c.action,s,c,d,today:day(),user,role:u.role,admin,check,find,add,journal,balance,money,name});break;
         case "deliveryApp": {
           check(admin || canAct("deliveryApp"), "Permission denied");
@@ -2944,10 +2945,37 @@ function create(file) {
           if(c.op==="materialCategory"){
             check(admin||inventory.locationsOf(s).some(loc=>rights[loc]==="write"),"Stock access required");
             const categories=s.materialCategories||=[];
+            const parentOf=(id)=>categories.find(x=>x.id===+id)?.parentId||null;
+            const descendants=(id)=>{
+              const out=new Set();
+              const walk=(pid)=>{
+                for(const g of categories)if((g.parentId||null)===pid&&!out.has(g.id)){out.add(g.id);walk(g.id)}
+              };
+              walk(+id);
+              return out;
+            };
+            if(c.remove||c.delete){
+              const current=find(categories,c.id);
+              const parent=current.parentId||null;
+              for(const g of categories)if((g.parentId||null)===current.id)g.parentId=parent;
+              const move=(row)=>{if(row&&+row.materialCategory===current.id)row.materialCategory=parent};
+              for(const m of s.materials||[])move(m);
+              for(const line of s.stock||[])move(line);
+              s.materialCategories=categories.filter(x=>x.id!==current.id);
+              detail="Deleted "+current.name;
+              break;
+            }
             const label=name(c.name).trim();
-            check(label&&!categories.some(x=>x.id!==+c.id&&x.name.toLowerCase()===label.toLowerCase()),"Enter a unique category name");
-            if(c.id)find(categories,c.id).name=label;
-            else categories.push({id:(categories.at(-1)?.id||0)+1,name:label});
+            const current=c.id?find(categories,c.id):null;
+            const parentId=c.parentId===undefined?(current?.parentId||null):(c.parentId?+c.parentId:null);
+            if(parentId){
+              find(categories,parentId);
+              check(+c.id!==parentId,"A category cannot be its own parent");
+              if(c.id)check(!descendants(+c.id).has(parentId),"Choose a parent outside this category");
+            }
+            check(label&&!categories.some(x=>x.id!==+c.id&&(x.parentId||null)===(parentId||null)&&x.name.toLowerCase()===label.toLowerCase()),"Enter a unique category name");
+            if(current){current.name=label;current.parentId=parentId}
+            else categories.push({id:categories.reduce((n,x)=>Math.max(n,x.id),0)+1,name:label,parentId});
             detail=label;
             break;
           }
@@ -4262,7 +4290,7 @@ function create(file) {
           break;
         }
         case "reviewSpecial":
-          check(admin&&!enqueue,"Admin review required")
+          check(admin&&!cashierQueue,"Admin review required")
           detail=require("./special").review({s,c,d,user,check,find,journal,notify:operations.notify,add})
           break
         case "matchSpecial":

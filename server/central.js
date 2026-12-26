@@ -45,6 +45,34 @@ if (!process.env.SG_TEST_ROOT && !process.env.SG_DB && (!process.env.SG_PORT || 
 }
 let pending = Buffer.alloc(0);
 let smsPendingEnqueued = false;
+function officeReplicaFor(user, role) {
+  const r = store.load();
+  const u0 = r.users.find((x) => x.user === user && x.active);
+  if (!u0 || role.endsWith("cashier") || !(u0.roles || [u0.role]).includes(role))
+    throw Error("Office replica unavailable");
+  const signed = { ...u0, role, roles: u0.roles || [u0.role] };
+  r.users = [
+    signed,
+    ...r.users
+      .filter((x) => x.user !== user)
+      .map(({ hash, salt, ...account }) => account),
+  ];
+  r.proofEnabled = !!r.payproof;
+  delete r.payproof;
+  if (r.gemini)
+    r.gemini = {
+      provider: r.gemini.provider,
+      model: r.gemini.model,
+      agentModel: r.gemini.agentModel,
+    };
+  r.officeReplica = true;
+  r.syncedAt = new Date().toISOString();
+  r.baseline = {
+    cash: Object.fromEntries((r.people || []).map((p) => [p.id, p.cash])),
+    stock: Object.fromEntries((r.stock || []).map((i) => [i.id, i.q])),
+  };
+  return r;
+}
 function replicaFor(user, role) {
   const r = store.load();
   const u0 = r.users.find((x) => x.user === user && x.active);
@@ -334,8 +362,18 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
     } else store.run(user,c,false,null,role);
   }
   if (op === "push") {
+    if (!u.role.endsWith("cashier")) {
+      if (
+        ["fetchProof", "extractReceipt"].includes(c.action) ||
+        (c.action === "operations" && c.op === "invoiceUpload") ||
+        (c.action === "collect" && c.grouped) ||
+        (c.action === "settle" && c.proof)
+      )
+        throw Error("This action requires a connection");
+      store.run(user, { ...c, version: store.load().version }, false, null, role);
+      return {};
+    }
     if (
-      !u.role.endsWith("cashier") ||
       !["sale", "employeeSale", "specialSale", "settle", "collect", "count", "waste"].includes(c.action) ||
       (["employeeSale", "specialSale"].includes(c.action) && (c.provider || c.proof || c.terminal+" cashier" !== u.role))
     )
@@ -393,8 +431,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   }
   if (op === "version") return { version: state.version, day:today };
   if (op === "replica") {
-    if (!u.role.endsWith("cashier"))
-      throw Error("Only cashier accounts can provision terminals");
+    if (!u.role.endsWith("cashier")) return officeReplicaFor(user, role);
     const r = store.load(),
       terminal = u.role.split(" ")[0];
     if(r.dailyConfig){
