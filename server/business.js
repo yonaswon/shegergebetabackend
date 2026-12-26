@@ -46,6 +46,12 @@ function scheduled(s, now = Date.now()) {
   }
   return [...new Set(result)];
 }
+// An operational drawer can start a new cash period without rewriting the
+// original double-entry journals, sales, bank records or closed-day reports.
+function activeDrawerEntry(s, account, j) {
+  const start = s.ops?.butcherDrawerSince;
+  return +account !== 1020 || !start || j.date >= start;
+}
 function open(s, date) {
   if (!s.dailyConfig) return;
   if (s.opsReplica) {
@@ -61,7 +67,7 @@ function open(s, date) {
   }
   const balance = (a) =>
     s.journals
-      .filter((j) => j.state === "Posted")
+      .filter((j) => j.state === "Posted" && activeDrawerEntry(s, a, j))
       .flatMap((j) => j.lines)
       .reduce((n, [id, v]) => (id === a ? n + v : n), 0);
   const opening = balance(1010),
@@ -164,6 +170,7 @@ function mainMoney(s, date) {
   };
 }
 module.exports = {
+  activeDrawerEntry,
   mainMoney,
   dateAt,
   addisIso,

@@ -1560,7 +1560,7 @@ function create(file) {
       };
       const balance = (a) =>
         s.journals
-          .filter((j) => j.state === "Posted")
+          .filter((j) => j.state === "Posted" && business.activeDrawerEntry(s, a, j))
           .flatMap((j) => j.lines)
           .reduce((n, [id, v]) => n + (+id === +a ? v : 0), 0);
       const authorize = () =>
@@ -2893,7 +2893,7 @@ function create(file) {
             actual = money(c.amount, true);
           check([1000, 1010, 1020].includes(account));
           let expected = s.journals
-            .filter((j) => j.state === "Posted" && j.date <= d)
+            .filter((j) => j.state === "Posted" && j.date <= d && business.activeDrawerEntry(s, account, j))
             .flatMap((j) => j.lines)
             .reduce((n, [a, v]) => n + (a === account ? v : 0), 0);
           s.counts ??= [];
@@ -5172,7 +5172,7 @@ function create(file) {
               .filter((x) => x.account === account && x.date === d)
               .at(-1);
             let lines = s.journals
-              .filter((j) => j.state === "Posted" && j.date <= d)
+              .filter((j) => j.state === "Posted" && j.date <= d && business.activeDrawerEntry(s, account, j))
               .flatMap((j) => j.lines)
               .filter(([a]) => a === account);
             if (lines.length)
@@ -5634,7 +5634,7 @@ function create(file) {
       for(const field of ["vouchers","drawer","shifts","events","cashEvents","transfers","handovers","custody","moves"])if(out.operations[field])out.operations[field]=out.operations[field].filter(x=>dates.has(x.date))
     }
     out.dailySales=dailySales.project(s,u,out,admin||hasPerm("sales.daily.report"),receipts,balanceView);
-    function balanceView(account){return s.journals.filter(j=>j.state==="Posted").flatMap(j=>j.lines).reduce((n,[a,v])=>n+(a===account?v:0),0)}
+    function balanceView(account){return s.journals.filter(j=>j.state==="Posted"&&business.activeDrawerEntry(s,account,j)).flatMap(j=>j.lines).reduce((n,[a,v])=>n+(a===account?v:0),0)}
     return out;
   }
   function menuUser(user, role) {

@@ -1,7 +1,7 @@
 const { rights } = require("./inventory");
 const { remaining } = require("./collections");
 const daily=require("./daily")
-const { mainMoney } = require("./business");
+const { mainMoney, activeDrawerEntry } = require("./business");
 const custody=require("./custody")
 const auditBoard=require("./audit")
 const defs = {
@@ -279,7 +279,7 @@ function apply({
       [b, n],
     ]);
   };
-  const drawer = account => balance(account)-s.journals.filter(j=>j.state==="Posted"&&j.date>d).flatMap(j=>j.lines).reduce((n,[id,v])=>n+(id===account?v:0),0);
+  const drawer = account => balance(account)-s.journals.filter(j=>j.state==="Posted"&&j.date>d&&activeDrawerEntry(s,account,j)).flatMap(j=>j.lines).reduce((n,[id,v])=>n+(id===account?v:0),0);
   const count = (account, n) => {
     const diff = n - drawer(account);
     if (diff) {
@@ -1475,7 +1475,7 @@ function view(s, u, access) {
         (role === "Bar" && store === "Bar"));
   const balances = [1010, 1020, 1120, 1130].map((a) =>
     s.journals
-      .filter((j) => j.state === "Posted")
+      .filter((j) => j.state === "Posted" && activeDrawerEntry(s, a, j))
       .flatMap((j) => j.lines)
       .reduce((n, [id, v]) => n + (+id === a ? v : 0), 0),
   );
@@ -1551,6 +1551,7 @@ function view(s, u, access) {
       .map((r) => ({ ...r, cost: g.cost ? r.cost : undefined })),
     ...(audit || main || butcher
       ? {
+          butcherDrawerSince: o.butcherDrawerSince,
           balances: butcher ? [null, balances[1]] : balances,
           transfers: o.transfers,
           shifts: o.shifts.map((t) =>
@@ -1562,7 +1563,7 @@ function view(s, u, access) {
             .filter((j) => j.state === "Posted")
             .flatMap((j) =>
               j.lines
-                .filter(([a]) => a === 1020 || (!butcher && a === 1010))
+                .filter(([a]) => (a === 1020 && activeDrawerEntry(s, a, j)) || (!butcher && a === 1010))
                 .map(([account, amount]) => ({
                   account,
                   amount,
