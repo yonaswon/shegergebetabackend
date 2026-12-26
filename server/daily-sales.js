@@ -703,6 +703,10 @@ function validateConfig(s) {
   prices.validate(s, cfg);
 }
 
+// Receipt quantities for sales reports without access to inventory or cost layers.
+function receiptLine({product, categoryId, category, name, n, unit, price, amount, covered}) {
+  return {product, categoryId, category, name, n, unit, price, amount, covered};
+}
 function project(s, u, out, report, receipts, balance) {
   if (s.dailyReplica) return s.dailyReplica;
   if (s.dailyConfig) migrate(s, s.dailyConfig);
@@ -781,8 +785,13 @@ function project(s, u, out, report, receipts, balance) {
         employee: x.mealInfo?.name, employeeId: x.employee,
         total: x.total, covered: x.covered, discount: x.discount, due: x.due,
         tax: x.tax, cash: x.cash, bank: x.bank, refundedAmount: x.refundedAmount,
-        lines: x.lines.map(({ product, categoryId, category, name, n, price, amount, covered }) =>
-          ({ product, categoryId, category, name, n, price, amount, covered })),
+        lines: x.lines.map(receiptLine),
+      }));
+    const ownIds = new Set(result.ownSales.map((x) => x.id));
+    result.ownReturns = (s.returns || [])
+      .filter((r) => ownIds.has(r.sale))
+      .map(({sale, state, lines}) => ({
+        sale, state, lines: lines?.map(({product, n}) => ({product, n})),
       }));
   }
   if (!cashier && !report) return result;
@@ -796,6 +805,7 @@ function project(s, u, out, report, receipts, balance) {
     result.sales = rows.map((x) => ({
       id: x.id,
       code: x.code || null,
+      lines: out.sales ? undefined : x.lines.map(receiptLine),
       dailyVersion: x.dailyVersion,
       net: x.deliveryAppId
         ? (x.deliverySettled || 0) - (x.refundedAmount || 0)
