@@ -202,7 +202,17 @@ function account(s, id, date, options = {}) {
 function checkout(ctx) {
   const { s, c, d, lines, find, check } = ctx;
   const person = find(s.people, c.employee);
-  const a = account(s, person.id, d, { discountOnly: !!c.discountOnly });
+  // The paired replica includes usage from both counters and previous periods.
+  const cached = s.mealReplica?.accounts?.find(x => x.id === person.id);
+  if (s.mealReplica) check(cached?.staff && s.mealReplica.day === d, "Refresh employee allowances");
+  let a = cached || account(s, person.id, d, { discountOnly: !!c.discountOnly });
+  if (cached && c.discountOnly) {
+    const available = cached.staff.available.filter(r => !r.free);
+    a = { ...cached, mode:"product", discountOnly:true,
+      allowedProducts:available.flatMap(r => r.products),
+      plan:{ ...cached.plan, name:"Employee discount", limit:0 },
+      staff:{ ...cached.staff, available } };
+  }
   if (a.mode === "product") {
     const allowed = new Set(a.allowedProducts || []);
     check(
@@ -229,10 +239,28 @@ function checkout(ctx) {
     !info.blocked,
     info.blocked?.message || "Stop: allowance limit reached",
   );
+  // Concurrent counters may have changed usage since printing. Recalculate
+  // eligibility and require the same products, allocations, prices and totals.
+  let expected = c.quote;
+  if (c.queuedAllowance && !cached) {
+    const printed = JSON.parse(c.quote);
+    expected = JSON.stringify({ ...printed, used:info.used, remaining:info.remaining });
+  }
   check(
-    person.active && JSON.stringify(info) === c.quote,
+    person.active && JSON.stringify(info) === expected,
     "Allowance changed. Refresh and confirm the new amount.",
   );
+  if (cached) {
+    cached.used += info.covered;
+    for (const line of info.allocations) for (const use of line.usage || []) {
+      const rule = cached.staff.available.find(r => r.id === use.id);
+      rule.usedQty += use.qty;
+      rule.usedMoney += use.spent;
+      if (rule.qty != null) rule.qty = Math.max(0, rule.qty - use.qty);
+      if (rule.money != null) rule.money = Math.max(0, rule.money - use.spent);
+      rule.locked = (rule.qty != null && rule.qty < 1e-9) || (rule.money != null && rule.money < 0.5);
+    }
+  }
   let staffCost = 0;
   for (const l of lines) {
     const v = info.allocations.find((x) => x.product === l.product);
@@ -247,7 +275,7 @@ function checkout(ctx) {
         : 0,
     });
     staffCost += l.staffCost;
-    if (v.missing)
+    if (v.missing && !cached)
       require("./operations").notify(
         s.ops,
         ["Admin"],

@@ -328,25 +328,29 @@ function apply({
   if (op === "late") {
     check(
       c.original &&
-        ["settle", "collect", "sale", "count", "waste"].includes(
+        ["settle", "collect", "sale", "employeeSale", "count", "waste"].includes(
           c.original.action,
         ),
       "Invalid late entry",
     );
     check(
       (role.endsWith("cashier") && d === today && c.original?.date < today) ||
+        (role === c.original.terminal+" cashier" && d === today && c.original.date === today &&
+          c.original.action === "employeeSale" && !!reason) ||
         (role.endsWith("cashier") &&
           d === today &&
           (o.days.some((x) => x.date === today && x.status !== "Open") ||
             (c.original.shift &&
               o.shifts.some((t) => t.id === c.original.shift && t.end)))),
     );
-    add(o.late, { original: c.original, time });
-    alert(["Auditor", "Admin"], "Late offline receipt for " + c.original.date);
+    add(o.late, { original: c.original, time, reason });
+    alert(["Auditor", "Admin"], (reason ? "Offline allowance needs review · " + reason + " · " : "Late offline receipt for ") + c.original.date);
     return "Offline review";
   }
   check(
     (op==="recount"&&(canAct("dayOps")||canAct("dispatchCash")))||
+    (["requestTransfer","acceptTransfer","rejectTransfer","cancelTransfer"].includes(op) &&
+      ((role==="Main cashier" && canAct("receiveCash")) || (role==="Butcher cashier" && canAct("dispatchCash")))) ||
     permit(["count","waste"].includes(op)&&c.store?c.store==="Bar"?"barWaste":"submitCount":permissions[op]) ||
       (op === "correct" &&
         d === today &&
@@ -757,33 +761,37 @@ function apply({
       }
       case "requestTransfer": {
         check(
-          role === "Butcher cashier" && canAct("dispatchCash"),
-          "Butcher cashier required to request a transfer",
+          (role === "Butcher cashier" && canAct("dispatchCash")) || (role === "Main cashier" && canAct("receiveCash")),
+          "Cashier required to request a transfer",
         );
+        const from = role.split(" ")[0], to = from === "Main" ? "Butcher" : "Main";
         const n = money(c.amount);
         const pendingOut = (o.transfers || [])
-          .filter((r) => r.version === 2 && r.status === "Pending")
+          .filter((r) => r.version === 2 && r.status === "Pending" && (r.from || "Butcher") === from)
           .reduce((sum, r) => sum + r.amount, 0);
-        const available = balance(1020) - pendingOut;
+        const available = balance(from === "Main" ? 1010 : 1020) - pendingOut;
         check(
           n <= available,
-          "Available Butcher drawer cash is ETB " + (Math.max(0, available) / 100).toFixed(2),
+          "Available " + from + " drawer cash is ETB " + (Math.max(0, available) / 100).toFixed(2),
         );
         const r = add(o.transfers, {
-          version: 2,
+          version: 2, from, to,
           amount: n,
           note: String(c.note || "").trim().slice(0, 240),
           status: "Pending",
           requestedAt: time,
         });
-        alert(["Main cashier", "Admin"], "Transfer request #" + r.id + " Â· ETB " + (n / 100).toFixed(2) + " awaiting acceptance", "transfer-request-" + r.id);
+        alert([to + " cashier", "Admin"], "Transfer request #" + r.id + " Â· ETB " + (n / 100).toFixed(2) + " awaiting acceptance", "transfer-request-" + r.id);
         record("Transfer requested", { transfer: r.id, amount: n });
         detail = "Transfer #" + r.id + " requested";
         break;
       }
       case "acceptTransfer": {
-        check(admin || (role === "Main cashier" && canAct("receiveCash")), "Main cashier required");
         const r = find(o.transfers, c.id);
+        const reverse = r.version === 2 && r.from === "Main";
+        const source = reverse ? 1010 : 1020, dest = reverse ? 1020 : 1010;
+        const sender = reverse ? "Main" : "Butcher", recipient = reverse ? "Butcher" : "Main";
+        check(admin || (role === recipient + " cashier" && canAct(reverse ? "dispatchCash" : "receiveCash")), recipient + " cashier required");
         if (r.version !== 2) {
           check(r.status === "In transit", "Legacy transfer is not pending");
           move(1110, 1010, r.amount, "Butcher transfer #" + r.id + " received");
@@ -793,22 +801,25 @@ function apply({
           break;
         }
         check(r.status === "Pending", "Transfer is no longer pending");
-        check(balance(1020) >= r.amount, "Insufficient Butcher drawer cash");
-        const j = move(1020, 1010, r.amount, "Butcher â†’ Main transfer #" + r.id + " accepted");
+        check(balance(source) >= r.amount, "Insufficient " + sender + " drawer cash");
+        const j = move(source, dest, r.amount, sender + " → " + recipient + " transfer #" + r.id + " accepted");
         Object.assign(r, {
           status: "Accepted",
           decidedBy: user,
           decidedAt: time,
           journal: j?.id,
         });
-        alert(["Butcher cashier"], "Transfer #" + r.id + " accepted Â· ETB " + (r.amount / 100).toFixed(2) + " added to Main", "transfer-accepted-" + r.id);
-        record("Transfer accepted", { transfer: r.id, amount: r.amount, from: 1020, to: 1010, journal: j?.id });
+        alert([sender + " cashier"], "Transfer #" + r.id + " accepted Â· ETB " + (r.amount / 100).toFixed(2) + " added to " + recipient, "transfer-accepted-" + r.id);
+        record("Transfer accepted", { transfer: r.id, amount: r.amount, from: source, to: dest, journal: j?.id });
         detail = "Transfer #" + r.id + " accepted";
         break;
       }
       case "rejectTransfer": {
-        check(admin || (role === "Main cashier" && canAct("receiveCash")), "Main cashier required");
         const r = find(o.transfers, c.id);
+        const reverse = r.version === 2 && r.from === "Main";
+        const source = reverse ? 1010 : 1020, dest = reverse ? 1020 : 1010;
+        const sender = reverse ? "Main" : "Butcher", recipient = reverse ? "Butcher" : "Main";
+        check(admin || (role === recipient + " cashier" && canAct(reverse ? "dispatchCash" : "receiveCash")), recipient + " cashier required");
         why();
         if (r.version !== 2) {
           check(r.status === "In transit", "Legacy transfer is not pending");
@@ -818,21 +829,21 @@ function apply({
           check(r.status === "Pending", "Transfer is no longer pending");
           Object.assign(r, { status: "Rejected", decidedBy: user, decidedAt: time, reason });
         }
-        alert(["Butcher cashier"], "Transfer #" + r.id + " returned to Butcher Â· " + reason);
+        alert([sender + " cashier"], "Transfer #" + r.id + " returned to " + sender + " · " + reason);
         record("Transfer rejected", { transfer: r.id, amount: r.amount });
         detail = "Transfer #" + r.id + " rejected";
         break;
       }
       case "cancelTransfer": {
         const r = find(o.transfers, c.id);
-        check(r.version === 2 && r.status === "Pending" && r.actor === user, "Only the Butcher cashier who requested it can cancel a pending transfer");
+        check(r.version === 2 && r.status === "Pending" && r.actor === user && role === (r.from || "Butcher")+" cashier", "Only the cashier who requested it can cancel a pending transfer");
         Object.assign(r, {
           status: "Cancelled",
           decidedBy: user,
           decidedAt: time,
           reason: String(c.reason || "").trim().slice(0, 200),
         });
-        alert(["Main cashier", "Admin"], "Transfer #" + r.id + " cancelled by Butcher");
+        alert([(r.to || "Main")+" cashier", "Admin"], "Transfer #" + r.id + " cancelled by " + role);
         record("Transfer cancelled", { transfer: r.id, amount: r.amount });
         detail = "Transfer #" + r.id + " cancelled";
         break;
@@ -1474,7 +1485,7 @@ function view(s, u, access) {
       cost: g.cost ? cost : undefined,
     }));
   return {
-    auditDays: audit || main ? auditBoard.days(s, today) : undefined,
+    auditDays: audit || (main && role !== "Main cashier") ? auditBoard.days(s, today) : undefined,
     funding:audit||main?o.funding||[]:undefined,
     invoiceCatalog:audit?s.products.map(({id,name})=>({id,name})):undefined,
     invoiceDays:audit?Object.fromEntries([...new Set([today,...o.days.map(a=>a.date),...s.sales.map(x=>x.date)])].filter(visible).map(d=>[d,daily.project(s,d)])):undefined,
@@ -1483,6 +1494,7 @@ function view(s, u, access) {
     differences:o.differences.filter(x=>audit||role===x.counter+" cashier"),
     ...(audit?{custody:o.days.filter(a=>admin||a.owner===u.user).map(a=>({date:a.date,owner:a.owner,held:custody.held(a),transit:a.status==="Submitted"?a.hold:0,disputed:o.handovers.find(h=>h.id===a.handover)?.status==="Disputed"})),auditors:admin?s.users.filter(x=>x.active&&(x.roles||[x.role]).includes("Auditor")).map(x=>x.user):[]}:{}),
     workingCash: audit || main ? o.workingCash : undefined,
+    availableFloat: audit || main ? require("./business").availableFloat(s) : undefined,
     historical: audit
       ? [...new Set([...s.closed, ...s.sales.map((x) => x.date)])]
           .filter((date) => visible(date)&&!o.days.some((a) => a.date === date))

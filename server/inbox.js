@@ -193,12 +193,14 @@ function project(s, u, access, today) {
     const active = v2 ? r.status === "Pending" : ["Disputed", "In transit"].includes(r.status);
     const mine =
       r.actor === user && (!r.requestRole || r.requestRole === role);
+    const reverse = v2 && r.from === "Main";
+    const direction = reverse ? "Main → Butcher #" : "Butcher → Main #";
     const canReceive =
-      (admin || (role === "Main cashier" && can("receiveCash"))) && active;
+      (admin || (reverse ? role === "Butcher cashier" && can("dispatchCash") : role === "Main cashier" && can("receiveCash"))) && active;
     const label = v2 ? r.status : r.status === "Received" ? "Accepted" : r.status;
     const details = [r.note || r.reason, v2 ? null : "Older workflow"].filter(Boolean).join(" · ");
     if (canReceive)
-      put("transfer", r, "Butcher → Main #" + r.id, "Cash", v2 ? "acceptTransfer" : "receive", {
+      put("transfer", r, direction + r.id, "Cash", v2 ? "acceptTransfer" : "receive", {
         mine,
         done: false,
         state: label,
@@ -208,7 +210,7 @@ function project(s, u, access, today) {
         legacyTransfer: !v2,
       });
     else if (mine && v2 && r.status === "Pending")
-      put("transfer", r, "Butcher → Main #" + r.id, "Cash", "cancelTransfer", {
+      put("transfer", r, direction + r.id, "Cash", "cancelTransfer", {
         mine: true,
         done: false,
         state: label,
@@ -217,7 +219,7 @@ function project(s, u, access, today) {
         canCancelOnly: true,
       });
     else if (mine && active && !v2 && r.status === "Disputed" && role === "Butcher cashier")
-      put("transfer", r, "Butcher → Main #" + r.id, "Cash", "opDrawer", {
+      put("transfer", r, direction + r.id, "Cash", "opDrawer", {
         mine: true,
         done: false,
         state: label,
@@ -226,16 +228,16 @@ function project(s, u, access, today) {
         receiver: r.receiver,
       });
     else if (mine)
-      put("transfer", r, "Butcher → Main #" + r.id, "Cash", null, {
+      put("transfer", r, direction + r.id, "Cash", null, {
         mine: true,
         done: !active,
         state: label,
         amount: r.amount,
-        details: mine && v2 && r.status === "Pending" ? "Waiting for Main cashier" : details,
+        details: mine && v2 && r.status === "Pending" ? "Waiting for " + (r.to || "Main") + " cashier" : details,
         receiver: r.decidedBy || r.receiver,
       });
     else if (!active && (main || butcher || audit))
-      put("transfer", r, "Butcher → Main #" + r.id, "Cash", null, {
+      put("transfer", r, direction + r.id, "Cash", null, {
         done: true,
         state: label,
         amount: r.amount,

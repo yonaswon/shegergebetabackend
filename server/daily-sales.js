@@ -284,7 +284,7 @@ function apply(ctx) {
     if (kind === "Issue") {
       check(p.cash === 0 && !existing, "Use Increase to add to working cash");
       const amount = money(c.amount);
-      check(balance(1010) >= amount, "Insufficient drawer cash");
+      check((business.availableFloat(s) ?? balance(1010)) >= amount, "Insufficient drawer cash");
       const shift = add(s.ops.shifts, {
         waiter: p.id,
         name: p.name,
@@ -311,7 +311,7 @@ function apply(ctx) {
     if (kind === "Increase") {
       check(existing.date === d, "Pending return");
       const amount = money(c.amount);
-      check(balance(1010) >= amount, "Insufficient drawer cash");
+      check((business.availableFloat(s) ?? balance(1010)) >= amount, "Insufficient drawer cash");
       existing.issued = (existing.issued || 0) + amount;
       p.cash += amount;
       journal("Increase working money ? " + p.name, [
@@ -921,7 +921,7 @@ function project(s, u, out, report, receipts, balance) {
           feed.failed ||
           (date === day && Date.now() - feed.synced > 15000),
         drawer:
-          date === day ? balance(terminal === "Main" ? 1010 : 1020) : null,
+          date === day ? (terminal === "Main" ? business.availableFloat(s) ?? balance(1010) : balance(1020)) : null,
       });
     }
     result.days.push(summary);

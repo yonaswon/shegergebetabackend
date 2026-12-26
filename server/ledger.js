@@ -4272,7 +4272,7 @@ function create(file) {
           const special=c.action==="specialSale"
           if(special)check(!enqueue&&d===day()&&!c.catalog&&canAct("discount")&&canAct("settle")&&!+c.discount,"Online special discount permission required")
           const meal=c.action==="employeeSale";
-          if(meal)check(!enqueue&&d===day()&&c.employee&&!c.catalog&&!+c.discount&&!c.customer&&!c.table&&(!c.provider||canAct("settle")&&canAct("fetchProof")),"Use online employee checkout");
+          if(meal)check((!enqueue || (s.mealReplica?.day===d && !c.provider && !c.proof))&&d===day()&&c.employee&&!c.catalog&&!+c.discount&&!c.customer&&!c.table&&(!c.provider||canAct("settle")&&canAct("fetchProof")),"Use online employee checkout");
           else check(!c.employee,"Use Employee Allowance");
           need("pos");
           let terminal = c.terminal,
@@ -4402,7 +4402,7 @@ function create(file) {
               });
           }
           check(total > 0, "Empty order");
-          const staffCheckout=meal&&!!(simple||s.allowanceConfig);
+          const staffCheckout=meal&&!!(simple||s.allowanceConfig||s.mealReplica?.accounts?.some(a=>a.id===+c.employee && a.staff));
           const payment=meal?require(staffCheckout?"./staff-prices":"./meals").checkout({s,c,d,lines,total,check,find,verified,money,add,id}):null;
           if(staffCheckout)total=lines.reduce((n,l)=>n+l.amount,0);
           const covered=payment?.mealInfo.covered||0;
@@ -5217,7 +5217,7 @@ function create(file) {
       }
       if (enqueue) {
         let event = { ...c, date: d };
-        if (c.action === "sale"){
+        if (["sale","employeeSale"].includes(c.action)){
           const saved=s.sales.find(x=>x.eventKey===c.key);
           if(saved.vip)event.vipVersion=saved.vipVersion;
           event.dailyVersion=saved.dailyVersion;event.paymentMode=saved.mode;event.shift=saved.shift;

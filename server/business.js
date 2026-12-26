@@ -107,7 +107,7 @@ function open(s, date) {
     butcher,
     previous: [opening, butcher],
     differences: [0, 0],
-    workingCash: o.workingCash ?? o.settings.target,
+    workingCash: o.workingCash ?? o.days.at(-1)?.workingCash ?? 0,
     target: o.settings.target,
     opened: new Date(start(date, s.dailyConfig.cutoff)).toISOString(),
     settings: { ...o.settings },
@@ -124,7 +124,14 @@ function cutoffAt(cfg, ms) {
 function businessDate(cfg, ms = Date.now()) {
   return dateAt(ms, cutoffAt(cfg, ms));
 }
+// Daily working money is a funded float. Sales and bank feeds belong to the journal.
+function availableFloat(s) {
+  if (!s.dailyConfig || s.ops?.workingCash == null) return null;
+  return s.ops.workingCash - s.people.reduce((sum, p) =>
+    sum + (p.role === "Waiter" ? Math.max(0, p.cash || 0) : 0), 0);
+}
 module.exports = {
+  availableFloat,
   dateAt,
   addisIso,
   start,

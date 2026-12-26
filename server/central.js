@@ -336,7 +336,8 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   if (op === "push") {
     if (
       !u.role.endsWith("cashier") ||
-      !["sale", "settle", "collect", "count", "waste"].includes(c.action)
+      !["sale", "employeeSale", "settle", "collect", "count", "waste"].includes(c.action) ||
+      (c.action === "employeeSale" && (c.provider || c.proof || c.terminal+" cashier" !== u.role))
     )
       throw Error("Invalid terminal command");
     if(state.ops.days.length&&c.date&& (c.action==="sale"&&c.shift&&!state.ops.shifts.some(t=>t.id===c.shift&&!t.end&&t.waiter===+c.waiter)||c.date<today||state.ops.days.some(x=>x.date===c.date&&x.status!=="Open"))){
@@ -373,7 +374,19 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       if (!original) throw Error("Waiting for original sale");
       c.id = original.id;
     }
-    store.run(user, { ...c, version: store.load().version },false,null,role);
+    if (c.action === "employeeSale") {
+      if (!c.date || !c.key || !c.quote || c.catalog) throw Error("Invalid allowance receipt");
+      if (state.ops.late.some(r=>r.original?.key===c.key && r.actor===user)) return {review:true};
+      try {
+        store.run(user, {...c, queuedAllowance:true, version:store.load().version},false,null,role);
+      } catch (err) {
+        if (!/Allowance changed|Stop:|Select only|requires an employee allowance|Total changed/i.test(err.message)) throw err;
+        // Keep the printed receipt for reconciliation without blocking other sales.
+        store.run(user,{action:"operations",op:"late",key:c.key,version:store.load().version,
+          date:today,original:c,reason:err.message},false,null,role);
+        return {review:true};
+      }
+    } else store.run(user, { ...c, version: store.load().version },false,null,role);
   }
   if (op === "version") return { version: state.version, day:today };
   if (op === "replica") {
