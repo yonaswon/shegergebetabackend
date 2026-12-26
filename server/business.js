@@ -125,13 +125,46 @@ function businessDate(cfg, ms = Date.now()) {
   return dateAt(ms, cutoffAt(cfg, ms));
 }
 // Daily working money is a funded float. Sales and bank feeds belong to the journal.
-function availableFloat(s) {
+function mainMoney(s, date) {
   if (!s.dailyConfig || s.ops?.workingCash == null) return null;
-  return s.ops.workingCash - s.people.reduce((sum, p) =>
+  const issued = s.people.reduce((sum, p) =>
     sum + (p.role === "Waiter" ? Math.max(0, p.cash || 0) : 0), 0);
+  const float = s.ops.workingCash - issued;
+  // Daily sales are booked to Main before PayProof separates bank receipts.
+  // Its posted amount already excludes matched delivery deposits.
+  const feed = s.transferFeed?.[date]?.Main;
+  const mapped = s.dailyConfig.Main;
+  const verified = !mapped || (feed?.id === mapped && feed.synced);
+  const mainSales = new Set();
+  let sales = 0, refunds = 0, transferred = 0, reserved = 0;
+  for (const sale of s.sales) {
+    if (sale.terminal !== "Main" || sale.deliveryAppId || sale.state === "Cancelled") continue;
+    mainSales.add(sale.id);
+    if (sale.date !== date || !sale.dailyVersion || sale.state === "Pending") continue;
+    if (mapped && (!verified || !(Date.parse(sale.time) <= feed.synced))) continue;
+    sales += sale.due;
+  }
+  for (const r of s.returns || []) {
+    if (r.refundedAt && mainSales.has(r.sale) &&
+        (r.businessDate || businessDate(s.dailyConfig, Date.parse(r.refundedAt))) === date)
+      refunds += r.refundAmount ?? r.amount ?? 0;
+  }
+  for (const t of s.ops.transfers || []) {
+    if (t.status === "Pending" && t.from === "Main") reserved += t.amount;
+    if (t.date === date && ["Accepted", "Received"].includes(t.status))
+      transferred += t.from === "Main" ? -t.amount : t.amount;
+  }
+  const cashSales = Math.max(0, sales - (mapped && verified ? feed.posted || 0 : 0)) - refunds;
+  const drawer = float + cashSales + transferred;
+  return {
+    working: Math.max(0, float),
+    drawer: Math.max(0, drawer),
+    available: Math.max(0, drawer - reserved),
+    reserved,
+  };
 }
 module.exports = {
-  availableFloat,
+  mainMoney,
   dateAt,
   addisIso,
   start,

@@ -1,6 +1,7 @@
 const { rights } = require("./inventory");
 const { remaining } = require("./collections");
 const daily=require("./daily")
+const { mainMoney } = require("./business");
 const custody=require("./custody")
 const auditBoard=require("./audit")
 const defs = {
@@ -769,7 +770,9 @@ function apply({
         const pendingOut = (o.transfers || [])
           .filter((r) => r.version === 2 && r.status === "Pending" && (r.from || "Butcher") === from)
           .reduce((sum, r) => sum + r.amount, 0);
-        const available = balance(from === "Main" ? 1010 : 1020) - pendingOut;
+        const available = from === "Main"
+          ? mainMoney(s, d)?.available ?? (balance(1010) - pendingOut)
+          : balance(1020) - pendingOut;
         check(
           n <= available,
           "Available " + from + " drawer cash is ETB " + (Math.max(0, available) / 100).toFixed(2),
@@ -801,8 +804,9 @@ function apply({
           break;
         }
         check(r.status === "Pending", "Transfer is no longer pending");
-        check(balance(source) >= r.amount, "Insufficient " + sender + " drawer cash");
-        const j = move(source, dest, r.amount, sender + " → " + recipient + " transfer #" + r.id + " accepted");
+        const funds = reverse ? mainMoney(s, d) : null;
+        check((funds?.drawer ?? balance(source)) >= r.amount, "Insufficient " + sender + " drawer cash");
+        const j = post(sender + " → " + recipient + " transfer #" + r.id + " accepted", [[source,-r.amount],[dest,r.amount]]);
         Object.assign(r, {
           status: "Accepted",
           decidedBy: user,
@@ -1460,6 +1464,7 @@ function view(s, u, access) {
   if (!admin && !Object.keys(defs).some((a) => access.actions.includes(a))) return;
   const today=require("./business").dateAt(Date.now(),s.dailyConfig?.cutoff),hidden=new Set(o.days.filter(d=>daily.complete(d)).map(d=>d.date));
   for(const a of o.archives||[])if(a.status==="Audited")hidden.add(a.date)
+  const funds = audit || main ? mainMoney(s, today) : null;
   const auditorLike = role === "Auditor" || (customRole && access.actions.includes("dailyAudit"));
   const visible=d=>!auditorLike||d===today||!hidden.has(d)
   const g = rights(u,s),
@@ -1494,7 +1499,9 @@ function view(s, u, access) {
     differences:o.differences.filter(x=>audit||role===x.counter+" cashier"),
     ...(audit?{custody:o.days.filter(a=>admin||a.owner===u.user).map(a=>({date:a.date,owner:a.owner,held:custody.held(a),transit:a.status==="Submitted"?a.hold:0,disputed:o.handovers.find(h=>h.id===a.handover)?.status==="Disputed"})),auditors:admin?s.users.filter(x=>x.active&&(x.roles||[x.role]).includes("Auditor")).map(x=>x.user):[]}:{}),
     workingCash: audit || main ? o.workingCash : undefined,
-    availableFloat: audit || main ? require("./business").availableFloat(s) : undefined,
+    availableFloat: funds?.working,
+    mainDrawer: funds?.available,
+    mainBeforeReservations: funds?.drawer,
     historical: audit
       ? [...new Set([...s.closed, ...s.sales.map((x) => x.date)])]
           .filter((date) => visible(date)&&!o.days.some((a) => a.date === date))

@@ -5737,6 +5737,7 @@ function create(file) {
       try{
         const s=load(),now=Date.now();
         if(s.dailyConfig?.[terminal]===id){
+          const beforeDrawer = terminal === "Main" && rows ? business.mainMoney(s,date)?.available : null;
           const feed=(s.transferFeed??={})[date]??={};
           const old=feed[terminal]?.id===id?feed[terminal]:{id,rows:[],posted:feed[terminal]?.posted||0};
           const other=feed[terminal==="Main"?"Butcher":"Main"];
@@ -5752,7 +5753,8 @@ function create(file) {
             post(s,"PayProof",date,"Daily transfers · "+terminal,[[terminal==="Main"?1010:1020,-delta],[1050,delta]]);
             feed[terminal].posted=total-reserved;
           }
-          if(delta&&rows)s.version++;
+          // A zero-bank refresh can release newly confirmed cash to the cashier.
+          if(rows && (delta || (beforeDrawer != null && beforeDrawer !== business.mainMoney(s,date)?.available))) s.version++;
           save(s);
         }
         db.exec("COMMIT")
