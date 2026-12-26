@@ -1,5 +1,6 @@
 require("../desktop/runtime/legacy-compat");
 const vipPricing=require("../desktop/ui/vip");
+const deliveryPricing=require("../desktop/ui/delivery-price");
 const collections=require("./collections");
 const menu = require("./menu");
 const productsV2 = require("./product-rules");
@@ -1684,6 +1685,7 @@ function create(file) {
             existing.active = c.active !== false;
             existing.markup = markup;
             existing.commission = commission;
+            deliveryPricing.configureFixed(s, existing, c.fixedPrices);
             detail = existing.name;
           } else {
             check(
@@ -1697,7 +1699,9 @@ function create(file) {
               active: true,
               markup,
               commission,
+              fixedPrices: {},
             });
+            deliveryPricing.configureFixed(s, app, c.fixedPrices);
             detail = app.name;
           }
           break;
@@ -4344,7 +4348,8 @@ function create(file) {
             const basePrice = quoted ? quoted.price : p.price;
             const vipFixed = vip ? (saleRates.fixedPrices?.[pid] ?? saleRates.fixedPrices?.[String(pid)]) : undefined;
             const vipRate = vip && vipFixed == null ? vipPricing.rate(saleRates,terminal,pid) : null;
-            const unitPrice = vip?vipPricing.price(saleRates,terminal,pid,basePrice):simple&&deliveryApp?Math.round(basePrice*(100+(deliveryApp.markup||0))/100):basePrice;
+            const deliveryFixed = deliveryApp ? (deliveryApp.fixedPrices?.[pid] ?? deliveryApp.fixedPrices?.[String(pid)]) : undefined;
+            const unitPrice = vip?vipPricing.price(saleRates,terminal,pid,basePrice):deliveryApp?deliveryPricing.price(deliveryApp,pid,basePrice):basePrice;
             check(!p.age||Number(c.ageConfirmed?.[pid])===p.age,"Confirm minimum age before sale");
             let used = p.recipe.map(([item, q]) => {
               const scaled = Math.round(q * n);
@@ -4381,6 +4386,7 @@ function create(file) {
               name: p.name,
               price: unitPrice,
               ...(vip?{basePrice,vipRate,vipFixed}:{}),
+              ...(deliveryApp?{basePrice,deliveryFixed:deliveryFixed??null,deliveryMarkup:deliveryFixed==null?(deliveryApp.markup||0):null}:{}),
               catalogPrice: current.price,
               buyingValue:simple?Math.round((require("./staff-prices").price(s,current)??0)*n):undefined,
               n,
