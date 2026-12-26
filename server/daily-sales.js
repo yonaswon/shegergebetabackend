@@ -767,6 +767,24 @@ function project(s, u, out, report, receipts, balance) {
       ),
     }));
   }
+  if (waiter && !report) {
+    // Resolve the link on the server. Never match on a display name or a missing ID.
+    const owner = result.waiters[0]?.id;
+    result.ownSales = owner == null ? [] : s.sales
+      .filter((x) => x.waiter === owner && x.state !== "Cancelled")
+      .map((x) => ({
+        id: x.id, code: x.code, date: x.date, time: x.time, actor: x.actor,
+        name: x.name, terminal: x.terminal, table: x.table, invoice: x.invoice,
+        dailyVersion: x.dailyVersion, state: x.state, mode: x.mode,
+        deliveryApp: x.deliveryApp, deliveryAppId: x.deliveryAppId,
+        deliveryDue: x.deliveryDue, deliverySettled: x.deliverySettled,
+        employee: x.mealInfo?.name, employeeId: x.employee,
+        total: x.total, covered: x.covered, discount: x.discount, due: x.due,
+        tax: x.tax, cash: x.cash, bank: x.bank, refundedAmount: x.refundedAmount,
+        lines: x.lines.map(({ product, categoryId, category, name, n, price, amount, covered }) =>
+          ({ product, categoryId, category, name, n, price, amount, covered })),
+      }));
+  }
   if (!cashier && !report) return result;
   result.scheduled = business.scheduled(s);
   if (out.meals && !s.opsReplica)
@@ -778,6 +796,7 @@ function project(s, u, out, report, receipts, balance) {
     result.sales = rows.map((x) => ({
       id: x.id,
       code: x.code || null,
+      dailyVersion: x.dailyVersion,
       net: x.deliveryAppId
         ? (x.deliverySettled || 0) - (x.refundedAmount || 0)
         : x.due - (x.refundedAmount || 0),
