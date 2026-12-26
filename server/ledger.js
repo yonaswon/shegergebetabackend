@@ -4342,8 +4342,9 @@ function create(file) {
               "Check offline price snapshot",
             );
             const basePrice = quoted ? quoted.price : p.price;
-            const vipRate=vip?vipPricing.rate(saleRates,terminal,pid):0;
-            const unitPrice = vip?vipPricing.unit(basePrice,vipRate):simple&&deliveryApp?Math.round(basePrice*(100+(deliveryApp.markup||0))/100):basePrice;
+            const vipFixed = vip ? (saleRates.fixedPrices?.[pid] ?? saleRates.fixedPrices?.[String(pid)]) : undefined;
+            const vipRate = vip && vipFixed == null ? vipPricing.rate(saleRates,terminal,pid) : null;
+            const unitPrice = vip?vipPricing.price(saleRates,terminal,pid,basePrice):simple&&deliveryApp?Math.round(basePrice*(100+(deliveryApp.markup||0))/100):basePrice;
             check(!p.age||Number(c.ageConfirmed?.[pid])===p.age,"Confirm minimum age before sale");
             let used = p.recipe.map(([item, q]) => {
               const scaled = Math.round(q * n);
@@ -4359,12 +4360,12 @@ function create(file) {
             });
             const amount = Math.round((unitPrice * Math.round(n * 1000)) / 1000);
             if (!meal) check(!p.allowanceOnly, "Employee allowance required for this product");
-            const currentRate=vip?vipPricing.rate(activeRates,terminal,pid):0;
-            const normalNow=vip?vipPricing.unit(current.price,currentRate):current.price;
+            const normalNow=vip?vipPricing.price(activeRates,terminal,pid,current.price):current.price;
             priceVariance += amount - Math.round(normalNow*Math.round(n*1000)/1000);
-            if(vip&&vipRate!==currentRate){
-              const change=Math.round(vipPricing.unit(basePrice,currentRate)*Math.round(n*1000)/1000)-amount;
-              vipChanges.push(p.name+" "+vipRate/100+"% → "+currentRate/100+"% · ETB "+(change/100).toFixed(2));
+            if (vip && saleRates.version !== activeRates.version) {
+              const updated = vipPricing.price(activeRates,terminal,pid,basePrice);
+              if (updated !== unitPrice)
+                vipChanges.push(p.name+" ETB "+(unitPrice/100).toFixed(2)+" to "+(updated/100).toFixed(2));
             }
             const note = String(c.notes?.[pid] || "")
               .trim()
@@ -4379,7 +4380,7 @@ function create(file) {
               note,
               name: p.name,
               price: unitPrice,
-              ...(vip?{basePrice,vipRate}:{}),
+              ...(vip?{basePrice,vipRate,vipFixed}:{}),
               catalogPrice: current.price,
               buyingValue:simple?Math.round((require("./staff-prices").price(s,current)??0)*n):undefined,
               n,
