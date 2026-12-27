@@ -40,7 +40,7 @@ const LEGACY_ACTION_KEYS = [
   "approveOrder", "receiveOrder", "cancelOrder", "depreciate", "supplierReturn",
   "customer", "supplier", "stock", "materialUpdate", "pack", "unitCatalog",
   "materialPrice", "deliveryApp", "deliverySettle", "waste", "count", "transfer",
-  "request", "product", "category", "mergeCategory", "receiptSettings", "person",
+  "request", "approveRequest", "product", "category", "mergeCategory", "receiptSettings", "person",
   "station", "wastageApprove",
   "staffFoodProduct", "staffFoodProgram", "staffFoodLimit", "staffFoodServe", "staffFoodReprint",
   "employeeDoc", "punch", "attendanceShift", "attendanceGroup", "attendanceAssign",
@@ -252,6 +252,7 @@ add("inventory.materials.price.edit", "Edit material buying price", "inventory",
 add("inventory.materials.cost.view", "View material unit costs", "inventory", { kind: "view", data: true });
 add("inventory.materials.value.view", "View inventory values", "inventory", { kind: "view", data: true });
 add("inventory.request.create", "Create stock request", "inventory", { actions: ["request"] });
+add("inventory.request.approve", "Approve stock requests", "inventory", { actions: ["approveRequest"], description: "Approve, adjust or reject station stock requests and move stock from the source store." });
 add("inventory.transfer.create", "Transfer stock", "inventory", { actions: ["transfer"] });
 add("inventory.count.adjust", "Adjust stock count", "inventory", { actions: ["count"] });
 add("inventory.waste.record", "Record waste", "inventory", { actions: ["waste"] });
@@ -415,6 +416,20 @@ for (const def of list) {
 
 const BUILTIN_EXTRA_PERMISSIONS = {
   Admin: ["*"],
+  Bar: [
+    "inventory.transfer.create",
+  ],
+  Chef: [
+    "inventory.request.view",
+    "inventory.request.create",
+    "inventory.transfer.create",
+  ],
+  Stock: [
+    "inventory.request.approve",
+  ],
+  "F&B": [
+    "inventory.request.approve",
+  ],
   "Staff Kitchen": [
     "staff_food.view",
     "inventory.view",

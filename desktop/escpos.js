@@ -266,6 +266,8 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
   const due = Math.max(0, (sale.due || 0) - (sale.refundedAmount || 0));
 
   copyMark();
+  if (sale.tender === "delivery" || sale.deliveryAppId)
+    align("Delivery", "center", { bold: true, doubleHeight: true });
   head(t.title);
   divider();
   if (t.voucher) {
@@ -277,7 +279,9 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
   const meta = [];
   if (t.showDate) meta.push(["Date", receiptSplit.formatSaleDateTime(sale) || sale.date]);
   if (sale.actor) meta.push(["User", sale.actor]);
-  if (t.showWaiter && sale.name&&!sale.mealInfo) meta.push([sale.tender === "delivery" ? "Delivery" : "Waiter", sale.deliveryApp || sale.name]);
+  const recipient = receiptSplit.waiterName(sale);
+  if (t.showWaiter && sale.tender === "delivery") meta.push(["Delivery", sale.deliveryApp || sale.name]);
+  else if ((sale.mealInfo || t.showWaiter) && recipient) meta.push(["Waiter", recipient]);
   if (t.showTerminal) meta.push(["Counter", receiptSplit.terminalLabel(sale.terminal)]);
   if (t.showInvoice && sale.invoice) meta.push(["Document", sale.invoice]);
   if (t.showCustomer && sale.customerName) meta.push(["Customer", sale.customerName]);
@@ -361,6 +365,8 @@ function layoutPickup(sale, rawTemplate, opts = {}) {
   const code = String(sale.code ?? "").padStart(t.codeDigits, "0");
   if (opts.copy && t.showCopyMark)
     align("*** " + t.copyLabel + " ***", "center", { bold: true, doubleHeight: true });
+  if (sale.tender === "delivery" || sale.deliveryAppId)
+    align("Delivery", "center", { bold: true, doubleHeight: true });
   align(t.header, "center", { bold: true, doubleHeight: true });
   align(t.pickup.title, "center", { bold: true });
   divider();
@@ -368,7 +374,8 @@ function layoutPickup(sale, rawTemplate, opts = {}) {
   const meta = [];
   if (t.showDate) meta.push("Date: " + (receiptSplit.formatSaleDateTime(sale) || sale.date));
   if (t.showTerminal) meta.push("Counter: " + sale.terminal);
-  if (!sale.mealInfo && t.showWaiter && sale.name) meta.push("Waiter: " + sale.name);
+  const recipient = receiptSplit.waiterName(sale);
+  if ((sale.mealInfo || t.showWaiter) && recipient) meta.push("Waiter: " + recipient);
   if (t.showCustomer && sale.customerName) meta.push("Customer: " + sale.customerName);
   if (t.showTable && sale.table) meta.push((sale.service || "Service") + ": " + sale.table);
   for (const item of meta) add(item);
@@ -514,11 +521,42 @@ function buildStaffFood(line, opts = {}) {
     paper: String(opts.paper) === "58" ? "58" : "80",
   });
   const width = geometry.columns;
-  const text = sanitize(String(line || "").trim()).slice(0, width);
-  const bytes = encodeLines([{ text, bold: true }], opts.cut !== false, 1, geometry);
+  const rows = wrap(line, width).map(text => ({text,bold:true}));
+  const bytes = encodeLines(rows, opts.cut !== false, 1, geometry);
   return { bytes, paper: geometry.paper, width, geometry };
 }
+// Only accept packed monochrome pixels. The bridge owns all ESC/POS commands.
+function encodeRasterPages(pages) {
+  if (!Array.isArray(pages) || !pages.length || pages.length > 100) throw Error("Invalid receipt page count");
+  let total = 0;
+  const output = [];
+  for (const page of pages) {
+    const width = page?.width;
+    if (!Number.isInteger(width) || width < 64 || width > 1720 || width % 8 ||
+        !Array.isArray(page.strips) || !page.strips.length || page.strips.length > 120)
+      throw Error("Invalid receipt geometry");
+    const stride = width / 8;
+    output.push(Buffer.from([...INIT,...ALIGN.left,...leftMargin(0)]));
+    for (const strip of page.strips) {
+      const h = strip?.height;
+      if (!Number.isInteger(h) || h < 1 || h > 1024 || typeof strip.data !== "string" ||
+          strip.data.length !== Math.ceil(stride*h/3)*4 || (total += stride*h) > 7000000)
+        throw Error("Invalid receipt bitmap size");
+      const bits = Buffer.from(strip.data,"base64");
+      if (bits.length !== stride*h) throw Error("Incomplete receipt bitmap");
+      // Small bands also work on devices with limited receive buffers.
+      for (let y=0; y<h; y+=128) {
+        const n=Math.min(128,h-y);
+        output.push(Buffer.from([0x1d,0x76,0x30,0,stride&255,stride>>8,n,0]),
+          bits.subarray(y*stride,(y+n)*stride));
+      }
+    }
+    if (page.cut) output.push(Buffer.from([0x1d,0x56,0x42,0]));
+  }
+  return Buffer.concat(output);
+}
 module.exports = {
+  encodeRasterPages,
   build,
   buildTest,
   buildStaffFood,

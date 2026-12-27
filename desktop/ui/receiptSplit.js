@@ -17,6 +17,15 @@
   ];
   const lineAmount = (l) =>
     l.amount ?? Math.round((l.price || 0) * (l.n || 0));
+  // Employee checkout stores the recipient in mealInfo rather than choosing
+  // a second person from the waiter picker. Older receipts keep a prefixed name.
+  function waiterName(sale) {
+    if (sale.deliveryAppId || sale.tender === "delivery") return "";
+    const name = String(sale.name || "").trim();
+    if (!sale.mealInfo && !sale.employee) return name;
+    return String(sale.mealInfo?.name || "").trim() ||
+      name.replace(/^employee meal\s*[\u00b7:-]\s*/i, "");
+  }
   function terminalLabel(terminal) {
     if (terminal === "Main") return "Restaurant";
     if (terminal === "Butcher") return "Butcher";
@@ -134,6 +143,9 @@
             ? Number(special.paid || 0) - (allocated.specialPaid || 0)
             : Math.round(Number(special.paid || 0) * share),
         };
+        // A pending request has no booked discount yet. Print the amount
+        // actually paid, including zero for a fully discounted order.
+        if (special.status === "Pending") result.due = result.special.paid;
         allocated.specialAmount =
           (allocated.specialAmount || 0) + (result.special.amount || 0);
         allocated.specialPaid =
@@ -144,6 +156,7 @@
   }
   return {
     splitSale,
+    waiterName,
     INTERNAL_NOTE,
     INTERNAL_LINES,
     ETHIOPIC_BITMAPS,

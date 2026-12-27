@@ -1,5 +1,5 @@
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { spawnSync, execFile } = require("node:child_process");
 const escpos = require("./escpos");
 
 function helperPath() {
@@ -40,7 +40,33 @@ function printBytes(printer, bytes) {
   );
   return { ...info, bytes: bytes.length };
 }
+// Raster printing is the Windows POS hot path. A slow or disconnected
+// spooler must never block the bridge's event loop or other local saves.
+function printRaster(printer, bytes, pickupPrinted) {
+  return new Promise((resolve, reject) => {
+    const child = execFile(helperPath(), ["print", String(printer || "")],
+      { encoding: "utf8", timeout: 30000, windowsHide: true, maxBuffer: 10000000 },
+      (error, stdout, stderr) => {
+        if (error) {
+          const message = error.killed ? "Print status unknown. Check the printer before reprinting."
+            : String(stderr || stdout || error.message).trim().slice(0, 400);
+          return reject(Error(message));
+        }
+        try {
+          resolve({ ...JSON.parse(stdout), bytes: bytes.length, pickupPrinted });
+        } catch {
+          reject(Error("Printer returned an invalid response. Check the paper before reprinting."));
+        }
+      });
+    child.stdin.on("error", reject);
+    child.stdin.end(bytes.toString("base64"));
+  });
+}
 function printReceipt(body) {
+  if (body?.pages) {
+    const bytes = escpos.encodeRasterPages(body.pages);
+    return printRaster(body.printer, bytes, !!body.options?.pickup);
+  }
   if (!body || !body.sale) throw Error("No receipt to print");
   const template = body.template || {};
   const normalized = escpos.normalizeTemplate(template);

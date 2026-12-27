@@ -2,6 +2,19 @@
 // role-safe checklist used by the calendar and the day workspace.
 const delivery = require("./delivery");
 const pt = require("./pt");
+const { saleDate } = require("./business");
+
+// Wallet receipts satisfy the checklist without entering legacy custody again.
+function checksFor(s, day) {
+  const checks = {...day?.checks};
+  if (!day?.automaticSales) return checks;
+  for (const r of s.ops.cashCollections || []) {
+    if (r.businessDay !== day.date) continue;
+    const key = r.terminal + " cash";
+    checks[key] = {user:r.actor, time:r.time, amount:(checks[key]?.amount || 0) + r.amount};
+  }
+  return checks;
+}
 
 const sum = (rows, key) => rows.reduce((n, x) => n + (typeof key === "function" ? key(x) : x[key] || 0), 0);
 
@@ -23,7 +36,7 @@ function deliveryReady(s, day) {
 
 function requiredChecks(s, day) {
   const keys = ["Sales", "Main cash", "Butcher cash", "Waiters", "Bank"];
-  const meal = s.sales.some((x) => x.date === day.date && x.mealInfo && x.state !== "Cancelled");
+  const meal = s.sales.some((x) => saleDate(s.dailyConfig,x) === day.date && x.mealInfo && x.state !== "Cancelled");
   if (meal) keys.push("Employee allowances");
   if (delivery.dayRows(s, day.date).length) keys.push("Delivery apps");
   if (pt.hasActivity(s, day.date)) keys.push("PT costs");
@@ -31,8 +44,9 @@ function requiredChecks(s, day) {
 }
 
 function submitReady(s, day) {
+  const checks = checksFor(s,day);
   return (
-    requiredChecks(s, day).every((k) => !!day.checks?.[k]) &&
+    requiredChecks(s, day).every((k) => !!checks[k]) &&
     deliveryReady(s, day)
   );
 }
@@ -48,7 +62,7 @@ function summary(s, date, today) {
   const o = s.ops || { days: [], archives: [] };
   const record = (o.days || []).find((x) => x.date === date);
   const archive = (o.archives || []).find((x) => x.date === date);
-  const sales = (s.sales || []).filter((x) => x.date === date && x.state !== "Cancelled");
+  const sales = (s.sales || []).filter((x) => saleDate(s.dailyConfig,x) === date && x.state !== "Cancelled");
   const meal = sales.some((x) => x.mealInfo);
   const ptHas = pt.hasActivity(s, date);
   const ptCosts = ((s.pt?.costs) || []).filter((x) => x.date === date);
@@ -91,7 +105,7 @@ function summary(s, date, today) {
     };
   }
 
-  const checks = rec?.checks || {};
+  const checks = checksFor(s,rec);
   const closed =
     !!rec && (legacy ? ["Submitted", "Audited"].includes(rec.status) || rec.cashierClosed || rec.checks?.Main : ["Closed", "Review", "Submitted", "Audited"].includes(rec.status));
   const reviewable = !!rec && (rec.status === "Closed" || rec.status === "Review" || (legacy && rec.status !== "Audited" && rec.status !== "Submitted"));
@@ -323,7 +337,7 @@ function days(s, today) {
   const dates = new Set([
     ...(o.days || []).map((x) => x.date),
     ...(o.archives || []).map((x) => x.date),
-    ...(s.sales || []).map((x) => x.date),
+    ...(s.sales || []).map((x) => saleDate(s.dailyConfig,x)),
     ...(s.closed || []),
     ...((s.pt?.costs || []).map((x) => x.date)),
     ...((s.pt?.deposits || []).map((x) => x.date)),

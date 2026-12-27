@@ -133,6 +133,22 @@ function notify(o, who, text, date, key) {
     time: new Date().toISOString(),
   });
 }
+function receiptPhoto(src, required, check) {
+    if (!src && !required) return null;
+    check(
+      typeof src === "string" &&
+        src.length < 1500000 &&
+        /^data:image\/(jpeg|png);base64,[a-zA-Z0-9+/]+=*$/.test(src),
+      "Select a JPEG or PNG photograph",
+    );
+    const bytes = Buffer.from(src.split(",")[1], "base64");
+    check(
+      bytes.length > 100 &&
+        (bytes.readUInt16BE() === 65496 || bytes.readUInt32BE() === 2303741511),
+      "Invalid image",
+    );
+    return src;
+}
 function guard(s, c, d, today, u) {
   const o = s.opsReplica || s.ops,
     day = o.days.find((x) => x.date === d);
@@ -157,16 +173,21 @@ function guard(s, c, d, today, u) {
   if (!o.days.length) return;
   if (["post", "reject", "reverse"].includes(c.action)) {
     const j = s.journals.find((j) => j.id === +c.id);
-    if (j && o.days.some((a) => a.date === j.date && a.status !== "Open"))
+    const reviewToday = u.role === "Admin" && c.reviewToday === true &&
+      ["post", "reject"].includes(c.action) && j?.manual && j.state === "Draft" &&
+      j.date < d && d === today;
+    if (!reviewToday && j && o.days.some((a) => a.date === j.date && a.status !== "Open"))
       throw Error("Original journal day closed");
   }
-  if (
-    c.action === "closePeriod" &&
-    o.days.some(
-      (a) => a.date >= c.start && a.date <= c.end && !daily.complete(a),
-    )
-  )
-    throw Error("Complete daily audits before closing the period");
+  if (c.action === "closePeriod") {
+    const counters=s.dailyConfig ? require("./cashier-audit").positions(s,today) : [];
+    for (const a of o.days.filter(a=>a.date>=c.start && a.date<=c.end)) {
+      const complete = a.automaticSales && !a.handover && a.status!=="Audited"
+        ? a.date<today && !require("./station-audit").calendar(s,a,counters,a.auditStores || require("./inventory").locationsOf(s)).pending
+        : daily.complete(a);
+      if (!complete) throw Error("Complete daily audits before closing the period");
+    }
+  }
   if (["replace", "replenish"].includes(c.action))
     throw Error("Use waiter shift replenishment");
   if (c.action === "tip" && !["Admin", "Main cashier"].includes(u.role))
@@ -870,6 +891,7 @@ function apply({
         break;
       }
       case "close": {
+        check(!o.auditLosses?.some(x=>x.businessDay===d && require("./station-audit").unresolved(x)),"Resolve audit shortages before closing");
         check(!s.sales.some(x=>x.date===d&&x.special?.status==="Pending"),"Admin must review pending special discounts before closing");
         check(!s.returns.some(r=>r.date===d&&r.state==="Received"&&s.sales.some(x=>x.id===r.sale&&x.mealInfo)),"Complete employee meal refunds before closing");
         check(
@@ -941,22 +963,7 @@ function apply({
   }
 
   check(day.status !== "Submitted" || op === "confirm" || stockOp, "Handover pending");
-  const picture = (src, required = false) => {
-    if (!src && !required) return null;
-    check(
-      typeof src === "string" &&
-        src.length < 1500000 &&
-        /^data:image\/(jpeg|png);base64,[a-zA-Z0-9+/]+=*$/.test(src),
-      "Select a JPEG or PNG photograph",
-    );
-    const bytes = Buffer.from(src.split(",")[1], "base64");
-    check(
-      bytes.length > 100 &&
-        (bytes.readUInt16BE() === 65496 || bytes.readUInt32BE() === 2303741511),
-      "Invalid image",
-    );
-    return src;
-  };
+  const picture = (src, required = false) => receiptPhoto(src,required,check);
   const reviewable = ["Closed", "Review"].includes(day.status)||stockOp&&!!day.closed;
   if (op === "waste" || op === "count") {
     const store = reportStore;
@@ -1311,6 +1318,9 @@ function apply({
           !o.shifts.some((t) => t.date === d && t.unverified),
           "Verify automatic waiter returns before accepting cash",
         );
+        check(!day.automaticSales || !s.dailyConfig || !s.sales.some(x=>x.terminal===key.split(" ")[0] &&
+          x.state!=="Cancelled" && require("./business").saleDate(s.dailyConfig,x)===d),"Accept sales cash in Cashiers");
+        check(!(o.cashCollections || []).some(r=>r.businessDay===d && r.terminal===key.split(" ")[0]),"Cash already accepted in Cashiers");
         if(day.automaticSales){
           check(amount<=Math.max(0,balance(account)),"Amount exceeds available drawer cash");
           day.reserved.find(([a])=>a===account)[1]=amount;
@@ -1354,8 +1364,9 @@ function apply({
     return key;
   }
   if (op === "submit") {
+    check(!o.auditLosses?.some(x=>x.businessDay===d && require("./station-audit").unresolved(x)),"Resolve audit shortages before closing");
     const invoices = s.sales.filter(
-      (x) => x.date === d && x.state !== "Cancelled",
+      (x) => require("./business").saleDate(s.dailyConfig,x) === d && x.state !== "Cancelled",
     );
     check(
       invoices.every((x) => x.special?.status!=="Pending"&&(x.tender==="delivery"||x.state !== "Pending" && (x.dailyVersion===1||x.cash + x.bank === x.due))),
@@ -1493,8 +1504,8 @@ function view(s, u, access) {
     auditDays: audit || (main && role !== "Main cashier") ? auditBoard.days(s, today) : undefined,
     funding:audit||main?o.funding||[]:undefined,
     invoiceCatalog:audit?s.products.map(({id,name})=>({id,name})):undefined,
-    invoiceDays:audit?Object.fromEntries([...new Set([today,...o.days.map(a=>a.date),...s.sales.map(x=>x.date)])].filter(visible).map(d=>[d,daily.project(s,d)])):undefined,
-    deliveryDays:audit?Object.fromEntries([...new Set([today,...o.days.map(a=>a.date),...s.sales.map(x=>x.date)])].filter(visible).map(d=>[d,require("./delivery").dayRows(s,d)])):undefined,
+    invoiceDays:audit?Object.fromEntries([...new Set([today,...o.days.map(a=>a.date),...s.sales.map(x=>require("./business").saleDate(s.dailyConfig,x))])].filter(visible).map(d=>[d,daily.project(s,d)])):undefined,
+    deliveryDays:audit?Object.fromEntries([...new Set([today,...o.days.map(a=>a.date),...s.sales.map(x=>require("./business").saleDate(s.dailyConfig,x))])].filter(visible).map(d=>[d,require("./delivery").dayRows(s,d)])):undefined,
     settings: audit || main ? o.settings : undefined,
     differences:o.differences.filter(x=>audit||role===x.counter+" cashier"),
     ...(audit?{custody:o.days.filter(a=>admin||a.owner===u.user).map(a=>({date:a.date,owner:a.owner,held:custody.held(a),transit:a.status==="Submitted"?a.hold:0,disputed:o.handovers.find(h=>h.id===a.handover)?.status==="Disputed"})),auditors:admin?s.users.filter(x=>x.active&&(x.roles||[x.role]).includes("Auditor")).map(x=>x.user):[]}:{}),
@@ -1574,6 +1585,7 @@ function view(s, u, access) {
                 })),
             ),
           vouchers: s.sales
+            .map(x=>({...x,date:require("./business").saleDate(s.dailyConfig,x)}))
             .filter((x) => visible(x.date)&&(audit||(x.terminal+" cashier"===role&&(x.date===today||x.state==="Pending"||o.days.some(a=>a.date===x.date&&a.status==="Open")))))
             .map(
               ({
@@ -1646,4 +1658,4 @@ function view(s, u, access) {
       : {}),
   };
 }
-module.exports = { init, guard, apply, view, active, extensions, defs, notify };
+module.exports = { receiptPhoto, init, guard, apply, view, active, extensions, defs, notify };

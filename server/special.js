@@ -3,8 +3,8 @@ function review({ s, c, d, user, check, find, journal, notify, add }) {
   const x = find(s.sales, c.id),
     r = x.special;
   check(
-    x.date === d && r?.status === "Pending" && x.state === "Settled",
-    "Request already resolved or incorrect day",
+    x.date <= d && r?.status === "Pending" && x.state === "Settled",
+    "This request is no longer pending on a settled receipt",
   );
   check(["Approved", "Rejected"].includes(c.decision), "Choose a decision");
   const reason = String(c.reason || "")
@@ -14,6 +14,7 @@ function review({ s, c, d, user, check, find, journal, notify, add }) {
   Object.assign(r, {
     status: c.decision,
     reviewedBy: user,
+    reviewDate: d,
     reviewedAt: new Date().toISOString(),
     response: reason,
   });
@@ -29,6 +30,7 @@ function review({ s, c, d, user, check, find, journal, notify, add }) {
       [2010, -tax],
     ]);
     r.journal = j.id;
+    if (x.date < d) x.managedDate = d;
     x.state="Pending";
     x.due += extra;
     x.tax += tax;

@@ -13,6 +13,14 @@ function rights(user, state = null) {
       cost: true,
       value: true,
     };
+  // The Butcher casher only ever works in Butcher inventory, even if the
+  // account also carries other roles or extra location grants.
+  const finish = (r) => {
+    if (user.role === "Butcher cashier") {
+      for (const loc of locs) if (loc !== "Butcher") r[loc] = "none";
+    }
+    return r;
+  };
   const base = { ...none(state), ...user.inventory };
   if (state?.rolePermissions?.[user.role]) {
     const keys = state.rolePermissions[user.role];
@@ -30,7 +38,7 @@ function rights(user, state = null) {
     if (anyLocation && !explicit) {
       base.cost = keys.includes("inventory.materials.cost.view");
       base.value = keys.includes("inventory.materials.value.view");
-      return { ...base, ...fromRole };
+      return finish({ ...base, ...fromRole });
     }
     if (anyLocation) {
       for (const loc of locs) {
@@ -38,7 +46,7 @@ function rights(user, state = null) {
       }
     }
   }
-  return base;
+  return finish(base);
 }
 function migrate(s, accessOf) {
   if (s.inventoryVersion) return;
@@ -147,18 +155,39 @@ function menu(s, visible, role) {
       };
     });
 }
+function stockStatus(q, minimum) {
+  if (q <= 0) return "Out of stock";
+  return minimum != null && q <= minimum ? "Low" : "Available";
+}
 function query(s, u, day, params = {}) {
   const access = rights(u, s),
     stores = locationsOf(s).filter((l) => ["read", "write"].includes(access[l]));
+  const complete = stores.length === locationsOf(s).length;
+  const totals = new Map();
+  for (const line of s.stock) {
+    if (stores.includes(line.store))
+      totals.set(line.materialId, (totals.get(line.materialId) || 0) + line.q);
+  }
+  const stockLimits = {};
+  for (const m of s.materials || []) {
+    const total = complete ? m.stockLimits?.total ?? null : null;
+    const visible = Object.fromEntries(Object.entries(m.stockLimits?.stores || {})
+      .filter(([store]) => stores.includes(store)));
+    const q = totals.get(m.materialId);
+    const status = q == null ? null : stockStatus(q, total);
+    if (status || total !== null || Object.keys(visible).length)
+      stockLimits[m.materialId] = { total, stores: visible, status };
+  }
   const stock = s.stock
     .filter((i) => stores.includes(i.store))
     .map(({ cost, batches, ...i }) => {
-      const minimum = i.minimum ?? 5000;
+      const limits = stockLimits[i.materialId];
+      const minimum = limits?.stores[i.store] ?? i.minimum ?? null;
+      if (limits && minimum !== null) limits.stores[i.store] = minimum;
       return {
         ...i,
         minimum,
-        status:
-          i.q <= 0 ? "Out of stock" : i.q <= minimum ? "Low" : "Available",
+        status: stockStatus(i.q, minimum),
         ...(access.cost ? { cost, ...fifo.project(s, { ...i, cost }, true) } : {}),
         ...(access.value
           ? { value: i.batchValue ?? Math.round((i.q * cost) / 1000) }
@@ -250,6 +279,7 @@ function query(s, u, day, params = {}) {
   return {
     access,
     stores,
+    stockLimits,
     stock,
     today,
     menu: menu(s, visible, u.role),

@@ -39,6 +39,65 @@ async function fetchSiteInfo(rawUrl) {
     checkedAt: new Date().toISOString(),
   };
 }
+// Cashier replicas keep only the material definitions needed for special
+// conversions (special materials and the items they can convert to/from), plus
+// real stock identities for other locations so destination previews work.
+function replicaSpecialMaterials(r) {
+  const defs = r.materials || [];
+  const special = defs.filter((m) => m.special || (m.specialItems || []).length);
+  if (!special.length) return [];
+  const targets = new Set(
+    special.flatMap((m) => (m.specialItems || []).map((x) => x.materialId)),
+  );
+  return defs
+    .filter((m) => special.includes(m) || targets.has(m.materialId))
+    .map((m) => ({
+      materialId: m.materialId,
+      name: m.name,
+      unit: m.unit,
+      materialCategory: m.materialCategory ?? null,
+      special: m.special === true,
+      specialItems: (m.specialItems || []).map((x) => ({
+        materialId: x.materialId,
+        rate: x.rate || 1000,
+      })),
+      packs: (m.packs || []).map((p) => ({ ...p })),
+      defaultPack: m.defaultPack ?? null,
+      packTree: m.packTree ?? null,
+      allowDecimal: m.allowDecimal !== false,
+      aliases: [...(m.aliases || [])],
+    }));
+}
+
+function replicaStock(r, grants) {
+  const required = new Set(
+    (r.products || []).flatMap((p) => (p.recipe || []).map(([id]) => id)),
+  );
+  return (r.stock || [])
+    .filter((i) => required.has(i.id) || ["read", "write"].includes(grants[i.store]))
+    .map((i) => {
+      if (!["read", "write"].includes(grants[i.store]))
+        // Keep material identity and available quantity for recipes and
+        // destination previews, but hide cost layers for other inventories.
+        return {
+          id: i.id,
+          store: i.store,
+          name: i.name,
+          unit: i.unit,
+          materialId: i.materialId,
+          q: i.q,
+          cost: 0,
+          allowDecimal: i.allowDecimal !== false,
+          packs: i.packs || [],
+          aliases: i.aliases || [],
+          ...(i.special ? { special: true, specialItems: i.specialItems || [] } : {}),
+        };
+      return grants.cost || grants.value ? i : { ...i, cost: 0 };
+    });
+}
+
+const REPLICA_SCHEMA = 2;
+
 if (!process.env.SG_TEST_ROOT && !process.env.SG_DB && (!process.env.SG_PORT || process.env.SG_PORT === "4488")) {
   if(require("node:fs").existsSync("data/wifi-server.json")) require("./wifi")();
   else require("./usb-link")();
@@ -65,7 +124,17 @@ function officeReplicaFor(user, role) {
       model: r.gemini.model,
       agentModel: r.gemini.agentModel,
     };
+  if (role !== "Admin" && r.ops) {
+    r.ops.walletDeposits = (r.ops.walletDeposits || []).filter(x=>role==="Auditor" && x.actor===user);
+    if (role !== "Auditor") {
+      delete r.ops.stockAudits;
+      r.ops.auditLosses=(r.ops.auditLosses||[]).map(({businessDay,kind,location,amount,status})=>({businessDay,kind,location,amount,status}));
+    }
+    if (role !== "Auditor")
+      r.ops.cashCollections = (r.ops.cashCollections || []).map(({businessDay,terminal,amount})=>({businessDay,terminal,amount}));
+  }
   r.officeReplica = true;
+  r.replicaSchema = REPLICA_SCHEMA;
   r.syncedAt = new Date().toISOString();
   r.baseline = {
     cash: Object.fromEntries((r.people || []).map((p) => [p.id, p.cash])),
@@ -129,21 +198,19 @@ function replicaFor(user, role) {
     }),
   );
   r.products = r.products.filter(x => x.terminal === terminal || x.terminal==="Both");
+  r.specialMaterials = replicaSpecialMaterials(r);
   delete r.vipHistory; delete r.previousRecipes; delete r.materials; delete r.codeHistory; delete r.catalogWarnings;
+  r.replicaSchema = REPLICA_SCHEMA;
   r.units = r.units || [];
   r.packTrees = r.packTrees || [];
   r.deliveryApps = r.deliveryApps || [];
   r.batches = (r.batches || []).filter((b) => r.stock.some((i) => i.id === b.itemId));
-  const required=new Set(r.products.flatMap(p=>p.recipe.map(([id])=>id)));
-  r.stock=r.stock.filter(i=>required.has(i.id)||["read","write"].includes(grants[i.store])).map(i=>{
-    if(!["read","write"].includes(grants[i.store]))return {id:i.id,store:i.store,name:"Recipe ingredient",q:i.q,cost:0,unit:"unit"};
-    return grants.cost||grants.value?i:{...i,cost:0};
-  });
+  r.stock = replicaStock(r, grants);
   r.orders=[];
   r.sharedVisits=require("./collections").project({...r,sales:r.sales.filter(x=>x.terminal!==terminal)});
   r.cashEvents=[];r.openings=[];r.cashClosings=[];
   r.saleHighWater=r.sales.at(-1)?.id||0;
-  r.sales = r.sales.filter((x) => x.terminal === terminal && (x.date===today||x.state==="Pending"));
+  r.sales = r.sales.filter((x) => x.terminal === terminal && (require("./business").saleDate(r.dailyConfig,x)===today||x.state==="Pending"));
   r.tickets = [];
   r.returns = r.returns.filter((x) => r.sales.some((y) => y.id === x.sale));
   for (let k of [
@@ -283,8 +350,12 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       if(role!=="Admin")throw Error("Administrator required");
       return {employees:await require("./transfer-feed").employees(state.payproof)}
     }
-    if(!state.dailyConfig||!(role==="Admin"||role.endsWith("cashier")||accessKeys().includes("sales.daily.report")))throw Error("Permission denied");
+    if(!state.dailyConfig||!(role==="Admin"||role==="Auditor"||role.endsWith("cashier")||accessKeys().includes("sales.daily.report")))throw Error("Permission denied");
     const feed=require("./transfer-feed");
+    if ((role==="Auditor" || role==="Admin") && c.businessDay && c.businessDay < today &&
+        /^\d{4}-\d{2}-\d{2}$/.test(c.businessDay) && c.businessDay >= state.dailyConfig.since &&
+        state.sales.some(x=>require("./business").saleDate(state.dailyConfig,x)===c.businessDay))
+      feed.refresh(store,state,c.businessDay).catch(()=>{});
     const missed=Object.keys(state.transferFeed||{}).find(d=>d<today&&Object.values(state.transferFeed[d]).some(x=>x.failed&&Date.now()-x.checked>60000));
     if(missed)feed.refresh(store,state,missed).catch(()=>{});
     const yesterday=require("./business").dateAt(Date.now()-86400000,state.dailyConfig.cutoff);
@@ -365,6 +436,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
     if (!u.role.endsWith("cashier")) {
       if (
         ["fetchProof", "extractReceipt"].includes(c.action) ||
+        (c.action === "dailySales" && ["acceptCounter","depositWallet","reviewDeposit","approveStation","recordLoss","decideLoss","closeCounter"].includes(c.op)) ||
         (c.action === "operations" && c.op === "invoiceUpload") ||
         (c.action === "collect" && c.grouped) ||
         (c.action === "settle" && c.proof)
@@ -484,22 +556,20 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       }),
     );
     r.products = r.products.filter(x => x.terminal === terminal || x.terminal==="Both");
+    r.specialMaterials = replicaSpecialMaterials(r);
     delete r.vipHistory; delete r.previousRecipes; delete r.materials; delete r.codeHistory; delete r.catalogWarnings;
+    r.replicaSchema = REPLICA_SCHEMA;
     r.units = r.units || [];
     r.packTrees = r.packTrees || [];
     r.deliveryApps = r.deliveryApps || [];
     r.batches = (r.batches || []).filter((b) => r.stock.some((i) => i.id === b.itemId));
     // Only the private Windows ledger needs offline ingredient reserves.
-    const required=new Set(r.products.flatMap(p=>p.recipe.map(([id])=>id)));
-    r.stock=r.stock.filter(i=>required.has(i.id)||["read","write"].includes(grants[i.store])).map(i=>{
-      if(!["read","write"].includes(grants[i.store]))return {id:i.id,store:i.store,name:"Recipe ingredient",q:i.q,cost:0,unit:"unit"};
-      return grants.cost||grants.value?i:{...i,cost:0};
-    });
+    r.stock = replicaStock(r, grants);
     r.orders=[];
     r.sharedVisits=require("./collections").project({...r,sales:r.sales.filter(x=>x.terminal!==terminal)});
     r.cashEvents=[];r.openings=[];r.cashClosings=[];
     r.saleHighWater=r.sales.at(-1)?.id||0;
-    r.sales = r.sales.filter((x) => x.terminal === terminal && (x.date===today||x.state==="Pending"));
+    r.sales = r.sales.filter((x) => x.terminal === terminal && (require("./business").saleDate(r.dailyConfig,x)===today||x.state==="Pending"));
     r.tickets = [];
     r.returns = r.returns.filter((x) => r.sales.some((y) => y.id === x.sale));
     for (let k of [

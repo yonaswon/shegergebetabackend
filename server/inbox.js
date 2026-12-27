@@ -53,7 +53,9 @@ function project(s, u, access, today) {
       key: kind + ":" + id,
       kind,
       id,
-      date: row.date,
+      date: row.requestDate || row.date,
+      requestedAt: row.requestedAt || row.createdAt || row.time || row.closed || row.opened,
+      reviewedAt: row.special?.reviewedAt || row.reviewedAt || row.decidedAt || row.reviewed,
       title,
       category,
       action: action || null,
@@ -63,6 +65,24 @@ function project(s, u, access, today) {
     });
   }
 
+  for (const q of o.auditLosses || []) {
+    if (!admin && !(role==="Auditor" && q.actor===user)) continue;
+    const pending=["Pending","Penalty required"].includes(q.status);
+    put("auditLoss",q,(q.kind==="cash"?"Cash":"Stock")+" shortage · "+q.location,
+      q.kind==="cash"?"Cash":"Stock",admin && pending ? "decideLoss" : null,{
+        date:q.businessDay,amount:q.amount,mine:q.actor===user,done:!pending,
+        details:q.reason+" · "+q.lines.map(l=>l.name+" × "+l.qty/1000+" "+l.unit).join(", "),
+        reviewer:q.reviewer,note:q.rejection || q.employee
+      });
+  }
+  for (const q of o.walletDeposits || []) {
+    if (!admin && !(role === "Auditor" && q.actor === user)) continue;
+    const pending = q.status === "Pending";
+    put("walletDeposit",q,"Auditor deposit · " + q.bank,"Cash",admin && pending ? "reviewDeposit" : null,{
+      amount:q.amount, mine:q.actor===user, done:!pending, details:q.bank+" · "+q.ref,
+      reviewer:q.reviewer, note:q.reason, photo:q.photo
+    });
+  }
   for(const q of s.deliveryLinks||[]){
     if(!admin&&q.actor!==user)continue;
     const pending=q.status==="Under review";
@@ -76,10 +96,10 @@ function project(s, u, access, today) {
     put("purchaseReview",q,q.kind==="Attachment"?"Review invoice · purchase #"+q.purchaseId:q.kind==="Request"?"Purchase request #"+q.id:"Review purchase #"+q.id,"Stock",admin&&pending?"purchaseReview":null,
       {amount:q.draft?.requested??q.amount,mine:!admin&&q.actor===user,done:!pending,details:[supplier,q.conflict?"Duplicate · "+q.conflict:q.reason].filter(Boolean).join(" · "),reviewer:q.reviewedBy});
   }
-  for(const x of s.sales.filter(x=>x.special&&(admin||x.actor===user&&(role===x.terminal+" cashier"||customRole||can("reviewSpecial"))))){
+  for(const x of s.sales.filter(x=>x.special&&x.state!=="Cancelled"&&(admin||x.actor===user&&(role===x.terminal+" cashier"||customRole||can("reviewSpecial"))))){
     const r=x.special
     put("special",x,"Special discount #"+x.id+" · "+x.terminal,"Discounts",admin&&r.status==="Pending"?"reviewSpecial":null,{
-      amount:r.amount,state:r.status,mine:x.actor===user,done:r.status!=="Pending",reviewer:r.reviewedBy,note:r.response,
+      date:require("./business").saleDate(s.dailyConfig,x),terminal:x.terminal,amount:r.amount,state:r.status,mine:x.actor===user,done:r.status!=="Pending",reviewer:r.reviewedBy,note:r.response,
       details:[x.table,x.name,"Bill ETB "+x.total/100,"Paid ETB "+r.paid/100,r.reason].filter(Boolean).join(" · ")
     })
   }
@@ -164,9 +184,9 @@ function project(s, u, access, today) {
   }
 
   for (const r of s.requests || []) {
-    if (grants[r.store] === "none") continue;
+    const lines = Array.isArray(r.lines) && r.lines.length ? r.lines : null;
     const item = (s.stock || []).find((x) => x.id === r.item);
-    const allowed =
+    const legacyAllowed =
       can("transfer") &&
       grants[r.store] === "write" &&
       (s.stock || []).some(
@@ -176,15 +196,25 @@ function project(s, u, access, today) {
           grants[i.store] === "write" &&
           i.unit === item?.unit,
       );
+    const approveAllowed = can("approveRequest");
+    const visible =
+      grants[r.store] !== "none" || approveAllowed || r.actor === user || admin;
+    if (!visible) continue;
+    const mine = r.actor === user && (!r.requestRole || r.requestRole === role);
+    const action = lines || approveAllowed ? "approveRequest" : "transfer";
+    const allowed = lines ? approveAllowed : legacyAllowed || approveAllowed;
+    const title = lines
+      ? r.store + " · " + lines.map((l) => l.name + " · " + l.qty / 1000).join(", ")
+      : r.store + " · " + r.name + " · " + r.qty / 1000;
     request(
       "supply",
       r,
-      r.store + " · " + r.name + " · " + r.qty / 1000,
+      title,
       "Stock",
-      "transfer",
+      action,
       r.state === "Requested",
       allowed,
-      { item: r.item, qty: r.qty },
+      { item: r.item, qty: r.qty, mine, lines: lines ? lines.length : 0 },
     );
   }
 
@@ -386,6 +416,7 @@ function project(s, u, access, today) {
     )
       put("count", d, "Butcher closing count", "Stock", "opStock");
     if (!audit) continue;
+    if (d.automaticSales && !d.handover) continue;
     if (d.assignment?.to === user)
       put(
         "custody",
@@ -571,7 +602,7 @@ function project(s, u, access, today) {
       ),
       "sales",
     );
-  if (can("ticket"))
+  if (!admin && can("ticket"))
     routine(
       "tickets",
       "Station tickets",
@@ -599,8 +630,9 @@ function project(s, u, access, today) {
         a.who?.includes(role) ||
         (a.person === user && (!a.forRole || a.forRole === role)),
     )
-    .map(({ id, text, date, read }) => ({
+    .map(({ id, text, date, read, time }) => ({
       id,
+      requestedAt: time,
       text,
       date,
       read:
@@ -609,8 +641,9 @@ function project(s, u, access, today) {
     }));
   items.sort(
     (a, b) =>
-      Number(b.category === "Cash") - Number(a.category === "Cash") ||
-      String(a.date || "").localeCompare(String(b.date || "")),
+      String(b.date || "").localeCompare(String(a.date || "")) ||
+      (Date.parse(b.requestedAt) || 0) - (Date.parse(a.requestedAt) || 0) ||
+      (Number(b.id) || 0) - (Number(a.id) || 0),
   );
   return { items, alerts };
 }

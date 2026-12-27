@@ -54,6 +54,7 @@ const delivery = require("./delivery");
 const attendance = require("./attendance");
 const permissions = require("./permissions");
 const stations = require("./stations");
+const stockOps = require("./stock-ops");
 const receiptSplit = require("../desktop/ui/receiptSplit");
 const wastage = require("./wastage");
 const staffFood = require("./staff-food");
@@ -274,6 +275,7 @@ const ACTION_DEFS = {
   count: "Adjust stock count",
   transfer: "Transfer stock",
   request: "Request stock",
+  approveRequest: "Approve stock request",
   product: "Create or edit product",
   category: "Create or edit category",
   mergeCategory: "Merge categories",
@@ -500,6 +502,10 @@ function legacyAccess(modules = [], denied = []) {
     actions: [...actions].filter((a) => ACTION_KEYS.includes(a) && !ADMIN_ONLY.has(a)),
   };
 }
+const ACCESS_EXTENSIONS_V8 = {
+  Stock: { views: [], actions: ["approveRequest"] },
+  "F&B": { views: [], actions: ["approveRequest"] },
+};
 function defaultAccess(role) {
   let access = legacyAccess(roles[role] || []);
   access = extendAccess(role, access, ACCESS_EXTENSIONS_V2);
@@ -508,6 +514,7 @@ function defaultAccess(role) {
   access = extendAccess(role, access, ACCESS_EXTENSIONS_V5);
   access = extendAccess(role, access, ACCESS_EXTENSIONS_V6);
   access = extendAccess(role, access, ACCESS_EXTENSIONS_V7);
+  access = extendAccess(role, access, ACCESS_EXTENSIONS_V8);
   return access;
 }
 const nonPosViews = () => VIEW_KEYS.filter((v) => v !== "pos");
@@ -727,6 +734,27 @@ function qty(v) {
   );
   return Math.round(+v * 1000);
 }
+function setStockLimits(s, material, limits, admin) {
+  if (limits === undefined) return;
+  check(admin, "Administrator required");
+  check(limits && typeof limits.stores === "object" && limits.stores && !Array.isArray(limits.stores), "Check stock minimums");
+  const locations = inventory.locationsOf(s);
+  const parse = value => {
+    const text = String(value ?? "").trim();
+    if (!text) return null;
+    return /^0{1,7}([.]0{1,3})?$/.test(text) ? 0 : qtyFor(material, text);
+  };
+  const total = parse(limits.total);
+  const stores = Object.fromEntries(Object.entries(limits.stores).map(([store, value]) => {
+    check(locations.includes(store), "Choose a valid inventory location");
+    return [store, parse(value)];
+  }).filter(([, value]) => value !== null));
+  // A full edit replaces legacy per-line minimums, including cleared inputs.
+  for (const line of s.stock)
+    if (line.materialId === material.materialId) delete line.minimum;
+  if (total === null && !Object.keys(stores).length) delete material.stockLimits;
+  else material.stockLimits = { total, stores };
+}
 function qtyFor(item, v) {
   if (item && item.allowDecimal === false)
     check(
@@ -879,6 +907,7 @@ function create(file) {
         "loans",
         "returns",
         "requests",
+        "stockTransfers",
         "payroll",
         "attendance",
         "funds",
@@ -911,6 +940,7 @@ function create(file) {
         state.rolePermissions["Staff Kitchen"] = state.rolePermissions["Staff Kitchen"].filter((k) => k !== "staff_food.post");
       state.staffFoodVersion = 2;
       stations.migrate(state);
+      const stockWorkspaceMigrated = stockOps.migrate(state);
       normalizeAccess(state);
       inventory.migrate(state,accessOf);
       let tableKeysMissing = false;
@@ -937,7 +967,7 @@ function create(file) {
       staffFood.init(state);
       if (staffFoodMigrated) state.staffFoodVersion = 2;
       if(migrated && upgrading) state.version++;
-      if (migrated || stationMigrated || staffFoodMigrated || tableKeysMissing || cashMigrated || allowanceMigrated || menuMigrated) save(state);
+      if (migrated || stationMigrated || staffFoodMigrated || stockWorkspaceMigrated || tableKeysMissing || cashMigrated || allowanceMigrated || menuMigrated) save(state);
     }
     return state;
   }
@@ -1002,6 +1032,7 @@ function create(file) {
       purchases: [],
       proofs: [],
       requests: [],
+      stockTransfers: [],
       returns: [],
       attendance: [],
       payroll: [],
@@ -1031,6 +1062,7 @@ function create(file) {
       staffFoodLimits: [],
     };
     stations.migrate(s);
+    s.stationStockVersion = 1;
     staffFood.init(s);
     if (demo) {
       s.people.push(
@@ -1214,6 +1246,7 @@ function create(file) {
       lines,
       actor,
       state: "Posted",
+      ...(extra.manual ? { requestedAt: new Date().toISOString() } : {}),
       ...extra,
     };
     s.journals.push(j);
@@ -1266,7 +1299,12 @@ function create(file) {
         need = () => {};
       const capability=({specialSale:'sale',matchSpecial:'settle',employeeSale:'sale',collect:"settle",declarePayment:"settle",moveVisit:"settle",closeVisit:"settle",openDay:"close",assignVisit:"settle",replenish:"replace",materialUpdate:"stock"})[c.action]||c.action;
       check(c.action==="dailySales"||c.action==="operations"||canAct(capability), "Permission denied: " + (ACTION_DEFS[c.action] || c.action));
-      const d = c.date || day();
+      // A review records a new decision, even when an older client sends the request date.
+      const decisionOnly = admin && (
+        ["approveOrder","approveBudget","reviewLeave","approvePenalty","wastageApprove"].includes(c.action) ||
+        (c.action === "reviewSpecial" && c.decision === "Approved")
+      );
+      const d = decisionOnly || c.action === "reviewSpecial" ? day() : c.date || day();
       check(
         /^\d{4}-\d\d-\d\d$/.test(d) &&
           new Date(d).toISOString().startsWith(d) &&
@@ -1274,7 +1312,7 @@ function create(file) {
         "Invalid or future business date",
       );
       check(
-        !dateLocked(s, d) || (c.action==="operations"&&/^invoice(Upload|Map|Confirm|Exception|Approve|Reject)$/.test(c.op)) ||
+        decisionOnly || !dateLocked(s, d) || (c.action==="operations"&&/^invoice(Upload|Map|Confirm|Exception|Approve|Reject)$/.test(c.op)) ||
           ["reopen", "closePeriod", "reopenPeriod"].includes(c.action) ||
           d===day()&&(["user","role","backup","restoreBackup","settings"].includes(c.action)||c.action==="operations"&&["read","late","settings","archiveMeals","archiveReceipt","archiveSubmit","archiveConfirm"].includes(c.op)),
         "Day or accounting period is locked. Request reopening.",
@@ -1287,6 +1325,8 @@ function create(file) {
       const add = (a, fields) => {
         let r = { id: a===s.moves?(a.at(-1)?.id||0)+1:a.length+1, date: d, actor: user, ...fields };
         if([s.orders,s.journals,s.payroll,s.penalties,s.leaves,s.requests,s.ops?.reports,s.ops?.transfers,s.ops?.handovers,s.ops?.differences].includes(a))r.requestRole=u.role;
+        if (r.requestRole || a === s.budgets || a === s.purchaseReviews)
+          r.requestedAt ??= new Date().toISOString();
         a.push(r);
         return r;
       };
@@ -1634,7 +1674,7 @@ function create(file) {
         if(c.action==="operations"&&["open","close","issue","finish","pay"].includes(c.op)||["deliverySettle","matchSpecial"].includes(c.action))throw Error("Use Daily sales");
         if(["sale","specialSale","employeeSale"].includes(c.action))check(!c.provider,"Record transfers through daily totals");
       }
-      operations.guard(s,c,d,day(),u);
+      if (!decisionOnly) operations.guard(s,c,d,day(),u);
       if(["settle","cancelSale"].includes(c.action))check(!s.sales.find(x=>x.id===+c.id)?.grouped,"Review payment allocations first");
       const purchasing = require("./purchase-flow");
       const flow = c.action==="purchase" && c.purchaseVersion===3
@@ -1644,6 +1684,16 @@ function create(file) {
       else switch (c.action) {
         case "dailySales":
           check(!cashierQueue&&d===day(),"Use current business day online");
+          if (["approveStation","recordLoss","decideLoss","closeCounter"].includes(c.op)) {
+            check(!enqueue && s.dailyConfig,"Connect to review the audit");
+            detail=require("./station-audit").apply({s,c,d,u,admin,canAct,check,find,add,journal,stockAccount,dateLocked});
+            break;
+          }
+          if (["acceptCounter","depositWallet","reviewDeposit"].includes(c.op)) {
+            check(!enqueue && s.dailyConfig, "Connect to the server with daily sales enabled");
+            detail = require("./cashier-audit").apply({s,c,d,u,admin,check,find,add,journal,balance,money,canAct});
+            break;
+          }
           if(c.op==="vip"){
             check(admin,"Administrator required");
             vipPricing.configure(s,c);
@@ -2469,11 +2519,17 @@ function create(file) {
             );
             j.reversed = r.id;
           } else {
-            check(j.state === "Draft" && !s.closed.includes(j.date));
+            check(j.state === "Draft", "Journal already reviewed");
             check(
               j.actor !== user,
               "A second authorized user must review this journal",
             );
+            if (admin && c.reviewToday === true && j.date < d && d === day()) {
+              if (c.action === "post") {
+                j.requestDate = j.date;
+                j.date = d;
+              }
+            } else check(!dateLocked(s, j.date), "Original journal period is locked");
             j.state = c.action === "post" ? "Posted" : "Rejected";
             j.reviewedBy = user;
             j.reason = c.reason || "";
@@ -2756,7 +2812,8 @@ function create(file) {
             const pensionable = p.pensionable !== false;
             const employee = pensionable ? Math.round(g * 0.07) : 0;
             const employer = pensionable ? Math.round(g * 0.11) : 0;
-            const pens = s.penalties.filter((x) => x.person === p.id && x.state === "Approved" && !x.payrollId);
+            const pens = s.penalties.filter((x) => x.person === p.id && x.state === "Approved" && !x.payrollId &&
+              !s.payroll.some(row=>row.state==="Draft" && row.penaltyIds?.includes(x.id)));
             const penalty = pens.reduce((a, x) => a + x.amount, 0);
             let attendanceDeduction = 0;
             if (att && applyPenalties) {
@@ -2937,8 +2994,16 @@ function create(file) {
         case "minimum": {
           check(admin,"Permission denied");
           const line=find(s.stock,c.item);
-          line.minimum=String(c.qty)==="0"?0:qtyFor(line, c.qty);
-          detail=line.name+" · "+line.store+" minimum "+line.minimum/1000;
+          const material = s.materials.find(m=>m.materialId===line.materialId);
+          const value = c.qty === "" ? null : String(c.qty)==="0" ? 0 : qtyFor(line, c.qty);
+          delete line.minimum;
+          if (value == null) {
+            if (material.stockLimits) delete material.stockLimits.stores[line.store];
+          } else {
+            material.stockLimits ??= {total:null, stores:{}};
+            material.stockLimits.stores[line.store] = value;
+          }
+          detail=line.name+" · "+line.store+" minimum "+(value == null ? "cleared" : value/1000);
           break;
         }
         case "stock": {
@@ -3006,6 +3071,10 @@ function create(file) {
             buyingPriceCents,
             buyingUnit,
           );
+          const isSpecial = c.special === true || c.special === "on" || c.special === "true";
+          const specialItems = isSpecial && Array.isArray(c.specialItems)
+            ? stockOps.parseSpecialItems(s, c.specialItems, null)
+            : [];
           const definition = {
             materialCategory:c.materialCategory?find(s.materialCategories||[],c.materialCategory).id:null,
             name: item,
@@ -3030,15 +3099,42 @@ function create(file) {
               units.defaultAllowDecimal(s, unit),
             ),
             wastageThreshold: c.wastageThreshold == null || c.wastageThreshold === "" ? 5 : Number(c.wastageThreshold),
+            special: isSpecial,
+            specialItems,
           };
           check(definition.wastageThreshold >= 0 && definition.wastageThreshold <= 100, "Check wastage threshold");
-          productsV2.link(s,definition);
+          const material = productsV2.link(s,definition);
+          setStockLimits(s, material, c.stockLimits, admin);
           wastage.recordPrice(s, s.materials.find(m=>m.materialId===definition.materialId) || definition, user, new Date().toISOString());
           if(store) add(s.stock,definition);
           break;
         }
         case "materialUpdate": {
           need("stock");
+          if (c.op === "regroup") {
+            check(admin, "Administrator required");
+            const categories = s.materialCategories || [];
+            const target = find(categories, c.materialCategory);
+            const source = c.fromCategory ? find(categories, c.fromCategory).id : null;
+            check(source !== target.id, "Choose a different destination category");
+            check(Array.isArray(c.materialIds) && c.materialIds.length &&
+              c.materialIds.every(id => Number.isSafeInteger(id) && id > 0),
+              "Select materials to regroup");
+            const ids = new Set(c.materialIds);
+            const definitions = s.materials.filter(m => ids.has(m.materialId));
+            check(definitions.length === ids.size, "Material unavailable. Refresh and try again.");
+            const lines = s.stock.filter(i => ids.has(i.materialId));
+            const valid = new Set(categories.map(g => g.id));
+            for (const row of [...definitions, ...lines]) {
+              if (row.store) writable(row.store);
+              const current = valid.has(row.materialCategory) ? row.materialCategory : null;
+              check(current === source, "A material changed category. Refresh and review your selection.");
+            }
+            for (const row of [...definitions, ...lines]) row.materialCategory = target.id;
+            detail = "Regroup materials " + [...ids].join(", ") + " from " +
+              (source || "Uncategorized") + " to " + target.name + " #" + target.id;
+            break;
+          }
           if (c.wastageThresholdAll !== undefined) {
             check(admin, "Administrator required");
             const threshold = Number(c.wastageThresholdAll);
@@ -3096,6 +3192,16 @@ function create(file) {
             check(threshold >= 0 && threshold <= 100, "Check wastage threshold");
             i.wastageThreshold = threshold;
           }
+          if (c.special !== undefined) {
+            const special = c.special === true || c.special === "on" || c.special === "true";
+            i.special = special;
+            if (!special) i.specialItems = [];
+            else if (c.specialItems !== undefined)
+              i.specialItems = stockOps.parseSpecialItems(s, c.specialItems, i.materialId);
+          } else if (c.specialItems !== undefined) {
+            i.specialItems = stockOps.parseSpecialItems(s, c.specialItems, i.materialId);
+            if (i.specialItems.length) i.special = true;
+          }
           check(
             !s.materials.some(
               (m) =>
@@ -3142,7 +3248,8 @@ function create(file) {
             i.buyingPriceExact = i.buyingPrice;
             i.buyingPriceFactor = 1000;
           }
-          productsV2.syncDefinition(s,i,["name","unit","materialCategory","aliases","packTree","packs","defaultPack","allowDecimal","wastageThreshold","buyingPrice","buyingUnit","buyingPriceExact","buyingPriceFactor"]);
+          setStockLimits(s, s.materials.find(m=>m.materialId===i.materialId), c.stockLimits, admin);
+          productsV2.syncDefinition(s,i,["name","unit","materialCategory","aliases","packTree","packs","defaultPack","allowDecimal","wastageThreshold","buyingPrice","buyingUnit","buyingPriceExact","buyingPriceFactor","special","specialItems"]);
           for(const row of s.stock.filter(row=>row.materialId===i.materialId)) fifo.refreshItem(s,row);
           detail = i.name;
           break;
@@ -3685,66 +3792,25 @@ function create(file) {
         }
         case "request": {
           need("request");
-          let i = find(s.stock, c.item);
-          check(["write","read"].includes(rights[i.store]),"Permission denied");
-          add(s.requests, {
-            item: i.id,
-            name: i.name,
-            store: i.store,
-            qty: qtyFor(i, c.qty),
-            state: "Requested",
+          detail = stockOps.applyRequest({
+            s, c, d, user, u, admin, check, find, add, baseQty, rights,
+          });
+          break;
+        }
+        case "approveRequest": {
+          check(canAct("approveRequest"), "Permission denied: Approve stock request");
+          detail = stockOps.applyApproveRequest({
+            s, c, d, user, u, admin, check, find, add, journal, stockAccount,
+            baseQty, rights, movement,
           });
           break;
         }
         case "transfer": {
           need("stock");
-          const a = find(s.stock, c.from);
-          writable(a.store);
-          const b = destItem(a, { item: c.to, store: c.toStore });
-          check(a.store !== b.store, "Choose matching item and unit at another location");
-          const {q} = baseQty(a, { qty: c.qty, pack: c.pack });
-          check(b.allowDecimal !== false || q % 1000 === 0, "Enter a whole number for " + b.name);
-          check(q <= a.q, "Insufficient " + a.name + " at " + a.store);
-          if (c.id) {
-            let r = find(s.requests, c.id);
-            check(r.state === "Requested" && r.item === b.id && r.qty === q);
-            r.state = "Received";r.reviewedBy=user;r.reviewedAt=new Date().toISOString();
-          }
-          if (a.store === "Store" && stations.isPreparationInventory(s, b.store) && b.q !== 0) {
-            check(c.remaining !== undefined && c.remaining !== "" && c.wastage !== undefined && c.wastage !== "",
-              "Record currently available and wastage before replenishing");
-            const counted = +c.remaining === 0 ? 0 : qtyFor(b, c.remaining);
-            const wasteQty = +c.wastage === 0 ? 0 : qtyFor(b, c.wastage);
-            check(counted >= 0 && wasteQty >= 0, "Check remaining and wastage");
-            const record = wastage.buildRecord(s, b, { counted, wastage: wasteQty, actor: user, date: d, transferQty: q });
-            if (wasteQty) {
-              movement(b.id, -wasteQty, "Replenishment wastage", c.key);
-              const consumed = fifo.consume(s, b, wasteQty);
-              if (consumed.value)
-                journal("Wastage · " + b.name + " · " + b.store, [
-                  [stockAccount(b.store, s), -consumed.value],
-                  [5010, consumed.value],
-                ]);
-            }
-            const delta = counted - b.q;
-            if (delta) {
-              movement(b.id, delta, "Replenishment count", c.key);
-              if (delta > 0) fifo.receive(s, b, delta, Math.round((delta * (b.cost || b.buyingPrice || 0)) / 1000), "count", d);
-              else fifo.consume(s, b, -delta);
-            }
-            s.wastageRecords ||= [];
-            add(s.wastageRecords, record);
-          }
-          const moved = fifo.transfer(s, a, b, q, d);
-          const transferValue = moved.value;
-          movement(a.id, -q, "To " + b.store,c.key,b.store);
-          movement(b.id, q, "From " + a.store,c.key,a.store);
-          detail = a.name + " · " + q / 1000 + " " + a.unit + " · " + a.store + " → " + b.store;
-          if (transferValue && stockAccount(a.store, s) !== stockAccount(b.store, s))
-            journal("Stock transfer · " + a.name + " · " + a.store + " → " + b.store, [
-              [stockAccount(b.store, s), transferValue],
-              [stockAccount(a.store, s), -transferValue],
-            ]);
+          detail = stockOps.applyTransfer({
+            s, c, d, user, u, admin, check, find, add, journal, stockAccount,
+            baseQty, qtyFor, writable, rights, movement,
+          });
           break;
         }
         case "count":
@@ -4424,6 +4490,7 @@ function create(file) {
             if (!p.isService && stations.ticketStations(s).includes(p.station))
               add(s.tickets, {
                 sale: id,
+                product: p.id,
                 station:p.station,
                 name: p.name,
                 n,
@@ -5061,6 +5128,7 @@ function create(file) {
             state: "Received",
           });
           if(x.mealInfo)operations.notify(s.ops,["Admin","Auditor","Finance & Accounting"],"Review employee meal return #"+ret.id,d);
+          else operations.notify(s.ops,[x.terminal+" cashier","Admin"],"Refund awaiting approval · sale #"+x.id+" · ETB "+ret.amount/100,d,"refund:"+ret.id);
           detail = "Sale #" + x.id + " · ETB " + ret.amount / 100;
           break;
         }
@@ -5205,6 +5273,7 @@ function create(file) {
           break;
         }
         case "close": {
+          check(!s.ops?.auditLosses?.some(x=>x.businessDay===d && require("./station-audit").unresolved(x)),"Resolve audit shortages before closing");
           check(!s.visits.some(v=>!v.closed&&v.date<=d),"Close open table visits first");
           need("close");
           for (let account of [1010, 1020]) {
@@ -5470,7 +5539,7 @@ function create(file) {
     )
       out.sales = s.sales.filter(
         (x) =>
-          !u.role.endsWith("cashier") || (u.role===x.terminal+" cashier"&&(x.date===out.day||x.state==="Pending")),
+          !u.role.endsWith("cashier") || (u.role===x.terminal+" cashier"&&(business.saleDate(s.dailyConfig,x)===out.day||x.state==="Pending")),
       );
     if (hasAction("loan", "repay") || hasView("funds"))
       out.loans = s.loans || [];
@@ -5507,24 +5576,51 @@ function create(file) {
       out.proofs = s.proofs.filter(p=>s.demo||p.state!=="Simulated");
       out.proofEnabled = !!s.payproof || !!s.proofEnabled;
     }
+    const stationId = stations.stationForRole(s, u.role);
+    const stationWorkspaceId = stationId && stationId !== "StaffKitchen" ? stationId : null;
     const inv=inventory.query(s,u,out.day,filters);
     const {stock,...summary}=inv;
     out.views=out.views.filter(v=>v!=="stock");
     if(inv.stores.length){
-      out.views.push("stock");
       out.inventory=summary;
+      if(!stationWorkspaceId)out.views.push("stock");
     }
-    if(inv.stores.length||hasView("stock","request","purchases","products","close")||hasAction("purchase","request","order")||hasPerm("inventory.materials.view")){
+    if(inv.stores.length||stationWorkspaceId||hasView("stock","request","purchases","products","close")||hasAction("purchase","request","order","transfer","approveRequest")||hasPerm("inventory.materials.view","inventory.request.view")){
       const canSeeCost = admin || inv.access.cost || hasAction("materialPrice") || hasPerm("inventory.materials.cost.view");
       out.materials = (s.materials||[]).filter(m=>inv.stores.some(loc=>inv.access[loc]==="write") && !stock.some(i=>i.materialId===m.materialId)).map(m=>{
-        const {buyingPrice,buyingPriceExact,buyingPriceFactor,buyingUnit,...basic}=m;
-        return canSeeCost?m:basic;
+        const {stockLimits,...visible}=m;
+        const {buyingPrice,buyingPriceExact,buyingPriceFactor,buyingUnit,...basic}=visible;
+        return canSeeCost?visible:basic;
       });
       out.stock=stock.map(item=>{
         if(canSeeCost)return item;
         const {buyingPriceExact,buyingPriceFactor,...projected}=item;
         return projected;
       });
+      if (stationWorkspaceId === "Bar") {
+        // The bar never receives live stock quantities on its device.
+        out.stock = out.stock.map((item) => {
+          const { q, cost, value, batches, status, minimum, batchRemain, nextCost, buyingPrice, buyingUnit, buyingPriceExact, buyingPriceFactor, ...visible } = item;
+          return visible;
+        });
+      }
+      out.materialsCatalog = stockOps.materialCatalog(s);
+      if (hasAction("transfer") || stationWorkspaceId) {
+        // Lightweight levels used by the transfer preview so every role can see
+        // how much the selected destination already holds. Bar never sees its
+        // own live quantities (it works from approved audit counts).
+        out.stockAvailability = (s.stock || [])
+          .filter((i) => !(stationWorkspaceId === "Bar" && i.store === "Bar"))
+          .map((i) => ({
+            stockId: i.id,
+            materialId: i.materialId,
+            store: i.store,
+            name: i.name,
+            unit: i.unit,
+            q: i.q,
+            allowDecimal: i.allowDecimal !== false,
+          }));
+      }
     }
     if(out.products){
       out.availability=Object.fromEntries(stock.map(i=>[i.id,{name:i.name,q:i.q,unit:i.unit}]));
@@ -5546,13 +5642,31 @@ function create(file) {
       }
       if(!inv.access.cost){if(!hasPerm("sales.daily.report"))delete sale.cost;delete sale.staffCost;for(const l of sale.lines)delete l.staffCost}
     }
-    if(hasView("stock","request")||hasAction("request","transfer","count","waste"))
-      out.requests=s.requests.filter(x=>inv.stores.includes(x.store));
-    if (hasView("tickets", "close") || hasAction("ticket", "countCash", "close"))
-      out.tickets = s.tickets.filter((t) => {
-        const stationRole = stations.stationForRole(s, u.role);
-        return !stationRole || t.station === stationRole;
-      }).map(t=>({...t,tracked:require("./tickets").tracked(s.settings,t,s)}));
+    if(hasView("stock","request")||hasAction("request","transfer","count","waste","approveRequest")||stationWorkspaceId)
+      out.requests=(s.requests||[]).filter(x =>
+        admin || hasAction("approveRequest") || inv.stores.includes(x.store) ||
+        (stationWorkspaceId && x.store === stationWorkspaceId) || x.actor === user);
+    if (hasView("stock","request") || hasAction("request","transfer","approveRequest") || stationWorkspaceId) {
+      const canSeeValue = admin || inv.access.cost || hasPerm("inventory.materials.cost.view");
+      const visibleStore = (loc) => admin || hasAction("approveRequest") || inv.stores.includes(loc) || (stationWorkspaceId && loc === stationWorkspaceId);
+      out.stockTransfers = (s.stockTransfers || [])
+        .filter(t => visibleStore(t.to) || visibleStore(t.from) || (t.actor === user && visibleStore(t.from)))
+        .map(t => ({
+          ...t,
+          lines: (t.lines || []).map(({ value, ...line }) => canSeeValue ? { ...line, value } : line),
+        }));
+    }
+    if (hasView("tickets", "close") || hasAction("ticket", "countCash", "close")) {
+      let list = s.tickets.filter((t) => !stationId || t.station === stationId);
+      if (u.role === "Bar") list = list.slice(-6);
+      out.tickets = list.map(t => ({
+        ...t,
+        tracked: require("./tickets").tracked(s.settings, t, s),
+        ingredients: stockOps.ticketRecipe(s, t),
+      }));
+    }
+    if (stationWorkspaceId)
+      out.stationBoard = stockOps.stationBoard(s, u, out.day, stationWorkspaceId);
     if (admin || hasView("stock") || hasAction("transfer", "stock"))
       out.wastageRecords = (s.wastageRecords || []).filter((r) => admin || inv.stores.includes(r.store));
     if (
@@ -5565,6 +5679,28 @@ function create(file) {
           u.role ===
             s.sales.find((a) => a.id === x.sale)?.terminal + " cashier",
       );
+    if (hasAction("return") && !out.sales)
+      out.returnableSales = s.sales
+        .filter((x) =>
+          ["Settled", "Partly refunded"].includes(x.state) &&
+          (x.lines || []).some((l) => l.station === (stationWorkspaceId || "Bar")))
+        .slice(-100)
+        .map((x) => ({
+          id: x.id,
+          terminal: x.terminal,
+          date: x.date,
+          code: x.code,
+          state: x.state,
+          due: x.due,
+          refundedAmount: x.refundedAmount || 0,
+          tax: x.tax || 0,
+          mealInfo: x.mealInfo ? { name: x.mealInfo.name } : null,
+          lines: (x.lines || []).map((l) => ({
+            product: l.product, name: l.name, n: l.n, unit: l.unit, station: l.station,
+            price: l.price, amount: l.amount, covered: l.covered || 0,
+            taxExempt: !!l.taxExempt,
+          })),
+        }));
     if(!admin&&out.returns)for(const r of out.returns){
       if(!inv.access.cost)delete r.cost;
       for(const line of r.lines||[]){
@@ -5649,7 +5785,7 @@ function create(file) {
         for(const d of Object.keys(out.operations.invoiceDays)){
           if(d<s.dailyConfig.since)continue;
           const invoice=receipts.summary(d);
-          const sold=s.sales.filter(x=>x.date===d&&x.state!=="Cancelled").reduce((n,x)=>n+x.due,0);
+          const sold=s.sales.filter(x=>business.saleDate(s.dailyConfig,x)===d&&x.state!=="Cancelled").reduce((n,x)=>n+x.due,0);
           out.operations.invoiceDays[d]={cenet:true,...invoice,sold,other:sold-invoice.amount};
         }
       }
@@ -5673,7 +5809,10 @@ function create(file) {
       for(const field of ["sales","butcherPortions","visits","cashEvents","cashClosings","openings"])if(out[field])out[field]=out[field].filter(x=>dates.has(x.date))
       for(const field of ["vouchers","drawer","shifts","events","cashEvents","transfers","handovers","custody","moves"])if(out.operations[field])out.operations[field]=out.operations[field].filter(x=>dates.has(x.date))
     }
+    if (s.dailyConfig && out.sales)
+      out.sales = out.sales.map(x => ({ ...x, businessDate: business.saleDate(s.dailyConfig, x) }));
     out.dailySales=dailySales.project(s,u,out,admin||hasPerm("sales.daily.report"),receipts,balanceView);
+    if (out.dailySales?.enabled) require("./station-audit").project(s,out,filters);
     function balanceView(account){return s.journals.filter(j=>j.state==="Posted"&&business.activeDrawerEntry(s,account,j)).flatMap(j=>j.lines).reduce((n,[a,v])=>n+(a===account?v:0),0)}
     return out;
   }

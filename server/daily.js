@@ -14,7 +14,7 @@ function finalize(s, day) {
 }
 function compare(s, d, report, mapping = {}) {
   const vouchers = s.sales.filter(
-    (x) => x.date === d && x.invoice === "Invoice",
+    (x) => require("./business").saleDate(s.dailyConfig,x) === d && x.invoice === "Invoice",
   );
   const items = new Map(),
     line = (k, label) => {

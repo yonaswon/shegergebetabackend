@@ -15,7 +15,7 @@ function salesFor(s, appId, dates) {
       x.tender === "delivery" &&
       x.deliveryAppId === +appId &&
       x.state !== "Cancelled" &&
-      (!set || set.has(x.date)),
+      (!set || set.has(require("./business").saleDate(s.dailyConfig,x))),
   );
 }
 
@@ -68,7 +68,7 @@ function project(s, role, access = null) {
       ...new Set(
         salesFor(s, app.id)
           .filter((x) => unpaid(x))
-          .map((x) => x.date),
+          .map((x) => require("./business").saleDate(s.dailyConfig,x)),
       ),
     ].sort(),
   }));

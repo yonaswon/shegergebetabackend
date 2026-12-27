@@ -732,10 +732,12 @@ function project(s, u, out, report, receipts, balance) {
       canManagePlans:canPerm("allowances.plan.manage"),canAssign:canPerm("allowances.assign"),
       employees:s.people.map(({id,name,role,department,active})=>({id,name,role,department,active}))};
   }
-  if (!report && !waiter && !cashier && !allowanceAccess)
+  const audit = admin || (u.role === "Auditor" && out.actions.includes("dailyAudit"));
+  if (!audit && !report && !waiter && !cashier && !allowanceAccess)
     return { enabled: true };
   const day = out.day;
   const result = { enabled: true, main, cashier, report, cutoff: cfg.cutoff };
+  if (audit) result.custody = require("./cashier-audit").project(s, u, day);
   if (allowanceAccess)
     Object.assign(result, {
       config: cfg,
@@ -777,7 +779,7 @@ function project(s, u, out, report, receipts, balance) {
     result.ownSales = owner == null ? [] : s.sales
       .filter((x) => x.waiter === owner && x.state !== "Cancelled")
       .map((x) => ({
-        id: x.id, code: x.code, date: x.date, time: x.time, actor: x.actor,
+        id: x.id, code: x.code, date: business.saleDate(cfg, x), time: x.time, actor: x.actor,
         name: x.name, terminal: x.terminal, table: x.table, invoice: x.invoice,
         dailyVersion: x.dailyVersion, state: x.state, mode: x.mode,
         deliveryApp: x.deliveryApp, deliveryAppId: x.deliveryAppId,
@@ -800,7 +802,10 @@ function project(s, u, out, report, receipts, balance) {
     for (const a of out.meals.accounts || [])
       Object.assign(a, prices.account(s, a.id, day));
   const links = s.deliveryLinks || [];
-  const rows = s.sales.filter((x) => x.state !== "Cancelled");
+  const rows = s.sales.filter((x) => x.state !== "Cancelled")
+    .map(x => ({ ...x, date: business.saleDate(cfg, x) }));
+  // Only the unpaid portion is provisional. Rejection already adds it to due.
+  const unapproved = x => admin && x.special?.status === "Pending" ? x.special.amount : 0;
   if (report)
     result.sales = rows.map((x) => ({
       id: x.id,
@@ -832,6 +837,7 @@ function project(s, u, out, report, receipts, balance) {
         Math.round((l.catalogPrice ?? l.price) * l.n),
       ),
       orderTotal: x.total,
+      ...(admin ? { unapprovedCash: unapproved(x) } : {}),
       discount: x.discount || 0,
       cost: x.cost,
       covered: x.covered,
@@ -882,10 +888,12 @@ function project(s, u, out, report, receipts, balance) {
   for (const date of dates) {
     const sales = salesByDay.get(date) || [],
       invoice = receipts.summary(date);
-    const total = sum(sales, (x) => x.due);
+    const unapprovedCash = sum(sales, unapproved);
+    const total = sum(sales, (x) => x.due) + unapprovedCash;
     const summary = {
       date,
       total,
+      ...(admin ? { unapprovedCash } : {}),
       vouchers: sales.length,
       quantity: sum(sales, (x) => sum(x.lines || [], (l) => Number(l.n) || 0)),
       refunds: sum(sales, (x) => x.refundedAmount || 0),
@@ -897,9 +905,11 @@ function project(s, u, out, report, receipts, balance) {
         invoice.synced && date >= cfg.since ? total - invoice.amount : null,
       terminals: [],
     };
+    const derivedPayments = [];
     for (const terminal of ["Main", "Butcher"]) {
       if (!report && u.role !== terminal + " cashier") continue;
       const own = sales.filter((x) => x.terminal === terminal);
+      const unapprovedCash = sum(own, unapproved);
       const payable = sum(
         own.filter((x) => !x.deliveryAppId),
         (x) => x.due,
@@ -935,7 +945,8 @@ function project(s, u, out, report, receipts, balance) {
       summary.terminals.push({
         terminal,
         deliveryByApp: [...deliveryGroups.entries()].map(([name, list]) => ({ name, amount: sum(list, (l) => l.amount) })),
-        payable,
+        payable: payable + unapprovedCash,
+        ...(admin ? { unapprovedCash } : {}),
         transfers,
         deliveryTotal,
         pending,
@@ -952,6 +963,27 @@ function project(s, u, out, report, receipts, balance) {
         drawer:
           date === day ? (terminal === "Main" ? business.mainMoney(s, day)?.available ?? balance(1010) : balance(1020)) : null,
       });
+      // Daily-settlement counters record cash and PayProof bank transfers at
+      // the day/counter level instead of on each voucher.
+      if (
+        transfers != null &&
+        own.length &&
+        own.every((x) => x.dailyVersion || x.deliveryAppId) &&
+        own.some((x) => x.dailyVersion)
+      )
+        derivedPayments.push({
+          terminal,
+          cash: payable - transfers + pending + deliveryTotal,
+          bank: transfers,
+        });
+    }
+    if (derivedPayments.length) {
+      const derivedTerminals = new Set(derivedPayments.map((t) => t.terminal));
+      const base = sales.filter((x) => !derivedTerminals.has(x.terminal));
+      summary.cash =
+        sum(base, (x) => x.cash || 0) + sum(derivedPayments, (t) => t.cash || 0);
+      summary.bank =
+        sum(base, (x) => x.bank || 0) + sum(derivedPayments, (t) => t.bank || 0);
     }
     result.days.push(summary);
   }

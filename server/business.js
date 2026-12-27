@@ -77,7 +77,9 @@ function open(s, date) {
     (x) => x.date < date && x.status === "Open" && x.automaticSales,
   )) {
     Object.assign(old, {
-      status: "Closed",
+      status: (o.auditLosses||[]).some(r=>r.businessDay===old.date && ["Pending","Penalty required"].includes(r.status))
+        ? "Review" : "Closed",
+      auditStores: require("./inventory").locationsOf(s),
       closedBy: "System",
       closed: new Date(start(date, s.dailyConfig.cutoff)).toISOString(),
       auto: true,
@@ -130,6 +132,11 @@ function cutoffAt(cfg, ms) {
 function businessDate(cfg, ms = Date.now()) {
   return dateAt(ms, cutoffAt(cfg, ms));
 }
+// A business date is a reporting key. Never rewrite the voucher or journal date.
+const SalesDay = require("../desktop/ui/sales-day");
+function saleDate(cfg, sale) {
+  return cfg ? SalesDay.key(sale, cfg.cutoff) : sale.date;
+}
 // Daily working money is a funded float. Sales and bank feeds belong to the journal.
 function mainMoney(s, date) {
   if (!s.dailyConfig || s.ops?.workingCash == null) return null;
@@ -146,7 +153,7 @@ function mainMoney(s, date) {
   for (const sale of s.sales) {
     if (sale.terminal !== "Main" || sale.deliveryAppId || sale.state === "Cancelled") continue;
     mainSales.add(sale.id);
-    if (sale.date !== date || !sale.dailyVersion || sale.state === "Pending") continue;
+    if (saleDate(s.dailyConfig, sale) !== date || !sale.dailyVersion || sale.state === "Pending") continue;
     if (mapped && (!verified || !(Date.parse(sale.time) <= feed.synced))) continue;
     sales += sale.due;
   }
@@ -161,7 +168,11 @@ function mainMoney(s, date) {
       transferred += t.from === "Main" ? -t.amount : t.amount;
   }
   const cashSales = Math.max(0, sales - (mapped && verified ? feed.posted || 0 : 0)) - refunds;
-  const drawer = float + cashSales + transferred;
+  const accepted = (s.ops.cashCollections || []).reduce((n, row) =>
+    n + (row.businessDay === date && row.terminal === "Main" ? row.amount : 0), 0);
+  const missing=(s.ops.auditLosses||[]).reduce((n,r)=>n+(r.businessDay===date && r.kind==="cash" &&
+    r.location==="Main" && ["Approved","Penalty"].includes(r.status) ? r.amount : 0),0);
+  const drawer = float + cashSales + transferred - accepted - missing;
   return {
     working: Math.max(0, float),
     drawer: Math.max(0, drawer),
@@ -180,4 +191,5 @@ module.exports = {
   open,
   cutoffAt,
   businessDate,
+  saleDate,
 };
