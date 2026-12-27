@@ -443,7 +443,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
         (c.action === "settle" && c.proof)
       )
         throw Error("This action requires a connection");
-      store.run(user, { ...c, version: store.load().version }, false, null, role);
+      store.run(user, { ...c, version: state.version }, false, null, role);
       return {};
     }
     if (
@@ -492,20 +492,21 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       if (!c.date || !c.key || !c.quote || c.catalog) throw Error("Invalid allowance receipt");
       if (state.ops.late.some(r=>r.original?.key===c.key && r.actor===user)) return {review:true};
       try {
-        store.run(user, {...c, queuedAllowance:true, version:store.load().version},false,null,role);
+        store.run(user, {...c, queuedAllowance:true, version:state.version},false,null,role);
       } catch (err) {
         if (!/Allowance changed|Stop:|Select only|requires an employee allowance|Total changed/i.test(err.message)) throw err;
         // Keep the printed receipt for reconciliation without blocking other sales.
-        store.run(user,{action:"operations",op:"late",key:c.key,version:store.load().version,
+        store.run(user,{action:"operations",op:"late",key:c.key,version:state.version,
           date:today,original:c,reason:err.message},false,null,role);
         return {review:true};
       }
-    } else store.run(user, { ...c, version: store.load().version },false,null,role);
+    } else store.run(user, { ...c, version: state.version },false,null,role);
+    if (c.ackOnly === true) return {ok:true};
   }
   if (op === "version") return { version: state.version, day:today };
   if (op === "replica") {
     if (!u.role.endsWith("cashier")) return officeReplicaFor(user, role);
-    const r = store.load(),
+    const r = state,
       terminal = u.role.split(" ")[0];
     if(r.dailyConfig){
       const view=store.view(user,role);

@@ -130,21 +130,25 @@ class NativeStatement {
 class NativeDatabaseSync {
   constructor(file, options) {
     this.database = new this.constructor.Driver(file, options);
-    this.statements = new Set();
+    this.statements = new Map();
   }
   get inTransaction() {
     return !!(this.database && (this.database.inTransaction || this.database.isTransaction));
   }
   prepare(sql) {
+    // Repeated prepares used to retain every copy and its last bound
+    // values (including the entire snapshot) until this database closed.
+    const cached = this.statements.get(sql);
+    if (cached) return cached;
     const statement = new NativeStatement(retryBusy(() => this.database.prepare(sql)));
-    this.statements.add(statement);
+    this.statements.set(sql, statement);
     return statement;
   }
   exec(sql) {
     return retryBusy(() => this.database.exec(sql));
   }
   close() {
-    for (const statement of this.statements) {
+    for (const statement of this.statements.values()) {
       try {
         statement.finalize();
       } catch {}
@@ -200,7 +204,7 @@ class WasmDatabaseSync {
     } else {
       this.database = new this.constructor.Driver(file || ":memory:");
     }
-    this.statements = new Set();
+    this.statements = new Map();
     this.lockKey = wasmLockKey(file);
     this.closed = false;
     if (this.lockKey)
@@ -213,23 +217,27 @@ class WasmDatabaseSync {
     // SQLite cannot VACUUM while other prepared statements are still active.
     // Finalize cached statements before starting a VACUUM statement.
     if (/^\s*vacuum\b/i.test(sql)) {
-      for (const open of this.statements) {
+      for (const open of this.statements.values()) {
         try {
           open.finalize();
         } catch {}
       }
       this.statements.clear();
     }
+    // Repeated prepares used to retain every copy and its last bound
+    // values (including the entire snapshot) until this database closed.
+    const cached = this.statements.get(sql);
+    if (cached) return cached;
     const statement = new WasmStatement(
       this.database,
       retryBusy(() => this.database.prepare(sql)),
     );
-    this.statements.add(statement);
+    this.statements.set(sql, statement);
     return statement;
   }
   exec(sql) {
     if (/(^|;)\s*vacuum\b/i.test(sql)) {
-      for (const open of this.statements) {
+      for (const open of this.statements.values()) {
         try {
           open.finalize();
         } catch {}
@@ -241,7 +249,7 @@ class WasmDatabaseSync {
   close() {
     if (this.closed) return false;
     this.closed = true;
-    for (const statement of this.statements) {
+    for (const statement of this.statements.values()) {
       try {
         statement.finalize();
       } catch {}
