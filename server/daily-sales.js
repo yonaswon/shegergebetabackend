@@ -884,6 +884,9 @@ function project(s, u, out, report, receipts, balance) {
     if (!salesByDay.has(row.date)) salesByDay.set(row.date, []);
     salesByDay.get(row.date).push(row);
   }
+  const working=admin?business.workingDays(s,day):new Map();
+  const funds=admin?business.mainMoney(s,day,working):null;
+  for(const date of working.keys()) dates.add(date);
   result.days = [];
   for (const date of dates) {
     const sales = salesByDay.get(date) || [],
@@ -905,6 +908,12 @@ function project(s, u, out, report, receipts, balance) {
         invoice.synced && date >= cfg.since ? total - invoice.amount : null,
       terminals: [],
     };
+    const row=working.get(date);
+    if(row) {
+      summary.mainWorking={opening:row.opening,advances:row.advances,adjustments:row.adjustments,
+        total:row.total,deficit:row.deficit,closing:row.closing,
+        ...(date===day?{issued:funds.issued,onHand:funds.working}:{})};
+    }
     const derivedPayments = [];
     for (const terminal of ["Main", "Butcher"]) {
       if (!report && u.role !== terminal + " cashier") continue;

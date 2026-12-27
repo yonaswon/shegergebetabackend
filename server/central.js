@@ -154,6 +154,7 @@ function replicaFor(user, role) {
     const view=store.view(user,role);
     r.mealReplica=view.meals;
     r.dailyReplica=view.dailySales;
+    r.opsReplica=view.operations;
     r.dailyConfig={cutoff:r.dailyConfig.cutoff};
     delete r.transferFeed;delete r.deliveryLinks;
   }else if(r.allowanceConfig){
@@ -162,7 +163,7 @@ function replicaFor(user, role) {
     r.dailyReplica=view.dailySales;
     delete r.allowanceConfig;
   }else r.mealReplica=require("./meals").project(r,today,role);
-  r.opsReplica=require("./operations").view(r,u,accessOf(r,role))||{days:r.ops.days.map(({date,status})=>({date,status})),shifts:[]};
+  r.opsReplica??=require("./operations").view(r,u,accessOf(r,role))||{days:r.ops.days.map(({date,status})=>({date,status})),shifts:[]};
   r.inboxReplica=require("./inbox").project(r,u,accessOf(r,role),today);
   delete r.ops;
   r.proofEnabled = !!r.payproof;
@@ -510,6 +511,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       const view=store.view(user,role);
       r.mealReplica=view.meals;
       r.dailyReplica=view.dailySales;
+      r.opsReplica=view.operations;
       r.dailyConfig={cutoff:r.dailyConfig.cutoff};
       delete r.transferFeed;delete r.deliveryLinks;
     }else if(r.allowanceConfig){
@@ -518,7 +520,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       r.dailyReplica=view.dailySales;
       delete r.allowanceConfig;
     }else r.mealReplica=require("./meals").project(r,today,role);
-    r.opsReplica=require("./operations").view(r,u,accessOf(r,role))||{days:r.ops.days.map(({date,status})=>({date,status})),shifts:[]};
+    r.opsReplica??=require("./operations").view(r,u,accessOf(r,role))||{days:r.ops.days.map(({date,status})=>({date,status})),shifts:[]};
     r.inboxReplica=require("./inbox").project(r,u,accessOf(r,role),today);
     delete r.ops;
     r.proofEnabled = !!r.payproof;

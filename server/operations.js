@@ -384,11 +384,11 @@ function apply({
   if (op === "adminCash") {
     check(
       admin && d === today && (!day || day.status === "Open"),
-      "Admin only Â· current open date required",
+      "Admin only · current open date required",
     );
     const n = money(c.amount);
     why();
-    post("Working cash received from Admin Â· " + reason, [
+    post("Working cash received from Admin · " + reason, [
       [1010, n],
       [2070, -n],
     ]);
@@ -404,7 +404,7 @@ function apply({
     });
     alert(
       ["Main cashier", "Auditor"],
-      "Working cash received from Admin Â· ETB " + (n / 100).toFixed(2),
+      "Working cash received from Admin · ETB " + (n / 100).toFixed(2),
     );
     return reason;
   }
@@ -1475,7 +1475,8 @@ function view(s, u, access) {
   if (!admin && !Object.keys(defs).some((a) => access.actions.includes(a))) return;
   const today=require("./business").dateAt(Date.now(),s.dailyConfig?.cutoff),hidden=new Set(o.days.filter(d=>daily.complete(d)).map(d=>d.date));
   for(const a of o.archives||[])if(a.status==="Audited")hidden.add(a.date)
-  const funds = audit || main ? mainMoney(s, today) : null;
+  const working = audit || main ? require("./business").workingDays(s,today) : new Map();
+  const funds = audit || main ? mainMoney(s, today,working) : null;
   const auditorLike = role === "Auditor" || (customRole && access.actions.includes("dailyAudit"));
   const visible=d=>!auditorLike||d===today||!hidden.has(d)
   const g = rights(u,s),
@@ -1509,7 +1510,7 @@ function view(s, u, access) {
     settings: audit || main ? o.settings : undefined,
     differences:o.differences.filter(x=>audit||role===x.counter+" cashier"),
     ...(audit?{custody:o.days.filter(a=>admin||a.owner===u.user).map(a=>({date:a.date,owner:a.owner,held:custody.held(a),transit:a.status==="Submitted"?a.hold:0,disputed:o.handovers.find(h=>h.id===a.handover)?.status==="Disputed"})),auditors:admin?s.users.filter(x=>x.active&&(x.roles||[x.role]).includes("Auditor")).map(x=>x.user):[]}:{}),
-    workingCash: audit || main ? o.workingCash : undefined,
+    workingCash: audit || main ? funds?.funded ?? o.workingCash : undefined,
     availableFloat: funds?.working,
     mainDrawer: funds?.available,
     mainBeforeReservations: funds?.drawer,
@@ -1544,6 +1545,7 @@ function view(s, u, access) {
       audit || main
         ? {
             ...x,complete:!!daily.complete(x),
+            ...(working.has(x.date)?{workingCash:working.get(x.date).total}:{}),
             snapshot: snapshot
               ?.filter((i) => allowed(i.store))
               .map((i) => ({ ...i, cost: g.cost ? i.cost : undefined })),

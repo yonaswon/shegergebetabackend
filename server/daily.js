@@ -161,10 +161,11 @@ function apply(ctx, day, alert, post, record) {
       ]);
       r.received += amount;
       r.history.push({ user, time, amount, kind: "Received" });
-      o.workingCash = (o.workingCash ?? day?.opening ?? 0) + amount;
+      o.workingCash = (o.workingCash ?? day?.workingCash ?? 0) + amount;
+      if(day) day.workingCash=o.workingCash;
       alert(["Admin"], "Main confirmed reserve receipt");
     }
-    record(c.op, { request: r.id });
+    record(c.op, { request: r.id, amount:money(c.amount) });
     return c.op;
   }
   if (
