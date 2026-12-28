@@ -1,5 +1,5 @@
 // Build work from its authoritative source. An alert read receipt never closes a task.
-const { rights } = require("./inventory");
+const { rights, locationsOf } = require("./inventory");
 
 function project(s, u, access, today) {
   if (s.opsReplica) return s.inboxReplica || { items: [], alerts: [] };
@@ -9,7 +9,7 @@ function project(s, u, access, today) {
     admin = role === "Admin",
     can = (a) => admin || access.actions.includes(a),
     audit = admin || can("dailyAudit"),
-    customRole = !["Admin","Finance & Accounting","Main cashier","Butcher cashier","Bar","Chef","F&B","Stock","Purchaser","HR","Auditor","Waiter"].includes(role),
+    customRole = !["Admin","Finance & Accounting","Main cashier","Butcher cashier","Bar","Chef","F&B","Stock","HR","Waiter"].includes(role),
     main = admin || role === "Main cashier" || (customRole && (can("receiveCash") || can("dayOps"))),
     butcher = admin || role === "Butcher cashier" || (customRole && (can("dispatchCash") || can("submitCount"))),
     grants = rights(u,s),
@@ -65,20 +65,31 @@ function project(s, u, access, today) {
     });
   }
 
+  if(admin)for(const e of s.fixedAssets?.events||[]){
+    if(e.kind!=="Damage" || e.penalty)continue;
+    const pending=e.state==="Pending";
+    put("assetDamage",e,"Fixed asset damage · "+e.item,"Stock",pending?"fixedAsset":null,{
+      amount:e.loss??e.estimate,done:!pending,reviewer:e.reviewer,note:e.rejection,
+      details:e.qty+" pcs · "+e.location+" · "+(pending?"Estimated loss":"Reported damage")+(e.note?" · "+e.note:"")
+    });
+  }
   for (const q of o.auditLosses || []) {
-    if (!admin && !(role==="Auditor" && q.actor===user)) continue;
+    if (!admin && !(role === "F&B" || (role === "Finance & Accounting" && q.actor === user))) continue;
     const pending=["Pending","Penalty required"].includes(q.status);
     put("auditLoss",q,(q.kind==="cash"?"Cash":"Stock")+" shortage · "+q.location,
       q.kind==="cash"?"Cash":"Stock",admin && pending ? "decideLoss" : null,{
         date:q.businessDay,amount:q.amount,mine:q.actor===user,done:!pending,
-        details:q.reason+" · "+q.lines.map(l=>l.name+" × "+l.qty/1000+" "+l.unit).join(", "),
+        location:q.location,
+        state:q.status,
+        details:q.reason+" · "+(q.lines||[]).map(l=>l.name+" × "+l.qty/1000+" "+l.unit).join(", ")+(q.rejection?" · "+q.rejection:"")+(q.employee?" · "+q.employee:""),
         reviewer:q.reviewer,note:q.rejection || q.employee
       });
   }
   for (const q of o.walletDeposits || []) {
-    if (!admin && !(role === "Auditor" && q.actor === user)) continue;
+    if (!admin && !(["F&B","Finance & Accounting"].includes(role) && q.actor === user)) continue;
+    if(q.destination==="Main")continue;
     const pending = q.status === "Pending";
-    put("walletDeposit",q,"Auditor deposit · " + q.bank,"Cash",admin && pending ? "reviewDeposit" : null,{
+    put("walletDeposit",q,q.destination==="Admin"?"F&B transfer to Admin":"Finance & Accounting deposit · " + q.bank,"Cash",admin && pending ? "reviewDeposit" : null,{
       amount:q.amount, mine:q.actor===user, done:!pending, details:q.bank+" · "+q.ref,
       reviewer:q.reviewer, note:q.reason, photo:q.photo
     });
@@ -203,9 +214,15 @@ function project(s, u, access, today) {
     const mine = r.actor === user && (!r.requestRole || r.requestRole === role);
     const action = lines || approveAllowed ? "approveRequest" : "transfer";
     const allowed = lines ? approveAllowed : legacyAllowed || approveAllowed;
+    const availableOf = (l) => {
+      const line = (s.stock || []).find(
+        (i) => i.store === "Store" && i.materialId === l.materialId,
+      );
+      return line ? line.q : 0;
+    };
     const title = lines
-      ? r.store + " · " + lines.map((l) => l.name + " · " + l.qty / 1000).join(", ")
-      : r.store + " · " + r.name + " · " + r.qty / 1000;
+      ? r.store + " requests · " + lines.map((l) => l.name + " × " + l.qty / 1000 + " " + (l.unit || "") + " (available " + (l.available ?? availableOf(l)) / 1000 + ")").join(", ")
+      : r.store + " requests · " + r.name + " × " + r.qty / 1000;
     request(
       "supply",
       r,
@@ -214,7 +231,62 @@ function project(s, u, access, today) {
       action,
       r.state === "Requested",
       allowed,
-      { item: r.item, qty: r.qty, mine, lines: lines ? lines.length : 0 },
+      { item: r.item, qty: r.qty, mine, lines: lines ? lines.length : 0, location: r.store, from: r.from || "Store" },
+    );
+  }
+
+  for (const r of s.returns || []) {
+    const sale = (s.sales || []).find((x) => x.id === r.sale);
+    const terminal = (sale && sale.terminal) || r.terminal || "";
+    const station = r.station || ((r.lines || [])[0] || {}).station || "";
+    const isCashier = String(role || "").endsWith("cashier");
+    const cashierMatch = isCashier && role === terminal + " cashier";
+    const requester =
+      r.actor === user ||
+      (r.requestRole && r.requestRole === role) ||
+      (isCashier && r.requestRole === role);
+    const auditor = role === "F&B";
+    if (!(admin || cashierMatch || auditor || requester || (station && role === station))) continue;
+    const pending = r.state === "Received";
+    const rejected = r.state === "Rejected";
+    const items = (r.lines || []).map(
+      (l) =>
+        l.name +
+        " × " +
+        l.n +
+        (l.condition === "Damaged" ? " (damaged)" : "") +
+        (l.restockStores?.length ? " ← " + l.restockStores.join(", ") : ""),
+    );
+    put(
+      "refund",
+      r,
+      (pending ? "Refund requested" : rejected ? "Refund rejected" : "Refund paid") +
+        " · sale #" + r.sale + (station ? " · " + station : ""),
+      "Refunds",
+      (admin || cashierMatch) && pending ? "refund" : null,
+      {
+        date: r.date,
+        amount: r.amount || 0,
+        state: pending ? "Awaiting cashier" : rejected ? "Rejected" : r.state,
+        mine: requester,
+        done: !pending,
+        location: station,
+        terminal,
+        sale: r.sale,
+        refundId: r.id,
+        requestedBy: r.actor,
+        details: [
+          items.join(", "),
+          r.waiterName ? "Waiter " + r.waiterName : "",
+          r.reason ? "Reason " + r.reason : "",
+          rejected && r.rejectReason ? "Rejected: " + r.rejectReason : "",
+          r.refundedBy ? "Paid by " + r.refundedBy : "",
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        reviewer: r.refundedBy || r.rejectedBy || r.reviewedBy,
+        note: r.rejectReason || r.reason,
+      },
     );
   }
 
@@ -382,22 +454,42 @@ function project(s, u, access, today) {
     if (d.status === "Open") {
       if (main && can("dayOps"))
         put("day", d, "Close business day", "Operations", "ops");
+      if (audit && can("approveStock") && d.automaticSales)
+        for (const store of locationsOf(s)) {
+          if (grants[store] === "none" && role !== "F&B" && !admin) continue;
+          const done = checks[store];
+          if (done) continue;
+          put(
+            "stock" + store,
+            d,
+            (store === "Store" ? "Main Store" : store) + " stock audit",
+            "Stock",
+            role === "F&B" ? "opAudit" : "opStock",
+            {
+              date: d.date,
+              done: false,
+              state: "Pending",
+              location: store,
+            },
+          );
+        }
       continue;
     }
     if (audit && can("approveStock"))
-      for (const store of ["Bar", "Butcher"]) {
-        if (grants[store] === "none") continue;
+      for (const store of locationsOf(s)) {
+        if (grants[store] === "none" && role !== "F&B" && !admin) continue;
         const done = checks[store];
         put(
           "stock" + store,
           d,
-          store + " stock audit",
+          (store === "Store" ? "Main Store" : store) + " stock audit",
           "Stock",
-          done ? null : "opStock",
+          done ? null : role === "F&B" ? "opAudit" : "opStock",
           {
             date: d.date,
             done: !!done,
             state: done ? "Completed" : "Pending",
+            location: store,
             reviewer: done?.user,
           },
         );
@@ -421,7 +513,7 @@ function project(s, u, access, today) {
       put(
         "custody",
         d,
-        "Accept Auditor custody",
+        "Accept F&B custody",
         "Cash",
         "takeCustody",
         { amount: d.assignment.amount, done: false, state: "Pending" },

@@ -11,7 +11,7 @@ function positions(s, today) {
     const key = date + "/" + terminal;
     if (!groups.has(key)) groups.set(key, {
       date, terminal, sales:0, delivery:0, pending:0, refunds:0, received:0,
-      staff:new Map(), matched:0, count:0, latest:0
+      staff:new Map(), matched:0, count:0, latest:0, unpaid:0, recordedBank:0
     });
     return groups.get(key);
   }
@@ -37,7 +37,11 @@ function positions(s, today) {
     staff.pending += pending;
     row.sales += x.due + pending;
     staff.sales += x.due + pending;
-    if (x.state === "Pending") row.unsettled = true;
+    if(x.state==="Pending"){
+      row.unsettled=true;
+      row.unpaid+=Math.max(0,x.due-(x.cash||0)-(x.bank||0));
+    }
+    if(!x.dailyVersion && !cfg[x.terminal])row.recordedBank+=x.bank||0;
   }
   for (const r of s.returns || []) {
     const x = byId.get(r.sale);
@@ -53,11 +57,15 @@ function positions(s, today) {
   }
   for (const [date, feed] of Object.entries(s.transferFeed || {}))
     for (const terminal of counters) if (feed[terminal]?.rows.length) get(date,terminal);
+  const movements=business.counterTransfers(s);
+  const working=business.workingDays(s,today);
+  for(const date of movements.keys())if(date>=cfg.since)get(date,"Main");
   for (const receipt of ops.cashCollections || []) {
     const row = get(receipt.businessDay,receipt.terminal);
     row.received += receipt.amount;
     row.acceptedBy = receipt.actor;
     row.lastId = receipt.id;
+    row.confirmedDeficit=receipt.deficit;
   }
   for (const {date} of [...groups.values()])
     for (const terminal of counters) get(date,terminal);
@@ -78,12 +86,28 @@ function positions(s, today) {
     const mapped = cfg[terminal];
     const verified = feed?.synced && feed.id === mapped && !feed.failed;
     row.transfers = mapped ? (verified ? sum(feed.rows,"amount") : null) : 0;
+    const movement=movements.get(date);
+    row.sent=movement?.[terminal].sent||0;
+    row.incoming=movement?.[terminal].incoming||0;
+    row.adjusted=row.transfers==null?null:row.transfers-row.matched+row.sent-row.incoming;
+    if(terminal==="Main" && working.has(date)){
+      const {opening,total,closing}=working.get(date);
+      row.working={opening,total,closing};
+    }
     row.mapped = !!mapped;
     row.synced = verified ? feed.synced : null;
     row.net = row.transfers == null ? null :
-      row.sales - row.pending - row.transfers + row.matched - row.refunds - (row.shortage||0);
+      row.sales - row.pending - row.unpaid - row.recordedBank - row.adjusted - row.refunds - (row.shortage||0);
     row.remaining = row.net == null ? null : row.net - row.received;
-    row.audited = !!legacy || (!!row.lastId && row.remaining === 0 && !row.pending && !row.unsettled);
+    if(terminal==="Butcher" && row.remaining<0){
+      row.difference=-row.remaining;
+      row.remaining=0;
+    }
+    row.deficit=terminal==="Main" && row.remaining<0 && !row.received && !!row.working;
+    row.audited = !!legacy || (!row.difference && !!row.lastId && (row.remaining===0 ||
+      (row.deficit && row.confirmedDeficit===row.remaining)) && !row.pending && !row.unsettled);
+    if(movement?.pending || row.pending)row.audited=false;
+    if(row.audited && row.deficit)row.remaining=0;
     if (legacy) {
       row.acceptedBy = legacy.user;
       row.received = legacy.amount;
@@ -94,36 +118,52 @@ function positions(s, today) {
       day && !day.automaticSales ? "Use the original audit" :
       day?.assignment || ops.differences.some(x=>x.date===date && x.counter===terminal && !x.resolved) ? "Resolve custody review" :
       ops.late.some(x=>x.original?.date===date && x.original?.terminal===terminal && !x.resolved) ? "Review late vouchers" :
-      ops.transfers.some(x=>x.date===date && ["Disputed","In transit"].includes(x.status)) ? "Resolve cash transfer" :
-      !row.count && !row.refunds && !row.transfers && !row.lastId ? "No sales" :
+      movement?.pending ? "Resolve cash transfer" :
+      !row.count && !row.refunds && !row.transfers && !row.sent && !row.incoming && !row.lastId ? "No sales" :
       row.lossPending ? "Awaiting shortage decision" :
       row.pending ? "Awaiting discount approval" :
       row.unsettled ? "Awaiting cashier payment" :
       row.deliveryReview ? "Awaiting delivery review" :
       mapped && (!verified || feed.synced < row.latest ||
         (date === today && Date.now() - feed.synced > 60000)) ? "Refresh PayProof" :
-      row.remaining < 0 ? "Review cash difference" : "";
+      row.difference || (row.remaining < 0 && !row.deficit) ? "Review cash difference" : "";
     return row;
   }).sort((a,b)=>b.date.localeCompare(a.date) || counters.indexOf(a.terminal)-counters.indexOf(b.terminal));
 }
 
-function wallet(s, actor) {
-  const received = sum((s.ops.cashCollections || []).filter(x=>x.actor===actor),"amount");
-  const deposits = (s.ops.walletDeposits || []).filter(x=>x.actor===actor);
+function butcherAvailable(s,date){
+  const row=positions(s,date).find(r=>r.date===date && r.terminal==="Butcher");
+  const reserved=sum(s.ops.transfers.filter(t=>t.from==="Butcher" && t.status==="Pending"),"amount");
+  return Math.max(0,(row?.remaining||0)-reserved);
+}
+
+// Account 1140 belongs to the team. Actors identify who posted each entry.
+function wallet(s) {
+  const received = sum(s.ops.cashCollections || [],"amount");
+  const deposits = s.ops.walletDeposits || [];
   const balance = received - sum(deposits.filter(x=>x.status==="Approved"),"amount");
   const pending = sum(deposits.filter(x=>x.status==="Pending"),"amount");
-  return {actor, balance, pending, available:balance-pending};
+  return {actor:"F&B", balance, pending, available:balance-pending};
+}
+
+function teamDeposit(row,user) {
+  if(row.actor===user) return row;
+  const {photo,ref,reason,...entry}=row;
+  return entry;
 }
 
 function project(s,u,today) {
   const admin = u.role==="Admin";
-  const visible = x=>admin || x.actor===u.user;
-  const receipts = (s.ops.cashCollections || []).filter(visible).reverse();
-  const deposits = (s.ops.walletDeposits || []).filter(visible).map(({photo,...row})=>row).reverse();
-  const actors = admin ? [...new Set(receipts.map(r=>r.actor))] : [u.user];
+  const shared = admin || ["F&B","Finance & Accounting"].includes(u.role);
+  const receipts = shared ? [...(s.ops.cashCollections || [])].reverse() : [];
+  const deposits = shared ? (s.ops.walletDeposits || []).map(({photo,...row})=>
+    admin ? row : teamDeposit(row,u.user)).reverse() : [];
+  const funds=business.mainMoney(s,today);
+  const waiterCash=s.people.filter(p=>p.role==="Waiter" && p.cash>0).map(p=>({name:p.name,amount:p.cash}));
   return {
-    rows:positions(s,today), wallets:actors.map(actor=>wallet(s,actor)), receipts, deposits,
-    working:business.mainMoney(s,today)?.working ?? 0,
+    ...(admin?{waiterCash}:{}),
+    rows:positions(s,today), wallets:shared ? [wallet(s)] : [], receipts, deposits,
+    working:funds?.working ?? -sum(waiterCash,"amount"),
     banks:admin ? [] : s.bankAccounts.filter(a=>a.active!==false).map(a=>[a.id,bankLabel(a)])
   };
 }
@@ -139,35 +179,58 @@ function apply({s,c,d,u,admin,check,find,add,journal,balance,money,canAct}) {
     const reason = String(c.reason||"").trim().slice(0,200);
     check(c.decision==="Approved" || (c.decision==="Rejected" && reason),"Choose a decision and explain any rejection");
     if (c.decision==="Approved") {
-      check(wallet(s,row.actor).balance >= row.amount,"Insufficient auditor balance");
-      row.journal = journal("Auditor deposit · "+row.bank+" · "+row.ref,
+      check(wallet(s).balance >= row.amount,"Insufficient Finance & Accounting balance");
+      if(row.destination==="Admin")
+        row.journal=journal("F&B cash handed to Admin #"+row.id,[[1140,-row.amount],[1000,row.amount]]).id;
+      else row.journal = journal("Finance & Accounting deposit · "+row.bank+" · "+row.ref,
         [[1140,-row.amount],[1040,row.amount]],{bankAccount:row.account}).id;
     }
     Object.assign(row,{status:c.decision,reason,reviewedAt:time,reviewer:u.user,reviewDate:d});
-    return "Auditor deposit #"+row.id+" "+c.decision;
+    return "Finance & Accounting deposit #"+row.id+" "+c.decision;
   }
-  check(u.role==="Auditor" && canAct("dailyAudit"),"Auditor required");
+  check(["Finance & Accounting","F&B"].includes(u.role),"Finance & Accounting required");
   if (c.op==="acceptCounter") {
     const row = positions(s,d).find(x=>x.date===c.businessDay && x.terminal===c.terminal);
     check(row && !row.block,row?.block || "Choose a cashier day");
     const amount = money(c.amount,true);
-    check(amount===row.remaining && (c.lastId || 0)===(row.lastId || 0),"Cash changed. Review the counter again");
+    if(row.deficit)check(c.deficit===row.remaining,"Deficit changed. Review the counter again");
+    check(amount===Math.max(0,row.remaining) && (c.lastId || 0)===(row.lastId || 0),"Cash changed. Review the counter again");
     const account = row.terminal==="Main" ? 1010 : 1020;
     const drawer = account===1010 ? business.mainMoney(s,d) : null;
-    const working = drawer?.working || 0;
+    const working = Math.max(0,drawer?.working || 0);
     const reserved = sum(o.transfers.filter(t=>t.from===row.terminal && t.status==="Pending"),"amount");
     check(!amount || balance(account)-working-reserved >= amount,"Not enough drawer cash after retaining working money");
     const memo = "Cashier audit · "+row.date+" · "+row.terminal;
     const entry = amount ? journal(memo,[[account,-amount],[1140,amount]]) : null;
     add(receipts,{businessDay:row.date,terminal:row.terminal,amount,time,staff:row.staff,
+      deficit:row.deficit?row.remaining:undefined,sent:row.sent,incoming:row.incoming,adjusted:row.adjusted,
       sales:row.sales,transfers:row.transfers,delivery:row.delivery,matched:row.matched,
       refunds:row.refunds,shortage:row.shortage||0,working,journal:entry?.id});
     notify(o,[row.terminal+" cashier","Admin"],memo+" accepted by "+u.user,d);
     return memo;
   }
-  check(c.op==="depositWallet","Unknown wallet operation");
+  check(["depositWallet","fundMain","sendAdmin"].includes(c.op),"Unknown wallet operation");
   const amount = money(c.amount);
-  check(amount<=wallet(s,u.user).available,"Amount exceeds unreserved auditor balance");
+  check(amount<=wallet(s).available,"Amount exceeds unreserved Finance & Accounting balance");
+  if(c.op==="fundMain"){
+    const day=o.days.find(x=>x.date===d);
+    check(day?.automaticSales && day.status==="Open","Choose an open business day");
+    const entry=journal("F&B funding Main working cash",[[1140,-amount],[1010,amount]]);
+    o.workingCash=(o.workingCash??day.workingCash??0)+amount;
+    day.workingCash=o.workingCash;
+    add(o.events,{kind:"F&B working cash",from:1140,to:1010,amount,time,journal:entry.id});
+    add(deposits,{destination:"Main",amount,bank:"Main working cash",ref:"Journal #"+entry.id,
+      status:"Approved",requestedAt:time,reviewedAt:time,journal:entry.id});
+    return "Working cash funded from F&B";
+  }
+  if(c.op==="sendAdmin"){
+    const note=String(c.note||"").trim();
+    check(note && note.length<=250,"Enter a note up to 250 characters");
+    const row=add(deposits,{destination:"Admin",amount,bank:"Admin",ref:note,
+      photo:receiptPhoto(c.photo,true,check),status:"Pending",requestedAt:time});
+    notify(o,["Admin"],"F&B transfer to Admin #"+row.id+" · "+u.user,d);
+    return "F&B transfer to Admin #"+row.id;
+  }
   const account = find(s.bankAccounts,c.account);
   check(account.active!==false,"Choose an active company bank account");
   const ref = String(c.ref||"").trim().toUpperCase();
@@ -177,7 +240,7 @@ function apply({s,c,d,u,admin,check,find,add,journal,balance,money,canAct}) {
     !o.handovers.some(x=>x.status!=="Disputed" && x.parts.some(p=>p.bank && duplicate(p))),"Bank reference already submitted");
   const row = add(deposits,{amount,account:account.id,bank:bankLabel(account),ref,
     photo:receiptPhoto(c.photo,true,check),status:"Pending",requestedAt:time});
-  notify(o,["Admin"],"Auditor bank deposit #"+row.id+" · "+u.user,d);
-  return "Auditor deposit #"+row.id;
+  notify(o,["Admin"],"Finance & Accounting bank deposit #"+row.id+" · "+u.user,d);
+  return "Finance & Accounting deposit #"+row.id;
 }
-module.exports = {project,apply,positions};
+module.exports = {project,apply,positions,butcherAvailable,teamDeposit};

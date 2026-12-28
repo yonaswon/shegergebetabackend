@@ -136,7 +136,7 @@ function registerStationPermissions(st) {
 
 function rolePermissions(st) {
   const key = slug(st.id);
-  const keys = ["tickets.view", "tickets.advance", "tickets.station." + key];
+  const keys = ["tickets.view", "tickets.advance", "tickets.station." + key, "sales.return.receive"];
   if (st.ownInventory) {
     keys.push(
       "inventory.view",

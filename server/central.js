@@ -105,7 +105,9 @@ if (!process.env.SG_TEST_ROOT && !process.env.SG_DB && (!process.env.SG_PORT || 
 let pending = Buffer.alloc(0);
 let smsPendingEnqueued = false;
 function officeReplicaFor(user, role) {
+  if(role==="Supervisor")throw Error("Office replica unavailable");
   const r = store.load();
+  if(role!=="Admin")delete r.fixedAssets;
   const u0 = r.users.find((x) => x.user === user && x.active);
   if (!u0 || role.endsWith("cashier") || !(u0.roles || [u0.role]).includes(role))
     throw Error("Office replica unavailable");
@@ -125,12 +127,15 @@ function officeReplicaFor(user, role) {
       agentModel: r.gemini.agentModel,
     };
   if (role !== "Admin" && r.ops) {
-    r.ops.walletDeposits = (r.ops.walletDeposits || []).filter(x=>role==="Auditor" && x.actor===user);
-    if (role !== "Auditor") {
+    const auditRole = role === "F&B";
+    const walletRole = role === "Finance & Accounting" || role === "F&B";
+    const {teamDeposit} = require("./cashier-audit");
+    r.ops.walletDeposits = walletRole ? (r.ops.walletDeposits || []).map(x=>teamDeposit(x,user)) : [];
+    if (!auditRole) {
       delete r.ops.stockAudits;
       r.ops.auditLosses=(r.ops.auditLosses||[]).map(({businessDay,kind,location,amount,status})=>({businessDay,kind,location,amount,status}));
     }
-    if (role !== "Auditor")
+    if (!walletRole)
       r.ops.cashCollections = (r.ops.cashCollections || []).map(({businessDay,terminal,amount})=>({businessDay,terminal,amount}));
   }
   r.officeReplica = true;
@@ -144,6 +149,7 @@ function officeReplicaFor(user, role) {
 }
 function replicaFor(user, role) {
   const r = store.load();
+  if(role!=="Admin")delete r.fixedAssets;
   const u0 = r.users.find((x) => x.user === user && x.active);
   if (!u0 || !role.endsWith("cashier") || !(u0.roles || [u0.role]).includes(role))
     throw Error("Only cashier accounts can provision terminals");
@@ -351,9 +357,9 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       if(role!=="Admin")throw Error("Administrator required");
       return {employees:await require("./transfer-feed").employees(state.payproof)}
     }
-    if(!state.dailyConfig||!(role==="Admin"||role==="Auditor"||role.endsWith("cashier")||accessKeys().includes("sales.daily.report")))throw Error("Permission denied");
+    if(!state.dailyConfig||!(role==="Admin"||role==="F&B"||role.endsWith("cashier")||accessKeys().includes("sales.daily.report")))throw Error("Permission denied");
     const feed=require("./transfer-feed");
-    if ((role==="Auditor" || role==="Admin") && c.businessDay && c.businessDay < today &&
+    if ((role==="F&B" || role==="Admin") && c.businessDay && c.businessDay < today &&
         /^\d{4}-\d{2}-\d{2}$/.test(c.businessDay) && c.businessDay >= state.dailyConfig.since &&
         state.sales.some(x=>require("./business").saleDate(state.dailyConfig,x)===c.businessDay))
       feed.refresh(store,state,c.businessDay).catch(()=>{});
@@ -372,7 +378,8 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   }
   if(op==="invoiceEvidence"){
     const a=state.ops.invoiceReviews?.[c.date];
-    if(!(role==="Admin"||role==="Auditor"&&accessOf(state,role).actions.includes("dailyAudit")&&!state.ops.archives?.some(a=>a.date===c.date&&a.status==="Audited")&&!state.ops.days.some(a=>a.date===c.date&&require("./daily").complete(a)))||!a?.history.some(h=>h.hash===c.hash)||!/^[0-9a-f]{64}$/.test(c.hash))throw Error("No authorized invoice evidence");
+    const allowed = role==="Admin" || (accessOf(state,role).actions.includes("dailyAudit")&&!state.ops.archives?.some(a=>a.date===c.date&&a.status==="Audited")&&!state.ops.days.some(a=>a.date===c.date&&require("./daily").complete(a)));
+    if(!allowed||!a?.history.some(h=>h.hash===c.hash)||!/^[0-9a-f]{64}$/.test(c.hash))throw Error("No authorized invoice evidence");
     return {pdf:state.ops.invoiceFiles[c.hash]};
   }
   if (["printers","printReceipt","printTest","parse"].includes(op)) {
@@ -412,7 +419,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       store.run(user,c,false,payments,role);return {...store.view(user,role),roleOptions};
     }
     if(c.action==="operations"&&c.op==="invoiceUpload"){
-      if(!accessOf(state,role).actions.includes("dailyAudit"))throw Error("Auditor required");
+      if(!accessOf(state,role).actions.includes("dailyAudit"))throw Error("Daily audit permission required");
       store.run(user,c,false,require("../desktop/parse")({base64:c.pdf}),role);
       return {...store.view(user,role),roleOptions};
     }
@@ -436,8 +443,8 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   if (op === "push") {
     if (!u.role.endsWith("cashier")) {
       if (
-        ["fetchProof", "extractReceipt"].includes(c.action) ||
-        (c.action === "dailySales" && ["acceptCounter","depositWallet","reviewDeposit","approveStation","recordLoss","decideLoss","closeCounter"].includes(c.op)) ||
+        ["fixedAsset", "fetchProof", "extractReceipt"].includes(c.action) || (c.action==="asset" && c.op==="buy") ||
+        (c.action === "dailySales" && ["acceptCounter","depositWallet","reviewDeposit","fundMain","sendAdmin","approveStation","recordLoss","decideLoss","closeCounter"].includes(c.op)) ||
         (c.action === "operations" && c.op === "invoiceUpload") ||
         (c.action === "collect" && c.grouped) ||
         (c.action === "settle" && c.proof)
@@ -542,6 +549,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
     r.users = [u];
     // Account credentials are only consumed by the paired Windows terminal.
 
+    delete r.fixedAssets;
     r.roles = { [u.role]: r.roles[u.role] };
     r.syncedAt=new Date().toISOString();
     const grants=require("./inventory").rights(u, r);

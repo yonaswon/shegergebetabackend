@@ -35,7 +35,7 @@ function run({s,day,c,role,user,time,op,check,why,move,record,alert,add,find,mon
  const o=s.ops
  const issue=counter=>o.differences.find(x=>x.date===day.date&&x.counter===counter&&!x.resolved)
  const collect=op==="verify"&&drawers.map(label).includes(c.section)
- const owns=()=>check(!day.owner||day.owner===user,"This date belongs to another Auditor")
+ const owns=()=>check(!day.owner||day.owner===user,"This date belongs to another F&B")
  if(day.legacyCustody){
  move(1120,1140,day.legacyCustody,"Migrate verified cashier receipts")
  record("Imported custody",{owner:day.owner,amount:day.legacyCustody})
@@ -47,14 +47,14 @@ function run({s,day,c,role,user,time,op,check,why,move,record,alert,add,find,mon
  check(["Closed","Review"].includes(day.status)&&day.owner)
  why()
  if(op==="assignCustody"){
- check(admin&&!day.assignment&&day.owner!==c.to&&s.users.some(x=>x.user===c.to&&x.active&&(x.roles||[x.role]).includes("Auditor")),"Choose another active Auditor")
+ check(admin&&!day.assignment&&day.owner!==c.to&&s.users.some(x=>x.user===c.to&&x.active&&(x.roles||[x.role]).includes("F&B")),"Choose another active F&B")
  day.assignment={from:day.owner,to:c.to,amount:held(day),user,time,reason}
  record("Custody assigned",{from:day.owner,to:c.to,amount:day.assignment.amount})
  alert([],"Custody transfer awaiting receipt")
- Object.assign(o.alerts.at(-1),{person:c.to,forRole:"Auditor"})
+ Object.assign(o.alerts.at(-1),{person:c.to,forRole:"F&B"})
  }else{
  const a=day.assignment
- check(a?.to===user&&a.amount===held(day)&&role==="Auditor","Assigned Auditor required")
+ check(a?.to===user&&a.amount===held(day)&&role==="F&B","Assigned F&B required")
  if(!c.reject){check(money(c.amount,true)===a.amount,"Confirm the full cash amount");day.owner=user}
  record(c.reject?"Custody transfer rejected":"Custody transfer received",{...a,originalTime:a.time,time,reason})
  delete day.assignment
@@ -73,7 +73,7 @@ function run({s,day,c,role,user,time,op,check,why,move,record,alert,add,find,mon
  const x=find(o.differences,c.id)
  check((role===counter+" cashier"||admin)&&x===issue(counter)&&amount===expected,"Responsible cashier must present the correct amount")
  Object.assign(x,{resolved:time,cashier:user,response:reason,corrected:amount})
- alert(["Auditor"],counter+" recount ready")
+ alert(["F&B"],counter+" recount ready")
  }
  record(op,{counter,amount,expected})
  return reason
@@ -84,7 +84,7 @@ function run({s,day,c,role,user,time,op,check,why,move,record,alert,add,find,mon
  check(!day.legacyReview||reason,"Document the historical custody review")
  }
  if(op==="releaseReceipts"){
- if(held(day))move(1140,1120,held(day),"Auditor returned collections")
+ if(held(day))move(1140,1120,held(day),"F&B returned collections")
  delete day.owner
  }
  if(op==="submit"){

@@ -18,7 +18,7 @@ let enrichmentIdleWaiters = [];
 const ENRICHMENT_QUEUE_LIMIT = 5000;
 const ENRICHMENT_DELAY_MS = Number(process.env.SG_SMS_ENRICH_DELAY_MS || 250);
 const PARSED_SCHEMA_VERSION = 2;
-const READ_ROLES = new Set(["Admin", "Finance & Accounting", "Auditor"]);
+const READ_ROLES = new Set(["Admin", "Finance & Accounting", "F&B"]);
 
 function resolveDbPath() {
   if (process.env.SG_SMS_DB) return process.env.SG_SMS_DB;

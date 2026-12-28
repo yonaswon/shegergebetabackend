@@ -188,7 +188,7 @@ function apply(ctx, day, alert, post, record) {
   if (c.op === "startAudit") {
     check(
       auditor && (!day.owner || day.owner === user),
-      "Another Auditor owns this day",
+      "Another F&B owns this day",
     );
     day.owner = user;
     day.startedAt ??= time;
@@ -199,7 +199,7 @@ function apply(ctx, day, alert, post, record) {
   const decision = ["invoiceApprove", "invoiceReject"].includes(c.op);
   check(
     decision ? admin : auditor && (!day.owner || day.owner === user),
-    "Assigned Auditor required",
+    "Assigned F&B required",
   );
   if (!decision) day.owner = user;
   o.invoiceReviews ??= {};
@@ -244,7 +244,7 @@ function apply(ctx, day, alert, post, record) {
         "Explain rejection",
       );
       a.status = "Needs review";
-      alert(["Auditor"], "Invoice correction required");
+      alert(["F&B"], "Invoice correction required");
     } else {
       check(
         decision

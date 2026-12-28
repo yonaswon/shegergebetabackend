@@ -195,8 +195,28 @@ function query(s, u, day, params = {}) {
       };
     });
   const visible = new Set(stock.map((i) => i.id));
+  // Scope the ledger before calculating balances, counts and 50-row pages.
+  const group = String(params.materialGroup || "");
+  const byCategory = group && group !== "all";
+  const allowedMaterials = new Set();
+  if (byCategory) {
+    const parents = new Map((s.materialCategories || []).map(g=>[g.id,g.parentId]));
+    for (const material of s.materials || []) {
+      let id = material.materialCategory;
+      const seen = new Set();
+      let include = group === "special" ? !!material.special :
+        group === "none" && !parents.has(id);
+      while (!include && parents.has(id) && !seen.has(id)) {
+        seen.add(id);
+        include = String(id) === group;
+        id = parents.get(id);
+      }
+      if (include) allowedMaterials.add(material.materialId);
+    }
+  }
   const lines = stock.filter(
     (i) =>
+      (!byCategory || allowedMaterials.has(i.materialId)) &&
       (!params.store || params.store === i.store) &&
       (!params.item || (params.item === i.name && params.unit === i.unit)),
   );
@@ -240,7 +260,7 @@ function query(s, u, day, params = {}) {
     }
     if (
       !balances.has(m.stockId) &&
-      (m.stockId || params.item || (params.store && params.store !== m.store))
+      (m.stockId || byCategory || params.item || (params.store && params.store !== m.store))
     )
       continue;
     const type = m.type || "Unclassified";

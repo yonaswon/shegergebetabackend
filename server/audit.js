@@ -122,18 +122,18 @@ function summary(s, date, today) {
         "Cash & custody",
         "Verify " + counter + " historical cash",
         done ? "done" : reviewable ? "action" : "blocked",
-        done ? "Accepted by " + (checks[counter]?.user || checks[counter + " cash"]?.user || "Auditor") : rec.cashierClosed ? "Cashier closed · waiting for receipt review" : "No saved cashier closing",
-        { section: "cash", action: "archiveReceipt", owner: "Auditor", amount: counter === "Main" ? rec.main || 0 : rec.countedButcher || 0, done },
+        done ? "Accepted by " + (checks[counter]?.user || checks[counter + " cash"]?.user || "F&B") : rec.cashierClosed ? "Cashier closed · waiting for receipt review" : "No saved cashier closing",
+        { section: "cash", action: "archiveReceipt", owner: "F&B", amount: counter === "Main" ? rec.main || 0 : rec.countedButcher || 0, done },
       );
     }
     if (meal || s.meals?.history?.some((x) => x.date === date && x.state !== "Cancelled")) {
       const done = !!checks["Employee allowances"];
-      item("allowances", "Sales & payments", "Employee allowances", done ? "done" : reviewable ? "action" : "blocked", done ? "Reviewed" : "Review employee allowances", { section: "sales", action: "archiveMeals", owner: "Auditor", done });
+      item("allowances", "Sales & payments", "Employee allowances", done ? "done" : reviewable ? "action" : "blocked", done ? "Reviewed" : "Review employee allowances", { section: "sales", action: "archiveMeals", owner: "F&B", done });
     }
     const submitted = rec.status === "Submitted" || rec.status === "Audited";
-    item("legacy-submit", "Handover & sign-off", "Submit historical audit", submitted ? "done" : "action", submitted ? "Submitted by " + (rec.submittedBy || "Auditor") : "Verify both drawers and submit", { section: "handover", action: "archiveSubmit", owner: "Auditor", done: submitted });
+    item("legacy-submit", "Handover & sign-off", "Submit historical audit", submitted ? "done" : "action", submitted ? "Submitted by " + (rec.submittedBy || "F&B") : "Verify both drawers and submit", { section: "handover", action: "archiveSubmit", owner: "F&B", done: submitted });
     const audited = rec.status === "Audited";
-    item("admin-confirm", "Handover & sign-off", "Admin confirmation", audited ? "done" : rec.status === "Submitted" ? "awaiting_admin" : "blocked", audited ? "Confirmed by " + (rec.reviewedBy || "Admin") : rec.status === "Submitted" ? "Independent Admin review" : "Wait for Auditor submission", { section: "handover", action: "archiveConfirm", owner: "Admin", done: audited });
+    item("admin-confirm", "Handover & sign-off", "Admin confirmation", audited ? "done" : rec.status === "Submitted" ? "awaiting_admin" : "blocked", audited ? "Confirmed by " + (rec.reviewedBy || "Admin") : rec.status === "Submitted" ? "Independent Admin review" : "Wait for F&B submission", { section: "handover", action: "archiveConfirm", owner: "Admin", done: audited });
     const required = items.filter((x) => x.key !== "admin-confirm").length;
     const done = items.filter((x) => x.done).length;
     return finish({
@@ -144,7 +144,7 @@ function summary(s, date, today) {
     });
   }
 
-  // Cash close / counts is informational for the Auditor and actionable for others.
+  // Cash close / counts is informational for the F&B and actionable for others.
   const closedOk = !!rec && ["Closed", "Review", "Submitted", "Audited"].includes(rec.status);
   item(
     "close",
@@ -164,7 +164,7 @@ function summary(s, date, today) {
       "Cash differences",
       unresolved.length ? "action" : "done",
       unresolved.length ? unresolved.length + " drawer count difference(s) awaiting recount" : "All differences resolved",
-      { section: "cash", action: "cash", owner: "Auditor", count: unresolved.length, done: !unresolved.length },
+      { section: "cash", action: "cash", owner: "F&B", count: unresolved.length, done: !unresolved.length },
     );
   }
 
@@ -195,7 +195,7 @@ function summary(s, date, today) {
       done
         ? "Accepted by " + checks[key].user + " · ETB " + ((checks[key].amount || amount) / 100).toFixed(2)
         : closedOk ? "ETB " + (amount / 100).toFixed(2) + " to count and accept" : "Available after cashier close",
-      { section: "cash", action: "cash", counter, owner: "Auditor", amount, done },
+      { section: "cash", action: "cash", counter, owner: "F&B", amount, done },
     );
   };
   cashItem("Main");
@@ -203,7 +203,7 @@ function summary(s, date, today) {
 
   const checkItem = (key, group, label, section, text, extra = {}) => {
     const done = !!checks[key];
-    item(key, group, label, done ? "done" : reviewable ? "action" : "blocked", done ? "Confirmed by " + (checks[key].user || "Auditor") : closedOk ? text || "Review the list and confirm" : "Available after cashier close", { section, action: "verify", owner: "Auditor", done, ...extra });
+    item(key, group, label, done ? "done" : reviewable ? "action" : "blocked", done ? "Confirmed by " + (checks[key].user || "F&B") : closedOk ? text || "Review the list and confirm" : "Available after cashier close", { section, action: "verify", owner: "F&B", done, ...extra });
   };
   const unverified = shifts.filter((t) => t.unverified);
   item(
@@ -212,7 +212,7 @@ function summary(s, date, today) {
     "Waiter shifts & returns",
     checks.Waiters ? "done" : unverified.length ? "action" : reviewable ? "action" : "blocked",
     checks.Waiters ? "Confirmed by " + checks.Waiters.user : unverified.length ? unverified.length + " automatic return(s) waiting verification" : closedOk ? shifts.length + " shift(s) on this day" : "Available after cashier close",
-    { section: "sales", action: "verify", owner: "Auditor", count: unverified.length, done: !!checks.Waiters },
+    { section: "sales", action: "verify", owner: "F&B", count: unverified.length, done: !!checks.Waiters },
   );
 
   checkItem("Sales", "Sales & payments", "Sales & receipts", "sales", "Review all vouchers and totals");
@@ -228,7 +228,7 @@ function summary(s, date, today) {
       "Delivery apps",
       done ? "done" : reviewable ? "action" : "blocked",
       done ? apps.length + " app(s) confirmed" : confirmed + " of " + apps.length + " apps confirmed · ETB " + (sum(apps, "total") / 100).toFixed(2),
-      { section: "delivery", action: "delivery", owner: "Auditor", count: apps.length - confirmed, amount: sum(apps, "total"), done, confirmed, total: apps.length },
+      { section: "delivery", action: "delivery", owner: "F&B", count: apps.length - confirmed, amount: sum(apps, "total"), done, confirmed, total: apps.length },
     );
   }
 
@@ -242,7 +242,7 @@ function summary(s, date, today) {
       "PT costs & funding",
       done ? "done" : reviewable ? "action" : "blocked",
       done ? "Confirmed by " + checks["PT costs"].user : activeCosts.length + " cost(s) · ETB " + (sum(activeCosts, "amount") / 100).toFixed(2) + " · " + activeDep.length + " deposit(s)",
-      { section: "pt", action: "verify", owner: "Auditor", count: activeCosts.length, amount: sum(activeCosts, "amount"), done },
+      { section: "pt", action: "verify", owner: "F&B", count: activeCosts.length, amount: sum(activeCosts, "amount"), done },
     );
   }
 
@@ -252,7 +252,7 @@ function summary(s, date, today) {
     let state = done ? "done" : inv?.status === "Awaiting Admin" ? "awaiting_admin" : reviewable ? "action" : "blocked";
     let text = done ? "Confirmed" : inv?.status === "Awaiting Admin" ? "Exception awaiting Admin" : closedOk ? (inv?.report ? "Report uploaded · compare and confirm" : "Upload cutter PDF or confirm no invoices") : "Available after cashier close";
     if (inv?.status === "Confirmed" || inv?.status === "No invoices") { state = "done"; text = inv.status; }
-    item("Invoice", "Invoice reconciliation", "Invoice reconciliation", state, text, { section: "invoice", action: "invoice", owner: "Auditor", done, hash: inv?.report?.hash });
+    item("Invoice", "Invoice reconciliation", "Invoice reconciliation", state, text, { section: "invoice", action: "invoice", owner: "F&B", done, hash: inv?.report?.hash });
   }
 
   for (const store of ["Bar", "Butcher"]) {
@@ -262,8 +262,8 @@ function summary(s, date, today) {
       "Stock",
       store + " stock audit",
       done ? "done" : closedOk && rec?.status !== "Open" ? "action" : "blocked",
-      done ? "Confirmed by " + (checks[store].user || "Auditor") : closedOk ? "Review count, wastage and pending reports" : "Available after cashier close",
-      { section: "stock", action: "stock", owner: "Auditor", store, done },
+      done ? "Confirmed by " + (checks[store].user || "F&B") : closedOk ? "Review count, wastage and pending reports" : "Available after cashier close",
+      { section: "stock", action: "stock", owner: "F&B", store, done },
     );
   }
 
@@ -279,15 +279,15 @@ function summary(s, date, today) {
     "Handover & sign-off",
     "Submit revenue handover",
     handoverDone ? "done" : reviewable && allChecks && !rec?.assignment ? "action" : "blocked",
-    handoverDone ? "Submitted by " + (rec?.actor || rec?.owner || "Auditor") : allChecks ? "ETB " + ((rec?.hold || 0) / 100).toFixed(2) + " ready to hand over" : "Complete all required checks first",
-    { section: "handover", action: "submit", owner: "Auditor", amount: rec?.hold || 0, done: handoverDone },
+    handoverDone ? "Submitted by " + (rec?.actor || rec?.owner || "F&B") : allChecks ? "ETB " + ((rec?.hold || 0) / 100).toFixed(2) + " ready to hand over" : "Complete all required checks first",
+    { section: "handover", action: "submit", owner: "F&B", amount: rec?.hold || 0, done: handoverDone },
   );
   item(
     "admin-confirm",
     "Handover & sign-off",
     "Admin confirmation",
     audited && fullyDone ? "done" : submitted || inv?.status === "Awaiting Admin" ? "awaiting_admin" : "blocked",
-    audited && fullyDone ? "Confirmed by " + (rec.admin || "Admin") : submitted ? "Review handover and confirm receipt" : inv?.status === "Awaiting Admin" ? "Review invoice exception" : "Wait for Auditor submission",
+    audited && fullyDone ? "Confirmed by " + (rec.admin || "Admin") : submitted ? "Review handover and confirm receipt" : inv?.status === "Awaiting Admin" ? "Review invoice exception" : "Wait for F&B submission",
     { section: "handover", action: "confirm", owner: "Admin", done: audited && fullyDone },
   );
 

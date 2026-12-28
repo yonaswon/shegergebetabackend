@@ -12,8 +12,10 @@ function ledger(s,date,store) {
   const approved = (s.ops.stockAudits || []).filter(a=>a.store===store && a.businessDay<date &&
     !s.moves.some(m=>m.store===store && m.date<=a.businessDay && m.id>a.lastMove))
     .sort((a,b)=>b.businessDay.localeCompare(a.businessDay) || b.id-a.id)[0];
+  const materialDefs = new Map((s.materials || []).map((m) => [m.materialId, m]));
   const rows = new Map(s.stock.filter(x=>x.store===store).map(x=>[x.id,{
-    id:x.id, name:x.name, unit:x.unit, materialCategory:x.materialCategory,
+    id:x.id, materialId:x.materialId, name:x.name, unit:x.unit,
+    materialCategory:x.materialCategory ?? materialDefs.get(x.materialId)?.materialCategory ?? null,
     previous:approved?.balances[x.id] ?? null, closing:x.q, incoming:0, outgoing:0,
     transfers:0, sold:0, moves:[], prices:[]
   }]));
@@ -56,7 +58,7 @@ function cashProducts(s, date, terminal) {
     if (sale.terminal!==terminal || sale.deliveryAppId || sale.state!=="Settled" ||
         sale.special?.status==="Pending" || !sale.due || saleDate(s.dailyConfig,sale)!==date) continue;
     for (const l of sale.lines) {
-      const returned = (s.returns||[]).filter(r=>r.sale===sale.id && r.state!=="Cancelled")
+      const returned = (s.returns||[]).filter(r=>r.sale===sale.id && !["Cancelled","Rejected"].includes(r.state))
         .flatMap(r=>r.lines||[]).filter(x=>x.product===l.product).reduce((n,x)=>n+Number(x.n||0),0);
       const max=Math.round((l.n-returned)*1000)-(used.get(sale.id+"-"+l.product)||0);
       if (max>0 && l.price>0 && l.amount>(l.covered||0)) products.push({
@@ -113,7 +115,7 @@ function project(s,out,filters) {
   const stores=locationsOf(s);
   for (const day of s.ops.days) {
     if (!day.automaticSales || day.handover || (day.status==="Audited" && !day.stationAudit)) continue;
-    out.operations.auditDays[day.date]=calendar(s,day,data.rows,day.auditStores || stores);
+    out.operations.auditDays[day.date]=calendar(s,day,data.rows,stores);
   }
   data.losses=losses(s);
   data.employees=s.people.filter(p=>p.active && p.salary>0).map(p=>[p.id,p.name+" · "+p.role]);
@@ -126,7 +128,7 @@ function project(s,out,filters) {
 function apply(ctx) {
   const {s,c,d,u,admin,canAct,check,find,add,journal,stockAccount,dateLocked}=ctx;
   const o=s.ops, time=new Date().toISOString();
-  const auditor=u.role==="Auditor" && canAct("dailyAudit");
+  const auditor=u.role==="F&B" && canAct("dailyAudit");
   const decision=c.op==="decideLoss";
   if (c.op==="closeCounter") {
     const terminal=u.role==="Main cashier"?"Main":u.role==="Butcher cashier"?"Butcher":null;
@@ -135,20 +137,20 @@ function apply(ctx) {
     check(day?.automaticSales && day.date<=d,"Select a valid day");
     check(!losses(s).some(r=>r.businessDay===day.date && unresolved(r)),"Resolve audit shortages before closing");
     const row=positions(s,d).find(r=>r.date===day.date && r.terminal===terminal);
-    check(row?.audited,"The Auditor must accept cash first");
+    check(row?.audited,"The F&B role must accept cash first");
     const closed=day.counterClosures??={};
     check(!closed[terminal] || closed[terminal].receipt!==row.lastId,"Already closed");
     closed[terminal]={actor:u.user,time,receipt:row.lastId};
     return terminal+" cashier closed · "+day.date;
   }
-  check(decision?admin:auditor,"Permission denied");
+  check(decision?admin:auditor || (c.op==="recordLoss" && c.kind==="cash" && u.role==="Finance & Accounting"),"Permission denied");
   const history=o.auditLosses??=[];
   const request=decision?find(history,c.id):null;
   const date=request?.businessDay || c.businessDay;
   const day=o.days.find(x=>x.date===date);
   check(day?.automaticSales && date<=d && !dateLocked(s,date) &&
     !["Submitted","Audited"].includes(day.status),"Choose an open audit date");
-  const stores=day.auditStores || locationsOf(s);
+  const stores=locationsOf(s);
   const loc=request?.location || c.location;
   if (c.op==="approveStation") {
     check(stores.includes(loc),"Invalid inventory");
@@ -174,15 +176,16 @@ function apply(ctx) {
     }
   } else {
     check(c.op==="recordLoss" && ["cash","stock"].includes(c.kind) && ["Penalty","Request"].includes(c.decision),"Choose a shortage type");
-    check(typeof c.reason==="string" && c.reason.trim(),"Explain the shortage");
-    check(Array.isArray(c.lines) && c.lines.length && c.lines.length<=100,"List missing products");
+    const amountOnly=c.kind==="cash" && c.lines==null;
+    if(!amountOnly)check(typeof c.reason==="string" && c.reason.trim(),"Explain the shortage");
+    if(!amountOnly)check(Array.isArray(c.lines) && c.lines.length && c.lines.length<=100,"List missing products");
     const cash=c.kind==="cash";
     check(cash?["Main","Butcher"].includes(loc):stores.includes(loc),"Invalid location");
     check(!matching(s,date,c.kind,loc).some(unresolved),"Resolve the open request first");
     check(cash || !review(s,date,loc),"Stock already approved");
-    const choices=cash?cashProducts(s,date,loc):ledger(s,date,loc).rows;
+    const choices=amountOnly?[]:cash?cashProducts(s,date,loc):ledger(s,date,loc).rows;
     const seen=new Set();
-    const lines=c.lines.map(input=>{
+    const lines=(c.lines||[]).map(input=>{
       const key=cash?input.sale+"-"+input.product:input.item;
       check(!seen.has(key),"Combine duplicate lines");seen.add(key);
       const item=cash?choices.find(p=>p.sale===input.sale && p.product===input.product):choices.find(r=>r.id===input.item);
@@ -197,14 +200,14 @@ function apply(ctx) {
       return {sale:item.sale,item:item.id,expected:input.expected,material:cash?undefined:item.name,unit:item.unit,
         product:price.product,name:price.name,price:price.price,units:price.units,qty,amount};
     });
-    const amount=lines.reduce((n,x)=>n+x.amount,0);
-    check(Number.isSafeInteger(amount) && amount===c.amount,"Price changed. Check the total");
+    const amount=amountOnly?c.amount:lines.reduce((n,x)=>n+x.amount,0);
+    check(Number.isSafeInteger(amount) && amount>0 && amount===c.amount,"Price changed. Check the total");
     if (cash) {
       const row=positions(s,d).find(r=>r.date===date && r.terminal===loc);
       check(row && !row.block && amount<=row.remaining,"Shortage exceeds available cash or the counter needs review");
     }
     loss=add(history,{businessDay:date,location:loc,kind:c.kind,amount,lines,requestedAt:time,
-      reason:c.reason.trim().slice(0,250),status:"Pending"});
+      reason:amountOnly?"Cash shortage":c.reason.trim().slice(0,250),status:"Pending"});
     if (c.decision==="Request") {
       notify(o,["Admin"],"Review "+loc+" shortage #"+loss.id,d);
       return "Shortage requested #"+loss.id;
@@ -213,8 +216,8 @@ function apply(ctx) {
 
   const penalty=c.decision==="Penalty";
   if (penalty) {
-    const person=find(s.people,c.person);
-    check(person.active && person.salary>0,"Select a salaried employee");
+    const person=(s.people||[]).find(p=>p.id===+c.person);
+    check(person && person.active && person.salary>0,"Select an active salaried employee");
     const pen=add(s.penalties,{person:person.id,name:person.name,amount:loss.amount,state:"Approved",
       reason:loc+" shortage · "+date+" · "+loss.reason,evidence:"Audit shortage #"+loss.id,
       auditLoss:loss.id,reviewedBy:u.user,reviewedAt:time});

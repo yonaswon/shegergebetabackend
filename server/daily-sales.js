@@ -732,7 +732,7 @@ function project(s, u, out, report, receipts, balance) {
       canManagePlans:canPerm("allowances.plan.manage"),canAssign:canPerm("allowances.assign"),
       employees:s.people.map(({id,name,role,department,active})=>({id,name,role,department,active}))};
   }
-  const audit = admin || (u.role === "Auditor" && out.actions.includes("dailyAudit"));
+  const audit = admin || u.role === "Finance & Accounting" || (out.actions || []).includes("dailyAudit");
   if (!audit && !report && !waiter && !cashier && !allowanceAccess)
     return { enabled: true };
   const day = out.day;
@@ -791,7 +791,7 @@ function project(s, u, out, report, receipts, balance) {
       }));
     const ownIds = new Set(result.ownSales.map((x) => x.id));
     result.ownReturns = (s.returns || [])
-      .filter((r) => ownIds.has(r.sale))
+      .filter((r) => ownIds.has(r.sale) && !["Cancelled", "Rejected"].includes(r.state))
       .map(({sale, state, lines}) => ({
         sale, state, lines: lines?.map(({product, n}) => ({product, n})),
       }));
@@ -884,6 +884,8 @@ function project(s, u, out, report, receipts, balance) {
     if (!salesByDay.has(row.date)) salesByDay.set(row.date, []);
     salesByDay.get(row.date).push(row);
   }
+  const movements=admin?business.counterTransfers(s):new Map();
+  for(const date of movements.keys())if(date>=cfg.since)dates.add(date);
   const working=admin?business.workingDays(s,day):new Map();
   const funds=admin?business.mainMoney(s,day,working):null;
   for(const date of working.keys()) dates.add(date);
@@ -910,9 +912,9 @@ function project(s, u, out, report, receipts, balance) {
     };
     const row=working.get(date);
     if(row) {
-      summary.mainWorking={opening:row.opening,advances:row.advances,adjustments:row.adjustments,
+      summary.mainWorking={opening:row.opening,advances:row.advances,adjustments:row.adjustments,fromWallet:row.fromWallet||0,
         total:row.total,deficit:row.deficit,closing:row.closing,
-        ...(date===day?{issued:funds.issued,onHand:funds.working}:{})};
+        ...(date===day && funds?{issued:funds.issued,onHand:funds.working}:{})};
     }
     const derivedPayments = [];
     for (const terminal of ["Main", "Butcher"]) {
@@ -951,7 +953,10 @@ function project(s, u, out, report, receipts, balance) {
         if (!deliveryGroups.has(name)) deliveryGroups.set(name, []);
         deliveryGroups.get(name).push(l);
       }
+      const movement=movements.get(date)?.[terminal];
       summary.terminals.push({
+        ...movement,
+        ...(admin && !cfg[terminal]?{unmapped:true}:{}),
         terminal,
         deliveryByApp: [...deliveryGroups.entries()].map(([name, list]) => ({ name, amount: sum(list, (l) => l.amount) })),
         payable: payable + unapprovedCash,

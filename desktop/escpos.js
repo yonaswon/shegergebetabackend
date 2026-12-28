@@ -299,7 +299,7 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
     const name = l.name ?? "";
     const amount = l.amount ?? Math.round((l.price || 0) * (l.n || 0));
     if (mealReceipt) {
-      const left = (t.columnsQty ? qty + " x " : "") + name;
+      const left = (t.columnsQty || Number(l.n) !== 1 ? qty + " x " : "") + name;
       for (const row of wrap(left, W)) lines.push({ text: row });
     } else {
       for (const row of wrap(name, W)) lines.push({ text: row });

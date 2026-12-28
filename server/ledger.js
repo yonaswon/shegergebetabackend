@@ -1,3 +1,4 @@
+const fixedAssets = require("./fixed-assets");
 require("../desktop/runtime/legacy-compat");
 const vipPricing=require("../desktop/ui/vip");
 const deliveryPricing=require("../desktop/ui/delivery-price");
@@ -155,6 +156,7 @@ const accounts = {
   5070: "Depreciation expense",
 };
 const roles = {
+  Supervisor: [],
   Admin: ["*"],
   "Finance & Accounting": [
     "overview",
@@ -175,11 +177,9 @@ const roles = {
   Chef: ["tickets"],
   "Staff Kitchen": ["staffFood", "stock", "request"],
   "Staff Food": ["staffFood"],
-  "F&B": ["stock", "purchases", "tickets", "request", "close"],
+  "F&B": ["overview", "sales", "stock", "purchases", "tickets", "request", "close", "ledger", "reports", "audit"],
   Stock: ["stock", "request"],
-  Purchaser: ["purchases"],
   HR: ["employees", "payroll"],
-  Auditor: ["overview", "sales", "ledger", "reports", "audit"],
   Waiter: [],
 };
 // Every sidebar page is a view. Every state-changing command is an action.
@@ -229,6 +229,7 @@ const operations=require('./operations');
 const pt=require('./pt');
 const auditBoard=require('./audit');
 const ACTION_DEFS = {
+  fixedAsset: "Fixed asset damage and penalties",
   ...operations.defs,
   ptDeposit: "Deposit PT funds (Admin)",
   ptCost: "Record PT cost",
@@ -388,17 +389,15 @@ const LEGACY_ACTIONS = {
 const ACCESS_SCHEMA = 7;
 const ACCESS_EXTENSIONS_V6 = {
   "Finance & Accounting": { views: ["ptcosts"], actions: ["ptCost", "ptReverse"] },
-  Auditor: { views: ["ptcosts"], actions: [] },
+  "F&B": { views: ["ptcosts"], actions: [] },
 };
 const ACCESS_EXTENSIONS_V5 = {
   "Finance & Accounting": {
     views: ["delivery"],
-    actions: ["deliverySettle"],
+    actions: ["deliverySettle", "materialPrice"],
   },
-  Purchaser: { views: [], actions: ["materialPrice"] },
-  "F&B": { views: ["units"], actions: ["materialPrice"] },
+  "F&B": { views: ["units", "delivery"], actions: ["materialPrice"] },
   Stock: { views: ["units"], actions: [] },
-  Auditor: { views: ["delivery"], actions: [] },
 };
 const ACCESS_EXTENSIONS_V7 = {
   HR: {
@@ -432,20 +431,12 @@ const ACCESS_EXTENSIONS_V2 = {
   "Main cashier": { views: [], actions: ["discount"] },
   "Butcher cashier": { views: [], actions: ["discount"] },
   "F&B": {
-    views: ["orders", "suppliers"],
+    views: ["orders", "suppliers", "taxes", "assets", "customers"],
     actions: ["supplier", "order", "receiveOrder"],
   },
   Stock: {
     views: ["orders", "suppliers"],
     actions: ["receiveOrder"],
-  },
-  Purchaser: {
-    views: ["orders", "suppliers", "customers"],
-    actions: ["supplier", "customer", "order", "cancelOrder"],
-  },
-  Auditor: {
-    views: ["taxes", "assets", "suppliers", "customers", "orders"],
-    actions: [],
   },
 };
 const ACCESS_EXTENSIONS_V3 = {
@@ -464,6 +455,7 @@ const ACCESS_EXTENSIONS_V3 = {
       "closePeriod",
       "supplierReturn",
       "extractReceipt",
+      "leave",
     ],
   },
   HR: {
@@ -471,17 +463,12 @@ const ACCESS_EXTENSIONS_V3 = {
     actions: ["employeeDoc", "leave", "reviewLeave", "penalty"],
   },
   "F&B": {
-    views: [],
+    views: ["bankrec", "budgets", "periods", "aging"],
     actions: ["leave", "supplierReturn", "extractReceipt"],
   },
   Stock: {
     views: [],
     actions: ["leave", "supplierReturn", "extractReceipt"],
-  },
-  Purchaser: { views: [], actions: ["leave", "extractReceipt"] },
-  Auditor: {
-    views: ["bankrec", "budgets", "periods", "aging"],
-    actions: [],
   },
 };
 function extendAccess(role, base, table) {
@@ -521,19 +508,18 @@ const nonPosViews = () => VIEW_KEYS.filter((v) => v !== "pos");
 const PERMISSION_SCHEMA = 1;
 const BUILTIN_ROLE_NAMES = new Set(Object.keys(roles));
 const ROLE_PURPOSE = {
+  Supervisor: "In Use damage reports and employee penalties",
   Admin: "Company dashboard, accounting, people and settings",
-  "Finance & Accounting": "Finance, ledger, reports and reconciliation",
+  "Finance & Accounting": "Finance, accounting, purchasing, wallet and reconciliation",
   "Main cashier": "Main counter point of sale and collections",
   "Butcher cashier": "Butcher counter point of sale and collections",
   Bar: "Bar station tickets and requests",
   Chef: "Kitchen station tickets",
   "Staff Kitchen": "Staff food preparation, stock and requests",
   "Staff Food": "Staff food post and meal slips",
-  "F&B": "Food and beverage operations",
+  "F&B": "Food and beverage operations, daily audit and stock verification",
   Stock: "Stock balances, transfers and requests",
-  Purchaser: "Purchasing, suppliers and purchase orders",
   HR: "Employees, leave, penalties and payroll",
-  Auditor: "Daily audit, custody and stock verification",
   Waiter: "Mobile inbox and service requests",
 };
 function validRoleName(value) {
@@ -577,11 +563,85 @@ function permissionMetaFor(role, extra = {}) {
 function adminPermissions() {
   return permissions.allKeys();
 }
+const MERGED_ROLE_TARGETS = { Auditor: "F&B", Purchaser: "Finance & Accounting" };
+function migrateMergedRoles(s) {
+  const aliases = MERGED_ROLE_TARGETS;
+  let changed = false;
+  s.roles ||= {};
+  s.rolePermissions ||= {};
+  s.roleMeta ||= {};
+  s.access ||= {};
+  const roleKeys = (role) => {
+    const saved = s.rolePermissions?.[role];
+    if (Array.isArray(saved)) return permissions.expandDependencies(saved.filter((k) => permissions.isKnown(k)));
+    const cur = s.access?.[role];
+    if (cur) {
+      let base = permissions.permissionsFromLegacy(cur.views || [], cur.actions || [], role);
+      if (role === "F&B" || role === "Auditor") base = [...base, ...(permissions.BUILTIN_EXTRA_PERMISSIONS["F&B"] || [])];
+      return permissions.expandDependencies(base);
+    }
+    const def = defaultAccess(role);
+    return permissions.permissionsFromLegacy(def.views, def.actions, role);
+  };
+  for (const [oldRole, target] of Object.entries(aliases)) {
+    if (!Object.hasOwn(s.roles, oldRole)) continue;
+    changed = true;
+    s.roles[target] ||= Array.isArray(roles[target]) ? [...roles[target]] : [];
+    s.roles[target] = [...new Set([...(s.roles[target] || []), ...(s.roles[oldRole] || [])])];
+    const mergedKeys = permissions.expandDependencies([...new Set([...roleKeys(target), ...roleKeys(oldRole)])]);
+    s.rolePermissions[target] = mergedKeys;
+    s.roleMeta[target] = {
+      ...(s.roleMeta[target] || {}),
+      ...(s.roleMeta[oldRole] || {}),
+      builtin: true,
+      description: ROLE_PURPOSE[target],
+      platforms: ["windows", "android"],
+    };
+    s.access[target] = permissions.deriveLegacyPermissions(mergedKeys);
+    delete s.roles[oldRole];
+    delete s.rolePermissions[oldRole];
+    delete s.roleMeta[oldRole];
+    delete s.access[oldRole];
+  }
+  for (const u of s.users || []) {
+    const hadRoles = Array.isArray(u.roles) && u.roles.length;
+    const originalList = hadRoles ? u.roles : u.role ? [u.role] : [];
+    const mapped = [...new Set(originalList.map((r) => aliases[r] || r))];
+    if (u.role && aliases[u.role]) {
+      u.role = aliases[u.role];
+      changed = true;
+    }
+    if (hadRoles) {
+      if (u.role && !mapped.includes(u.role)) mapped.unshift(u.role);
+      if (mapped.length !== u.roles.length || mapped.some((r, i) => r !== u.roles[i])) {
+        u.roles = mapped;
+        changed = true;
+      }
+    }
+  }
+  for (const alert of s.ops?.alerts || []) {
+    if (Array.isArray(alert.who)) {
+      const next = [...new Set(alert.who.map((r) => aliases[r] || r))];
+      if (next.join("|") !== alert.who.join("|")) {
+        alert.who = next;
+        changed = true;
+      }
+    }
+    if (alert.forRole && aliases[alert.forRole]) {
+      alert.forRole = aliases[alert.forRole];
+      changed = true;
+    }
+  }
+  if (changed || s.roleMergeVersion !== 1) s.roleMergeVersion = 1;
+  return changed;
+}
 function normalizeAccess(s) {
   s.access ||= {};
   s.roles ||= {};
   s.rolePermissions ||= {};
   s.roleMeta ||= {};
+  migrateMergedRoles(s);
+  s.roles.Supervisor ??= [];
   const from = s.accessSchema || 1;
   const migrating = !s.permissionSchema;
   for (const role of Object.keys(s.roles)) {
@@ -775,7 +835,7 @@ function saleReturnedMilli(s, saleId, line) {
   let total = 0;
   const sale = s.sales.find((x) => x.id === saleId);
   for (const r of s.returns || []) {
-    if (r.sale !== saleId || r.state === "Cancelled") continue;
+    if (r.sale !== saleId || ["Cancelled", "Rejected"].includes(r.state)) continue;
     if (Array.isArray(r.lines)) {
       for (const l of r.lines)
         if (l.product === line.product) total += milli(l.n);
@@ -830,6 +890,9 @@ function create(file) {
   db.exec("CREATE TABLE IF NOT EXISTS meal_exceptions(time TEXT, date TEXT, actor TEXT, target INTEGER, detail TEXT)");
   const changeSeq = () => db.prepare("select coalesce(max(id),0) as seq from change_events").get().seq;
   const notifyChange = () => db.prepare("insert into change_events(at) values(?)").run(Date.now());
+  db.prepare(
+    "update sessions set role = case role when 'Auditor' then 'F&B' when 'Purchaser' then 'Finance & Accounting' else role end where role in ('Auditor','Purchaser')",
+  ).run();
   const sessions = {
     put(token, user, platform, role, expires) {
       db.prepare("delete from sessions where expires<=?").run(Math.floor(Date.now() / 1000));
@@ -887,6 +950,7 @@ function create(file) {
       }
     }
     if (state) {
+      const roleMergeMigrated = !state.roleMergeVersion;
       let menuMigrated = false;
       if (state.menuCategoryVersion !== 1) {
         state.settings ||= {};
@@ -966,8 +1030,9 @@ function create(file) {
       const staffFoodMigrated = staffFoodVersion < 2;
       staffFood.init(state);
       if (staffFoodMigrated) state.staffFoodVersion = 2;
+      if (roleMergeMigrated) state.roleMergeVersion = 1;
       if(migrated && upgrading) state.version++;
-      if (migrated || stationMigrated || staffFoodMigrated || stockWorkspaceMigrated || tableKeysMissing || cashMigrated || allowanceMigrated || menuMigrated) save(state);
+      if (migrated || stationMigrated || staffFoodMigrated || stockWorkspaceMigrated || tableKeysMissing || cashMigrated || allowanceMigrated || menuMigrated || roleMergeMigrated) save(state);
     }
     return state;
   }
@@ -1002,6 +1067,7 @@ function create(file) {
       },
       accessSchema: ACCESS_SCHEMA,
       permissionSchema: PERMISSION_SCHEMA,
+      roleMergeVersion: 1,
       rolePermissions: Object.fromEntries(
         Object.keys(roles).map((r) => [
           r,
@@ -1297,6 +1363,7 @@ function create(file) {
         canPerm = (k) => admin || (access.permissions || []).includes(k),
         requirePerm = (k) => check(canPerm(k), "Permission denied: " + (permissions.get(k)?.label || k) + " (" + k + ")"),
         need = () => {};
+      if(u.role==="Supervisor")check(c.action==="fixedAsset","Permission denied");
       const capability=({specialSale:'sale',matchSpecial:'settle',employeeSale:'sale',collect:"settle",declarePayment:"settle",moveVisit:"settle",closeVisit:"settle",openDay:"close",assignVisit:"settle",replenish:"replace",materialUpdate:"stock"})[c.action]||c.action;
       check(c.action==="dailySales"||c.action==="operations"||canAct(capability), "Permission denied: " + (ACTION_DEFS[c.action] || c.action));
       // A review records a new decision, even when an older client sends the request date.
@@ -1598,6 +1665,7 @@ function create(file) {
           unit: i.unit,
           qty: n,
           reason,
+          actor: user || "",
         });
       };
       const balance = (a) =>
@@ -1682,6 +1750,10 @@ function create(file) {
       if(flow?.post)c={action:"purchase",date:d,version:c.version,key:c.key,...flow.post};
       if(flow&&!flow.post)detail=flow.detail;
       else switch (c.action) {
+        case "fixedAsset":
+          check(!enqueue && d===day() && (admin || u.role==="Supervisor"),"Use Admin or Supervisor online today");
+          detail=fixedAssets.apply({s,c,admin,add,check,find,journal,money,u,d});
+          break;
         case "dailySales":
           check(!cashierQueue&&d===day(),"Use current business day online");
           if (["approveStation","recordLoss","decideLoss","closeCounter"].includes(c.op)) {
@@ -1689,7 +1761,7 @@ function create(file) {
             detail=require("./station-audit").apply({s,c,d,u,admin,canAct,check,find,add,journal,stockAccount,dateLocked});
             break;
           }
-          if (["acceptCounter","depositWallet","reviewDeposit"].includes(c.op)) {
+          if (["acceptCounter","depositWallet","reviewDeposit","fundMain","sendAdmin"].includes(c.op)) {
             check(!enqueue && s.dailyConfig, "Connect to the server with daily sales enabled");
             detail = require("./cashier-audit").apply({s,c,d,u,admin,check,find,add,journal,balance,money,canAct});
             break;
@@ -1707,7 +1779,7 @@ function create(file) {
           require("./meals").configure({s,c,d,add,money,find,check,notify:operations.notify});break;
         case "operations":
           check(!cashierQueue,"Online only");
-          detail=operations.apply({s,c,d,today:day(),user,u,check,find,add,journal,balance,money,qty,qtyFor,verified,canAct});break;
+          detail=operations.apply({s,c,d,today:day(),user,u,check,find,add,journal,transferJournal:(date,m,l)=>post(s,user,date,m,l,{operation:c.key}),balance,money,qty,qtyFor,verified,canAct});break;
         case "ptDeposit": case "ptCost": case "ptReverse": case "ptCategory":
           check(!cashierQueue,"PT entries require a connection");
           detail=pt.apply({action:c.action,s,c,d,today:day(),user,role:u.role,admin,check,find,add,journal,balance,money,name});break;
@@ -1737,6 +1809,7 @@ function create(file) {
             existing.markup = markup;
             existing.commission = commission;
             deliveryPricing.configureFixed(s, existing, c.fixedPrices);
+            deliveryPricing.configureDefaults(s, existing, c.defaultProducts);
             detail = existing.name;
           } else {
             check(
@@ -1751,8 +1824,10 @@ function create(file) {
               markup,
               commission,
               fixedPrices: {},
+              defaultProducts: [],
             });
             deliveryPricing.configureFixed(s, app, c.fixedPrices);
+            deliveryPricing.configureDefaults(s, app, c.defaultProducts);
             detail = app.name;
           }
           break;
@@ -3385,7 +3460,17 @@ function create(file) {
             check(salvage<net,"Salvage value must be less than cost");
             check(!s.purchases.some(b=>b.tag===tag&&b.state!=="Reversed"),"Asset tag already registered");
             const asset=add(s.purchases,{kind:"Asset",tag,item:name(c.item),store:name(c.location),unit:"asset",qty:1000,supplier,supplierId,tin,ref,net,vat,invoice,lifeMonths,salvage,accumulated:0,depreciationMonths:0,lastDepreciated:"",documents:[],state:"Paid"});
-            const paid=paidPurchaseJournal("Equipment · "+tag+" · "+ref,[[1200,net]]);
+            const memo="Equipment · "+tag+" · "+ref;
+            let paid;
+            if(c.op==="buy"){
+              check(admin && !enqueue && d===day(),"Admin online required");
+              check(net===money(c.price)*Number(c.qty),"Check purchase total");
+              const account=Number(c.source);
+              check([1000,1040].includes(account) && balance(account)>=net,"Insufficient safe or bank balance");
+              asset.qty=Number(c.qty)*1000;
+              detail=fixedAssets.apply({s,c,admin,add,check,find,journal,money,u,d,purchase:asset});
+              paid={account,entry:journal(memo,[[1200,net],[account,-net]])};
+            }else paid=paidPurchaseJournal(memo,[[1200,net]]);
             asset.paymentAccount=paid.account;
             asset.journalId=paid.entry.id;
             asset.journal=paid.entry.id;
@@ -3547,6 +3632,7 @@ function create(file) {
             ["Unpaid", "Recorded", "Paid"].includes(b.state) && !s.closed.includes(b.date),
             "Only recorded bills in open periods can be reversed",
           );
+          check(!b.fixedId,"Use the fixed asset register for linked equipment");
           check(!b.accumulated, "Asset has depreciation posted. Use disposal workflow.");
           check(!b.orderId, "PO-linked receipts are corrected through the purchase order workflow");
           check(!(s.supplierReturns || []).some(r => r.purchaseId === b.id && r.state === "Posted"),
@@ -3766,11 +3852,11 @@ function create(file) {
               x.state !== "Reversed" &&
               x.date.slice(0, 7) < c.month &&
               x.lastDepreciated !== c.month &&
-              (x.accumulated || 0) < x.net - (x.salvage || 0) &&
+              fixedAssets.remaining(x) > fixedAssets.salvage(x) &&
               (x.depreciationMonths || 0) < (x.lifeMonths || 60),
           )) {
-            const base = Math.floor((a.net - (a.salvage || 0)) / (a.lifeMonths || 60));
-            const remaining = a.net - (a.salvage || 0) - (a.accumulated || 0);
+            const base = Math.floor((fixedAssets.bookCost(a) - fixedAssets.salvage(a) - (a.opening ? (a.openingDepreciation||0) : 0)) / (a.lifeMonths || 60));
+            const remaining = fixedAssets.remaining(a) - fixedAssets.salvage(a);
             const leftMonths = (a.lifeMonths || 60) - (a.depreciationMonths || 0);
             const amount = leftMonths <= 1 ? remaining : Math.min(base, remaining);
             if (amount > 0) {
@@ -4419,13 +4505,34 @@ function create(file) {
               new Set(c.cart.map((row) => +row[0])).size === c.cart.length,
             "Combine duplicate sale lines",
           );
+          const saleCart = c.cart.map(([pid, n]) => [+pid, n]);
+          if (deliveryApp) {
+            for (const item of deliveryApp.defaultProducts || []) {
+              const pid = +item.productId;
+              const qty = Number(item.qty);
+              check(
+                Number.isInteger(pid) &&
+                  pid > 0 &&
+                  Number.isInteger(qty) &&
+                  qty >= 1 &&
+                  qty <= 1000,
+                "Check the delivery app default products",
+              );
+              const existing = saleCart.find((row) => row[0] === pid);
+              if (existing) {
+                if (existing[1] < qty) existing[1] = qty;
+              } else {
+                saleCart.push([pid, qty]);
+              }
+            }
+          }
           let total = 0,
             cost = 0,
             lines = [],
             priceVariance = 0,
             id = Math.max(s.saleHighWater||0,s.sales.at(-1)?.id || 0) + 1;
           const quotedCatalog = Array.isArray(c.catalog) ? c.catalog : null;
-          for (let [pid, n] of c.cart) {
+          for (let [pid, n] of saleCart) {
             const current = find(s.products,pid);
             const quoted = quotedCatalog?.find(x=>+x.id===+pid);
             const p = productsV2.versionFor(s,current,quoted);
@@ -4442,8 +4549,12 @@ function create(file) {
             const basePrice = quoted ? quoted.price : p.price;
             const vipFixed = vip ? (saleRates.fixedPrices?.[pid] ?? saleRates.fixedPrices?.[String(pid)]) : undefined;
             const vipRate = vip && vipFixed == null ? vipPricing.rate(saleRates,terminal,pid) : null;
-            const deliveryFixed = deliveryApp ? (deliveryApp.fixedPrices?.[pid] ?? deliveryApp.fixedPrices?.[String(pid)]) : undefined;
-            const unitPrice = vip?vipPricing.price(saleRates,terminal,pid,basePrice):deliveryApp?deliveryPricing.price(deliveryApp,pid,basePrice):basePrice;
+            const defaultProduct = deliveryApp ? deliveryPricing.defaultFor(deliveryApp, pid) : null;
+            const deliveryApplyMarkup = defaultProduct ? defaultProduct.applyMarkup !== false : true;
+            const deliveryFixed = deliveryApp && deliveryApplyMarkup
+              ? (deliveryApp.fixedPrices?.[pid] ?? deliveryApp.fixedPrices?.[String(pid)])
+              : undefined;
+            const unitPrice = vip?vipPricing.price(saleRates,terminal,pid,basePrice):deliveryApp?deliveryPricing.price(deliveryApp,pid,basePrice,deliveryApplyMarkup):basePrice;
             check(!p.age||Number(c.ageConfirmed?.[pid])===p.age,"Confirm minimum age before sale");
             let used = p.recipe.map(([item, q]) => {
               const scaled = Math.round(q * n);
@@ -4480,7 +4591,16 @@ function create(file) {
               name: p.name,
               price: unitPrice,
               ...(vip?{basePrice,vipRate,vipFixed}:{}),
-              ...(deliveryApp?{basePrice,deliveryFixed:deliveryFixed??null,deliveryMarkup:deliveryFixed==null?(deliveryApp.markup||0):null}:{}),
+              ...(deliveryApp?{
+                basePrice,
+                deliveryFixed:deliveryApplyMarkup?(deliveryFixed??null):null,
+                deliveryMarkup:deliveryApplyMarkup?(deliveryFixed==null?(deliveryApp.markup||0):null):0,
+                ...(defaultProduct?{
+                  deliveryDefault:true,
+                  deliveryDefaultQty:+defaultProduct.qty,
+                  deliveryApplyMarkup,
+                }:{}),
+              }:{}),
               catalogPrice: current.price,
               buyingValue:simple?Math.round((require("./staff-prices").price(s,current)??0)*n):undefined,
               n,
@@ -4665,7 +4785,7 @@ function create(file) {
             "Wrong counter",
           );
           check(
-            (x.dailyVersion&&x.mode==="daily"&&!x.special&&x.date===d&&x.state==="Settled"&&!s.returns.some(r=>r.sale===x.id)||x.state==="Pending"||x.tender==="delivery"&&x.state==="Settled"&&!(x.deliverySettled||0)||x.mealInfo&&x.state==="Settled"&&x.date===d&&!x.bank&&!s.returns.some(r=>r.sale===x.id)) && !dateLocked(s,x.date) && (x.journal||x.mealInfo&&!x.due&&!x.cost),
+            (x.dailyVersion&&x.mode==="daily"&&!x.special&&x.date===d&&x.state==="Settled"&&!s.returns.some(r=>r.sale===x.id&&!["Cancelled","Rejected"].includes(r.state))||x.state==="Pending"||x.tender==="delivery"&&x.state==="Settled"&&!(x.deliverySettled||0)||x.mealInfo&&x.state==="Settled"&&x.date===d&&!x.bank&&!s.returns.some(r=>r.sale===x.id&&!["Cancelled","Rejected"].includes(r.state))) && !dateLocked(s,x.date) && (x.journal||x.mealInfo&&!x.due&&!x.cost),
             "Only pending open sales can be cancelled",
           );
           let tickets = s.tickets.filter((t) => t.sale === x.id);
@@ -4959,270 +5079,29 @@ function create(file) {
           break;
         }
         case "return": {
-          let x = find(s.sales, c.id);
-          check(admin||u.role==="Bar"||x.mealInfo&&canAct("correctMeal"),"Bar return only");
-          check(
-            ["Settled", "Partly refunded"].includes(x.state) &&
-              (x.due > 0||x.mealInfo&&!dateLocked(s,x.date)),
-            "Only paid, settled sales with a refundable balance qualify",
-          );
-          check(
-            !u.role.endsWith("cashier") || u.role === x.terminal + " cashier",
-            "Wrong counter",
-          );
-          check(x.special?.status!=="Pending","Review special discount first");
-          if(x.mealInfo)check(!dateLocked(s,x.date),"Original meal locked");
-          const requested =
-            Array.isArray(c.items) && c.items.length
-              ? c.items
-              : x.lines.map((l) => ({
-                  product: l.product,
-                  n: l.n,
-                  condition: "Sealed",
-                }));
-          check(
-            requested.length > 0 && requested.length <= 50,
-            "Choose at least one item to return",
-          );
-          const seen = new Set();
-          let lines = [],
-            totalUnits = 0,
-            grossTotal = 0;
-          for (const row of requested) {
-            const product = +row.product;
-            check(!seen.has(product), "Combine repeated return items");
-            seen.add(product);
-            const sl = x.lines.find((l) => l.product === product);
-            check(sl, "Item is not on this sale");
-            if (u.role === "Bar")
-              check(sl.station === "Bar", "Bar can receive bar items only");
-            const raw = String(row.n ?? "");
-            check(
-              /^\d{1,6}(\.\d{1,3})?$/.test(raw),
-              "Enter a return quantity with up to 3 decimals",
-            );
-            const nMilli = milli(raw),
-              lineMilli = milli(sl.n);
-            check(nMilli > 0, "Enter a positive return quantity");
-            if (sl.unit !== "kg")
-              check(nMilli % 1000 === 0, "Return whole pieces only");
-            const prior = saleReturnedMilli(s, x.id, sl);
-            check(
-              nMilli <= lineMilli - prior,
-              "Return quantity exceeds the unreturned quantity",
-            );
-            const condition = row.condition === "Damaged" ? "Damaged" : "Sealed";
-            const gross = Math.round((sl.amount * nMilli) / lineMilli);
-            let restored=0,staffCost=0
-            if(x.mealInfo&&sl.covered){
-              const previous=s.returns.filter(r=>r.sale===x.id&&r.state!=="Cancelled").flatMap(r=>r.lines).filter(l=>l.product===product)
-              const priorCovered=previous.reduce((a,l)=>a+l.restored,0)
-              const left=sl.covered-priorCovered
-              const remainingGross=Math.round(sl.amount*(lineMilli-prior-nMilli)/lineMilli)
-              restored=row.covered?Math.min(left,gross):Math.max(0,left-remainingGross)
-              staffCost=Math.round(sl.staffCost*(priorCovered+restored)/sl.covered)-Math.round(sl.staffCost*priorCovered/sl.covered)
-            }
-            let cost = 0,
-              restock = [];
-            if (condition === "Sealed") {
-              for (const z of sl.used || []) {
-                const rawQty = (z.q * nMilli) / lineMilli;
-                const rq = Math.round(rawQty);
-                check(
-                  Math.abs(rawQty - rq) < 1e-6,
-                  "This return quantity cannot be represented in recipe units",
-                );
-                const value = Math.round(z.value*(prior+nMilli)/lineMilli) - Math.round(z.value*prior/lineMilli);
-                if (rq > 0) {
-                  const returnedStock = find(s.stock, z.item);
-                  movement(z.item, rq, "Sealed return · sale #" + x.id);
-                  fifo.receive(s, returnedStock, rq, value, "Sealed return · sale #" + x.id, d);
-                  restock.push({
-                    item: z.item,
-                    qty: rq,
-                    value,
-                    store: returnedStock.store,
-                  });
-                  cost += value;
-                }
-              }
-            }
-            lines.push({
-              product,
-              name: sl.name,
-              n: nMilli / 1000,
-              unit: sl.unit || "piece",
-              station: sl.station,
-              condition,restored,staffCost:condition==="Sealed"?staffCost:0,
-              gross,
-              cost,
-              restock,
+          const result = require("./refunds").request({
+            s, c, d, user, u, admin, check, find, add,
+            canAct, name, dateLocked,
+            productRulesAt: productsV2.at,
+            movement, fifo, journal, balance, stockLinesByStore, cashEvent,
+          });
+          detail = result.detail;
+          if (c.direct === true && u.role === "Butcher cashier" && result.ret) {
+            detail += " - " + require("./refunds").decide({
+              s, c: { ...c, id: result.ret.id, decision: "Approve" }, d, user, u, admin,
+              check, find, add, canAct, dateLocked, productRulesAt: productsV2.at,
+              movement, fifo, journal, balance, stockLinesByStore, cashEvent,
             });
-            totalUnits += nMilli / 1000;
-            grossTotal += gross;
           }
-          check(lines.length, "Choose at least one item to return");
-          check(
-            totalUnits <= s.settings.cap &&
-              s.returns
-                .filter((r) => r.date === d && r.state !== "Cancelled")
-                .reduce((a, r) => a + r.n, 0) +
-                totalUnits <=
-                s.settings.daily,
-            "Return cap exceeded",
-          );
-          const saleTotal = saleGross(x);
-          const allDone = x.lines.every((l) => {
-            const addMilli = lines
-              .filter((r) => r.product === l.product)
-              .reduce((a, r) => a + milli(r.n), 0);
-            return saleReturnedMilli(s, x.id, l) + addMilli === milli(l.n);
-          });
-          const priorReturns = s.returns.filter(
-            (r) => r.sale === x.id && r.state !== "Cancelled",
-          );
-          const reservedAmount = priorReturns
-            .filter((r) => r.state === "Received")
-            .reduce((a, r) => a + (r.amount || 0), 0);
-          const reservedTax = priorReturns
-            .filter((r) => r.state === "Received")
-            .reduce((a, r) => a + (r.tax || 0), 0);
-          const returnedGross = priorReturns.reduce(
-            (a, r) => a + (Number.isFinite(r.gross) ? r.gross : saleTotal),
-            0,
-          );
-          const available = Math.max(
-            0,
-            x.due - (x.refundedAmount || 0) - reservedAmount,
-          );
-          const remainingGross = Math.max(1, saleTotal - returnedGross);
-          const amount = x.mealInfo?lines.reduce((a,l)=>a+l.gross-l.restored,0):allDone
-            ? available
-            : Math.min(
-                available,
-                Math.round((available * grossTotal) / remainingGross),
-              );
-          check(amount<=available,"Refund exceeds personal payment");
-          const availableTax = Math.max(
-            0,
-            x.tax - (x.refundedTax || 0) - reservedTax,
-          );
-          const tax = allDone
-            ? availableTax
-            : available > 0
-              ? Math.min(
-                  availableTax,
-                  Math.round((availableTax * amount) / available),
-                )
-              : 0;
-          const ret = add(s.returns, {
-            sale: x.id,
-            terminal: x.terminal,
-            lines,
-            n: totalUnits,
-            gross: grossTotal,
-            amount,
-            tax,
-            cost: lines.reduce((a, l) => a + l.cost, 0),
-            reason: name(c.reason),
-            state: "Received",
-          });
-          if(x.mealInfo)operations.notify(s.ops,["Admin","Auditor","Finance & Accounting"],"Review employee meal return #"+ret.id,d);
-          else operations.notify(s.ops,[x.terminal+" cashier","Admin"],"Refund awaiting approval · sale #"+x.id+" · ETB "+ret.amount/100,d,"refund:"+ret.id);
-          detail = "Sale #" + x.id + " · ETB " + ret.amount / 100;
           break;
         }
         case "refund": {
-          let r = find(s.returns, c.id),
-            x = find(s.sales, r.sale);
-          check(
-            !u.role.endsWith("cashier") || x.terminal + " cashier" === u.role,
-            "Wrong counter",
-          );
-          if(x.mealInfo){check(canAct("correctMeal"),"Employee reversal approval required");check(!dateLocked(s,x.date),"Original meal locked")}
-          check(r.state === "Received", "Already refunded or not received");
-          check(
-            ["Settled", "Partly refunded", "Refunded"].includes(x.state),
-            "Check the original sale status",
-          );
-          check(
-            !x.bank || x.replaced,
-            "Pay the waiter replacement before refunding a bank-paid sale",
-          );
-          let amount, tax, cost;
-          if (Array.isArray(r.lines)) {
-            amount = r.amount || 0;
-            tax = r.tax || 0;
-            cost = r.cost || 0;
-          } else {
-            // Old whole-order returns had not moved stock yet.
-            amount = x.due - (x.refundedAmount || 0);
-            tax = x.tax - (x.refundedTax || 0);
-            cost = 0;
-            for (const l of x.lines)
-              for (const z of l.used) {
-                movement(z.item, z.q, "Return #" + x.id);
-                fifo.restore(s, find(s.stock, z.item), z.layers, "Return #" + x.id, d);
-                cost += z.value;
-              }
-            r.lines = x.lines.map((l) => ({
-              product: l.product,
-              name: l.name,
-              n: l.n,
-              condition: "Sealed",
-              gross: l.amount,
-              cost: (l.used || []).reduce((a, z) => a + z.value, 0),
-              restock: (l.used || []).map((z) => ({
-                item: z.item,
-                qty: z.q,
-                value: z.value,
-                store: find(s.stock, z.item).store,
-              })),
-            }));
-            r.amount = amount;
-            r.tax = tax;
-            r.cost = cost;
-            r.gross = saleGross(x);
-          }
-          check(
-            x.tender === "delivery" || balance(x.drawer) >= amount,
-            "Insufficient cash in drawer for this refund",
-          );
-          const costRows = [];
-          for (const l of r.lines || [])
-            for (const z of l.restock || []) costRows.push(z);
-          const barGross=r.lines.filter(l=>l.station==="Bar").reduce((total,l)=>total+l.gross,0);
-          const grossReturned=r.lines.reduce((total,l)=>total+l.gross,0);
-          const beverageNet=grossReturned?Math.round((amount-tax)*barGross/grossReturned):0;
-          const staffReversal=r.lines.reduce((a,l)=>a+(l.staffCost||0),0)
-          if(x.mealInfo)x.restored=(x.restored||0)+r.lines.reduce((a,l)=>a+l.restored,0)
-          if (amount || cost)
-            journal("Cash refund · sale #" + x.id + " · return #" + r.id, [
-              [x.tender === "delivery" ? 1070 : x.drawer, -amount],
-              [4010, beverageNet], [4000, amount - tax - beverageNet],
-              [2010, tax],
-              ...stockLinesByStore(costRows),
-              [5000, -cost+staffReversal],[5040,-staffReversal],
-            ]);
-          if(x.mealInfo&&amount)cashEvent("Employee refund",{sale:x.id,employee:x.employee,amount:-amount,drawer:x.drawer});
-          r.state = "Refunded";
-          r.businessDate=d; r.refundAmount=amount; r.refundedBy = user;
-          r.refundedAt = new Date().toISOString();
-          x.refundedAmount = (x.refundedAmount || 0) + amount;
-          x.refundedTax = (x.refundedTax || 0) + tax;
-          const allDone = x.lines.every(
-            (l) => saleReturnedMilli(s, x.id, l) === milli(l.n),
-          );
-          const pending = s.returns.some(
-            (z) => z.sale === x.id && z.state === "Received",
-          );
-          x.state =
-            allDone && !pending
-              ? "Refunded"
-              : x.refundedAmount > 0
-                ? "Partly refunded"
-                : x.state;
-          detail = "Sale #" + x.id + " · ETB " + amount / 100;
+          detail = require("./refunds").decide({
+            s, c, d, user, u, admin, check, find, add,
+            canAct, dateLocked,
+            productRulesAt: productsV2.at,
+            movement, fifo, journal, balance, stockLinesByStore, cashEvent,
+          });
           break;
         }
         case "importReport": {
@@ -5461,6 +5340,15 @@ function create(file) {
       demo: s.demo,
       stations: s.stations || stations.builtins(),
     };
+    if(admin || (u.role==="Supervisor" && hasAction("fixedAsset")))
+      out.fixedAssets=fixedAssets.project(s,admin,user);
+    if(u.role==="Supervisor"){
+      out.settings={company:s.settings.company};
+      delete out.template;
+      delete out.periods;
+      delete out.stations;
+      return out;
+    }
     const roleBuiltin = s.roleMeta?.[u.role]?.builtin !== false;
     const fullPeople = hasView("employees", "attendance", "payroll") ||
       hasAction("person", "employeeDoc", "punch", "payroll", "release");
@@ -5578,6 +5466,10 @@ function create(file) {
     }
     const stationId = stations.stationForRole(s, u.role);
     const stationWorkspaceId = stationId && stationId !== "StaffKitchen" ? stationId : null;
+    const butcherInventory = u.role === "Butcher cashier";
+    const boardStation = stationWorkspaceId || (butcherInventory ? "Butcher" : null);
+    if (boardStation)
+      out.stationBoard = stockOps.stationBoard(s, u, out.day, boardStation);
     const inv=inventory.query(s,u,out.day,filters);
     const {stock,...summary}=inv;
     out.views=out.views.filter(v=>v!=="stock");
@@ -5585,32 +5477,39 @@ function create(file) {
       out.inventory=summary;
       if(!stationWorkspaceId)out.views.push("stock");
     }
-    if(inv.stores.length||stationWorkspaceId||hasView("stock","request","purchases","products","close")||hasAction("purchase","request","order","transfer","approveRequest")||hasPerm("inventory.materials.view","inventory.request.view")){
+    if(inv.stores.length||stationWorkspaceId||butcherInventory||hasView("stock","request","purchases","products","close")||hasAction("purchase","request","order","transfer","approveRequest")||hasPerm("inventory.materials.view","inventory.request.view")){
       const canSeeCost = admin || inv.access.cost || hasAction("materialPrice") || hasPerm("inventory.materials.cost.view");
       out.materials = (s.materials||[]).filter(m=>inv.stores.some(loc=>inv.access[loc]==="write") && !stock.some(i=>i.materialId===m.materialId)).map(m=>{
         const {stockLimits,...visible}=m;
         const {buyingPrice,buyingPriceExact,buyingPriceFactor,buyingUnit,...basic}=visible;
         return canSeeCost?visible:basic;
       });
-      out.stock=stock.map(item=>{
+      const restrictedStock = !!out.stationBoard?.restricted || butcherInventory;
+      const stationStock = butcherInventory
+        ? stock.filter((item) => item.store === "Butcher")
+        : stock;
+      out.stock=stationStock.map(item=>{
         if(canSeeCost)return item;
         const {buyingPriceExact,buyingPriceFactor,...projected}=item;
         return projected;
       });
-      if (stationWorkspaceId === "Bar") {
-        // The bar never receives live stock quantities on its device.
+      if (restrictedStock) {
+        // Restricted station views never receive live stock quantities on the
+        // device. They work from the latest approved audit closing and the
+        // transfers after that closing.
         out.stock = out.stock.map((item) => {
-          const { q, cost, value, batches, status, minimum, batchRemain, nextCost, buyingPrice, buyingUnit, buyingPriceExact, buyingPriceFactor, ...visible } = item;
+          const { q, cost, value, batches, status, minimum, batchRemain, batchValue, nextCost, buyingPrice, buyingUnit, buyingPriceExact, buyingPriceFactor, ...visible } = item;
           return visible;
         });
       }
       out.materialsCatalog = stockOps.materialCatalog(s);
-      if (hasAction("transfer") || stationWorkspaceId) {
+      if (hasAction("transfer") || stationWorkspaceId || butcherInventory) {
         // Lightweight levels used by the transfer preview so every role can see
-        // how much the selected destination already holds. Bar never sees its
-        // own live quantities (it works from approved audit counts).
+        // how much the selected destination already holds. Restricted stations
+        // never see their own live quantities.
+        const ownStore = restrictedStock ? (stationWorkspaceId || "Butcher") : null;
         out.stockAvailability = (s.stock || [])
-          .filter((i) => !(stationWorkspaceId === "Bar" && i.store === "Bar"))
+          .filter((i) => !(ownStore && i.store === ownStore))
           .map((i) => ({
             stockId: i.id,
             materialId: i.materialId,
@@ -5626,7 +5525,7 @@ function create(file) {
       out.availability=Object.fromEntries(stock.map(i=>[i.id,{name:i.name,q:i.q,unit:i.unit}]));
       out.products=out.products.map(p=>p.recipe.some(([id])=>!out.availability[id])?{...p,recipe:[],recipeInputs:[],restrictedRecipe:true}:p);
     }
-    if(["Admin","Finance & Accounting","Auditor"].includes(u.role)){
+    if(["Admin","Finance & Accounting","F&B"].includes(u.role)){
       out.butcherPortions=s.sales.filter(x=>x.terminal==="Butcher"&&x.state!=="Cancelled"&&x.lines.every(l=>l.unit!=="kg")).flatMap(x=>x.lines.map(l=>({
         date:x.date,id:x.id,name:l.name,n:l.n,employee:!!x.employee,
         usage:inv.stores.includes("Butcher")?(l.used||[]).filter(z=>z.store==="Butcher").map(z=>{
@@ -5634,6 +5533,18 @@ function create(file) {
           return [item?.name,z.q,item?.unit]
         }):undefined
       })))
+    }
+    if(out.sales)for(const sale of out.sales){
+      sale.cashier = sale.actor || "";
+      for(const line of sale.lines||[]){
+        const stores = [];
+        for(const z of line.used||[]){
+          const item=(s.stock||[]).find(i=>i.id===z.item);
+          const store=z.store || item?.store || "";
+          if(store && !stores.includes(store)) stores.push(store);
+        }
+        line.sourceStores = stores;
+      }
     }
     if(!admin&&out.sales)for(const sale of out.sales){
       for(const line of sale.lines||[]){
@@ -5645,10 +5556,33 @@ function create(file) {
     if(hasView("stock","request")||hasAction("request","transfer","count","waste","approveRequest")||stationWorkspaceId)
       out.requests=(s.requests||[]).filter(x =>
         admin || hasAction("approveRequest") || inv.stores.includes(x.store) ||
-        (stationWorkspaceId && x.store === stationWorkspaceId) || x.actor === user);
-    if (hasView("stock","request") || hasAction("request","transfer","approveRequest") || stationWorkspaceId) {
+        (stationWorkspaceId && x.store === stationWorkspaceId) ||
+        (butcherInventory && x.store === "Butcher") || x.actor === user);
+    if (out.requests) {
+      const seesStore = admin || hasAction("approveRequest") || inv.stores.includes("Store");
+      out.requests = out.requests.map((r) => ({
+        ...r,
+        from: r.from || "Store",
+        lines: Array.isArray(r.lines)
+          ? r.lines.map((l) => ({
+              ...l,
+              ...(seesStore
+                ? {
+                    available: (() => {
+                      const line = (s.stock || []).find(
+                        (i) => i.store === "Store" && i.materialId === l.materialId,
+                      );
+                      return line ? line.q : 0;
+                    })(),
+                  }
+                : {}),
+            }))
+          : r.lines,
+      }));
+    }
+    if (hasView("stock","request") || hasAction("request","transfer","approveRequest") || stationWorkspaceId || butcherInventory) {
       const canSeeValue = admin || inv.access.cost || hasPerm("inventory.materials.cost.view");
-      const visibleStore = (loc) => admin || hasAction("approveRequest") || inv.stores.includes(loc) || (stationWorkspaceId && loc === stationWorkspaceId);
+      const visibleStore = (loc) => admin || hasAction("approveRequest") || inv.stores.includes(loc) || (stationWorkspaceId && loc === stationWorkspaceId) || (butcherInventory && loc === "Butcher");
       out.stockTransfers = (s.stockTransfers || [])
         .filter(t => visibleStore(t.to) || visibleStore(t.from) || (t.actor === user && visibleStore(t.from)))
         .map(t => ({
@@ -5656,57 +5590,132 @@ function create(file) {
           lines: (t.lines || []).map(({ value, ...line }) => canSeeValue ? { ...line, value } : line),
         }));
     }
-    if (hasView("tickets", "close") || hasAction("ticket", "countCash", "close")) {
+    const ticketsAllowed = !(u.role === "Bar" || (out.stationBoard && out.stationBoard.kind === "custom"));
+    if (ticketsAllowed && (hasView("tickets", "close") || hasAction("ticket", "countCash", "close"))) {
       let list = s.tickets.filter((t) => !stationId || t.station === stationId);
-      if (u.role === "Bar") list = list.slice(-6);
       out.tickets = list.map(t => ({
         ...t,
         tracked: require("./tickets").tracked(s.settings, t, s),
         ingredients: stockOps.ticketRecipe(s, t),
       }));
     }
-    if (stationWorkspaceId)
-      out.stationBoard = stockOps.stationBoard(s, u, out.day, stationWorkspaceId);
     if (admin || hasView("stock") || hasAction("transfer", "stock"))
       out.wastageRecords = (s.wastageRecords || []).filter((r) => admin || inv.stores.includes(r.store));
-    if (
+    const canSeeReturns =
       hasView("refund", "close") ||
-      hasAction("return", "refund")
-    )
-      out.returns = s.returns.filter(
-        (x) =>
-          !u.role.endsWith("cashier") ||
-          u.role ===
-            s.sales.find((a) => a.id === x.sale)?.terminal + " cashier",
-      );
-    if (hasAction("return") && !out.sales)
-      out.returnableSales = s.sales
-        .filter((x) =>
-          ["Settled", "Partly refunded"].includes(x.state) &&
-          (x.lines || []).some((l) => l.station === (stationWorkspaceId || "Bar")))
-        .slice(-100)
-        .map((x) => ({
-          id: x.id,
-          terminal: x.terminal,
-          date: x.date,
-          code: x.code,
-          state: x.state,
-          due: x.due,
-          refundedAmount: x.refundedAmount || 0,
-          tax: x.tax || 0,
-          mealInfo: x.mealInfo ? { name: x.mealInfo.name } : null,
-          lines: (x.lines || []).map((l) => ({
-            product: l.product, name: l.name, n: l.n, unit: l.unit, station: l.station,
-            price: l.price, amount: l.amount, covered: l.covered || 0,
-            taxExempt: !!l.taxExempt,
-          })),
-        }));
-    if(!admin&&out.returns)for(const r of out.returns){
-      if(!inv.access.cost)delete r.cost;
-      for(const line of r.lines||[]){
-        delete line.restock;
-        if(!inv.access.cost){delete line.cost;delete line.staffCost}
+      hasAction("return", "refund") ||
+      u.role === "F&B" ||
+      u.role === "Admin";
+    if (canSeeReturns) {
+      let list = s.returns || [];
+      if (u.role.endsWith("cashier")) {
+        const term = u.role.split(" ")[0];
+        list = list.filter((r) => {
+          const sale = s.sales.find((a) => a.id === r.sale);
+          return ((sale && sale.terminal) || r.terminal || r.station) === term;
+        });
+      } else if (stationWorkspaceId && !admin) {
+        list = list.filter(
+          (r) =>
+            r.station === stationWorkspaceId ||
+            r.actor === user ||
+            r.requestRole === u.role ||
+            (Array.isArray(r.sourceStores) && r.sourceStores.includes(stationWorkspaceId)) ||
+            (r.lines || []).some((l) => l.station === stationWorkspaceId),
+        );
       }
+      out.returns = list.map((r) => {
+        const sale = s.sales.find((a) => a.id === r.sale);
+        const copy = {
+          ...r,
+          terminal: r.terminal || sale?.terminal || "",
+          station: r.station || (r.lines || [])[0]?.station || "",
+          saleCashier: sale?.actor || "",
+          saleWaiterId: sale?.waiter ?? null,
+          saleWaiterName: sale?.name || "",
+          originalDate: sale ? business.saleDate(s.dailyConfig, sale) : r.date,
+        };
+        copy.lines = (r.lines || []).map((l) => {
+          const restock = Array.isArray(l.restock) ? l.restock : [];
+          const restockStores = [
+            ...new Set(restock.map((z) => z.store).filter(Boolean)),
+          ];
+          const line = { ...l, restockStores };
+          if (!admin) {
+            if (!inv.access.cost) {
+              delete line.cost;
+              delete line.staffCost;
+            }
+            line.restock = restock.map(({ value, ...z }) => z);
+          }
+          return line;
+        });
+        if (!admin && !inv.access.cost) delete copy.cost;
+        return copy;
+      });
+    }
+    const needsRefundLookup =
+      hasAction("return", "refund") || u.role.endsWith("cashier") || u.role === "Admin";
+    if (needsRefundLookup) {
+      const refundSales = s.sales
+        .filter(
+          (x) =>
+            ["Settled", "Partly refunded"].includes(x.state) &&
+            business.saleDate(s.dailyConfig, x) === out.day &&
+            (x.due > 0 || x.mealInfo) &&
+            (!u.role.endsWith("cashier") ||
+              x.terminal === u.role.split(" ")[0]) &&
+            (!stationWorkspaceId ||
+              x.mealInfo ||
+              (x.lines || []).some((l) => l.station === stationWorkspaceId)),
+        )
+        .slice(-100);
+      const mapped = refundSales.map((x) => ({
+        id: x.id,
+        terminal: x.terminal,
+        cashier: x.actor || "",
+        date: business.saleDate(s.dailyConfig, x) || x.date,
+        code: x.code,
+        state: x.state,
+        due: x.due,
+        refundedAmount: x.refundedAmount || 0,
+        tax: x.tax || 0,
+        waiter: x.waiter,
+        waiterId: x.waiter,
+        waiterName: x.name || "",
+        mealInfo: x.mealInfo ? { name: x.mealInfo.name } : null,
+        lines: (x.lines || [])
+          .filter(
+            (l) =>
+              !stationWorkspaceId || x.mealInfo || l.station === stationWorkspaceId,
+          )
+          .map((l) => {
+            const stores = [];
+            for (const z of l.used || []) {
+              const item = (s.stock || []).find((i) => i.id === z.item);
+              const store = z.store || item?.store || "";
+              if (store && !stores.includes(store)) stores.push(store);
+            }
+            return {
+              product: l.product,
+              name: l.name,
+              n: l.n,
+              unit: l.unit,
+              station: l.station,
+              price: l.price,
+              amount: l.amount,
+              covered: l.covered || 0,
+              taxExempt: !!l.taxExempt,
+              sourceStores: stores,
+              returned:
+                require("./refunds").saleReturnedMilli(s, x.id, l) / 1000,
+            };
+          }),
+      }));
+      if (!out.sales || stationWorkspaceId) out.returnableSales = mapped;
+      out.refundWaiters = (s.people || [])
+        .filter((p) => p.active !== false && p.role === "Waiter")
+        .map((p) => ({ id: p.id, name: p.name }));
     }
     if (hasView("audit")) {
       out.audit=s.audit;
@@ -5777,7 +5786,7 @@ function create(file) {
       }
     }
     if(hasView("funds","close")){out.cashEvents=s.cashEvents;out.openings=s.openings;out.cashClosings=s.cashClosings||[];out.drawers={Main:balanceView(1010),Butcher:balanceView(1020)}}
-    if(["Admin","Finance & Accounting","HR","Auditor","Main cashier","Butcher cashier"].includes(u.role)||hasView("meals")||hasPerm("allowances.view")||hasAction("assignMeals"))out.meals=s.mealReplica||require("./meals").project(s,out.day,u.role,hasAction("assignMeals"),access);
+    if(["Admin","Finance & Accounting","HR","F&B","Main cashier","Butcher cashier"].includes(u.role)||hasView("meals")||hasPerm("allowances.view")||hasAction("assignMeals"))out.meals=s.mealReplica||require("./meals").project(s,out.day,u.role,hasAction("assignMeals"),access);
     if (hasView("staffFood") || hasPerm("staff_food.view") || hasAction("staffFoodServe", "staffFoodProduct", "staffFoodProgram", "staffFoodLimit"))
       out.staffFood = staffFood.project(s, u.role, admin || hasPerm("staff_food.products.edit") || hasPerm("staff_food.program.edit") || hasPerm("staff_food.limits.edit"), admin || hasPerm("staff_food.post"), admin || hasPerm("staff_food.analysis.view"));
       out.operations=operations.view(s,u,access);
@@ -5804,7 +5813,7 @@ function create(file) {
     )
       out.delivery = delivery.project(s, u.role, access);
     if(hasAction("dailyAudit")){out.proofEnabled=!!s.payproof;out.proofs=s.proofs.filter(p=>s.demo||p.state!=="Simulated")}
-    if((u.role==="Auditor"||hasAction("dailyAudit"))&&out.operations){
+    if((u.role==="F&B"||hasAction("dailyAudit"))&&out.operations){
       const dates=new Set([out.day,...out.operations.days.map(a=>a.date),...out.operations.historical.map(a=>a.date)])
       for(const field of ["sales","butcherPortions","visits","cashEvents","cashClosings","openings"])if(out[field])out[field]=out[field].filter(x=>dates.has(x.date))
       for(const field of ["vouchers","drawer","shifts","events","cashEvents","transfers","handovers","custody","moves"])if(out.operations[field])out.operations[field]=out.operations[field].filter(x=>dates.has(x.date))

@@ -19,7 +19,7 @@ const grants = {
   "Main cashier": ["dayOps", "shiftOps", "receiveCash"],
   "Butcher cashier": ["dispatchCash", "submitCount"],
   Bar: ["barWaste"],
-  Auditor: ["dailyAudit", "approveStock", "handover"],
+  "F&B": ["dailyAudit", "approveStock", "handover"],
 };
 const extensions = Object.fromEntries(
   Object.entries(grants).map(([r, actions]) => [r, { views: [], actions }]),
@@ -84,7 +84,7 @@ function init(s) {
   s.ops.settings.auto=false;s.ops.settings.assume=false
   custody.initialize(s.ops)
   Object.assign(s.accounts, {
-    1140:"Cash with Auditor",
+    1140:"Cash with Finance & Accounting",
     1110: "Drawer transit",
     1120: "Cash held for audit",
     1130: "Handover transit",
@@ -264,6 +264,7 @@ function apply({
   find,
   add,
   journal,
+  transferJournal,
   balance,
   money,
   qty,
@@ -310,7 +311,7 @@ function apply({
         [5080, -diff],
       ]);
       record("Count difference", { account, diff });
-      alert(["Auditor"], "Drawer count difference");
+      alert(["F&B"], "Drawer count difference");
     }
     return diff;
   };
@@ -366,7 +367,7 @@ function apply({
               o.shifts.some((t) => t.id === c.original.shift && t.end)))),
     );
     add(o.late, { original: c.original, time, reason });
-    alert(["Auditor", "Admin"], (reason ? "Offline allowance needs review · " + reason + " · " : "Late offline receipt for ") + c.original.date);
+    alert(["F&B", "Admin"], (reason ? "Offline allowance needs review · " + reason + " · " : "Late offline receipt for ") + c.original.date);
     return "Offline review";
   }
   check(
@@ -403,7 +404,7 @@ function apply({
       balance: balance(1010),
     });
     alert(
-      ["Main cashier", "Auditor"],
+      ["Main cashier", "F&B"],
       "Working cash received from Admin · ETB " + (n / 100).toFixed(2),
     );
     return reason;
@@ -422,7 +423,7 @@ function apply({
     if (!a) a = add(o.archives, { date: source, status: "Review", checks: {} });
     check(a.status !== "Audited", "Already audited");
     why();
-    if(op!=="archiveConfirm"){check(!a.owner||a.owner===user,"Another Auditor owns the day");a.owner=user}
+    if(op!=="archiveConfirm"){check(!a.owner||a.owner===user,"Another F&B user owns the day");a.owner=user}
     if(op==="archiveMeals"){
       check(a.status==="Review"&&s.sales.some(x=>x.mealInfo&&x.date===source&&x.state!=="Cancelled"))
       a.checks["Employee allowances"]={time,user,reason}
@@ -500,7 +501,7 @@ function apply({
       diff = actual - expected;
     if (diff) {
       why();
-      alert(["Auditor"], "Shift difference Â· " + p.name);
+      alert(["F&B"], "Shift difference Â· " + p.name);
     }
     let left = retained;
     for (const x of s.sales.filter(
@@ -618,7 +619,7 @@ function apply({
     check(!o.differences.some(x=>x.date===d&&!x.resolved),"Resolve cashier differences first")
     check(
       !day.checks["Main cash"] && !day.checks["Butcher cash"],
-      "Auditor must return accepted cash before reopening",
+      "F&B must return accepted cash before reopening",
     );
     check(
       d === today && ["Closed", "Review"].includes(day.status) && !day.auto,
@@ -776,6 +777,7 @@ function apply({
         break;
       case "dispatch": {
         const n = money(c.amount);
+        if(s.dailyConfig)check(n<=require("./cashier-audit").butcherAvailable(s,d),"Insufficient Butcher drawer cash");
         move(1020, 1110, n, "Butcher dispatch");
         add(o.transfers, { amount: n, status: "In transit", time });
         alert(["Main cashier"], "Incoming Butcher transfer");
@@ -791,9 +793,14 @@ function apply({
         const pendingOut = (o.transfers || [])
           .filter((r) => r.version === 2 && r.status === "Pending" && (r.from || "Butcher") === from)
           .reduce((sum, r) => sum + r.amount, 0);
+        const counter=s.dailyConfig && require("./cashier-audit").positions(s,d).find(x=>x.date===d && x.terminal===from);
+        if(counter){
+          check(!counter.audited,"Cash already audited");
+          if(from==="Butcher")check(counter.block!=="Refresh PayProof","Refresh PayProof before transferring cash");
+        }
         const available = from === "Main"
           ? mainMoney(s, d)?.available ?? (balance(1010) - pendingOut)
-          : balance(1020) - pendingOut;
+          : Math.min(balance(1020),counter ? counter.remaining??0 : Infinity) - pendingOut;
         check(
           n <= available,
           "Available " + from + " drawer cash is ETB " + (Math.max(0, available) / 100).toFixed(2),
@@ -825,9 +832,13 @@ function apply({
           break;
         }
         check(r.status === "Pending", "Transfer is no longer pending");
-        const funds = reverse ? mainMoney(s, d) : null;
+        const funds = reverse ? mainMoney(s,r.date,require("./business").workingDays(s,d)) : null;
         check((funds?.drawer ?? balance(source)) >= r.amount, "Insufficient " + sender + " drawer cash");
-        const j = post(sender + " → " + recipient + " transfer #" + r.id + " accepted", [[source,-r.amount],[dest,r.amount]]);
+        if(s.dailyConfig && !reverse){
+          const counter=require("./cashier-audit").positions(s,d).find(x=>x.date===r.date && x.terminal==="Butcher");
+          check(counter && counter.remaining>=r.amount,"Insufficient Butcher drawer cash for this day");
+        }
+        const j = transferJournal(r.date,sender + " → " + recipient + " transfer #" + r.id + " accepted", [[source,-r.amount],[dest,r.amount]]);
         Object.assign(r, {
           status: "Accepted",
           decidedBy: user,
@@ -950,9 +961,9 @@ function apply({
               unit,
             })),
         });
-        if(s.sales.some(x=>x.date===d&&x.mealInfo&&x.state!=="Cancelled"))alert(["Auditor"],"Review employee allowances")
+        if(s.sales.some(x=>x.date===d&&x.mealInfo&&x.state!=="Cancelled"))alert(["F&B"],"Review employee allowances")
         alert(
-          ["Auditor", "Admin"],
+          ["F&B", "Admin"],
           "Day ready for audit",
         );
         break;
@@ -1039,7 +1050,7 @@ function apply({
       });
     }
     delete day.checks[store];
-    alert(["Auditor", "Admin"], store + " stock submitted");
+    alert(["F&B", "Admin"], store + " stock submitted");
     return store;
   }
   if (op === "correct") {
@@ -1442,7 +1453,7 @@ function apply({
       why();
       if (h.amount) move(1130, 1140, h.amount, "Disputed handover");
       day.status = "Review";
-      alert(["Auditor"], "Disputed handover");
+      alert(["F&B"], "Disputed handover");
     } else {
       for (const p of h.parts)
         move(1130, p.bank ? 1040 : 1000, p.amount, "Confirmed Â· " + p.ref);
@@ -1450,7 +1461,7 @@ function apply({
       day.confirmed = time;
       day.admin = user;
       daily.finalize(s,day);
-      alert(["Auditor", "Admin"], "Financial audit confirmed");
+      alert(["F&B", "Admin"], "Financial audit confirmed");
     }
     record(c.dispute?"Handover disputed":"Handover confirmed",{amount:h.amount,owner:h.actor})
     Object.assign(h, {
@@ -1477,7 +1488,7 @@ function view(s, u, access) {
   for(const a of o.archives||[])if(a.status==="Audited")hidden.add(a.date)
   const working = audit || main ? require("./business").workingDays(s,today) : new Map();
   const funds = audit || main ? mainMoney(s, today,working) : null;
-  const auditorLike = role === "Auditor" || (customRole && access.actions.includes("dailyAudit"));
+  const auditorLike = role === "F&B" || (customRole && access.actions.includes("dailyAudit"));
   const visible=d=>!auditorLike||d===today||!hidden.has(d)
   const g = rights(u,s),
     allowed = (store) =>
@@ -1509,11 +1520,13 @@ function view(s, u, access) {
     deliveryDays:audit?Object.fromEntries([...new Set([today,...o.days.map(a=>a.date),...s.sales.map(x=>require("./business").saleDate(s.dailyConfig,x))])].filter(visible).map(d=>[d,require("./delivery").dayRows(s,d)])):undefined,
     settings: audit || main ? o.settings : undefined,
     differences:o.differences.filter(x=>audit||role===x.counter+" cashier"),
-    ...(audit?{custody:o.days.filter(a=>admin||a.owner===u.user).map(a=>({date:a.date,owner:a.owner,held:custody.held(a),transit:a.status==="Submitted"?a.hold:0,disputed:o.handovers.find(h=>h.id===a.handover)?.status==="Disputed"})),auditors:admin?s.users.filter(x=>x.active&&(x.roles||[x.role]).includes("Auditor")).map(x=>x.user):[]}:{}),
+    ...(audit?{custody:o.days.filter(a=>admin||a.owner===u.user).map(a=>({date:a.date,owner:a.owner,held:custody.held(a),transit:a.status==="Submitted"?a.hold:0,disputed:o.handovers.find(h=>h.id===a.handover)?.status==="Disputed"})),auditors:admin?s.users.filter(x=>x.active&&(x.roles||[x.role]).includes("F&B")).map(x=>x.user):[]}:{}),
     workingCash: audit || main ? funds?.funded ?? o.workingCash : undefined,
-    availableFloat: funds?.working,
+    availableFloat: funds ? Math.max(0,funds.working) : undefined,
     mainDrawer: funds?.available,
     mainBeforeReservations: funds?.drawer,
+    ...(role==="Butcher cashier" && s.dailyConfig && !s.opsReplica?
+      {butcherAvailable:Math.min(Math.max(0,balances[1]),require("./cashier-audit").butcherAvailable(s,today))}:{}),
     historical: audit
       ? [...new Set([...s.closed, ...s.sales.map((x) => x.date)])]
           .filter((date) => visible(date)&&!o.days.some((a) => a.date === date))

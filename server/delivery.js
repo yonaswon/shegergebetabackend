@@ -1,6 +1,8 @@
 function init(s) {
   s.deliveryApps ||= [];
   s.deliverySettlements ||= [];
+  for (const app of s.deliveryApps)
+    if (!Array.isArray(app.defaultProducts)) app.defaultProducts = [];
 }
 
 function unpaid(sale) {
@@ -61,6 +63,7 @@ function applySettlement(s, app, dates, amount) {
 function project(s, role, access = null) {
   const apps = (s.deliveryApps || []).map((app) => ({
     ...app,
+    defaultProducts: (app.defaultProducts || []).map((item) => ({ ...item })),
     markup: app.markup || 0,
     commission: app.commission || 0,
     outstanding: outstanding(s, app.id),

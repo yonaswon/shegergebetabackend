@@ -36,7 +36,7 @@ const LEGACY_ACTION_KEYS = [
   "discount", "paymentPolicy", "registerTable", "rotateTableKey", "menuSettings",
   "correctPayment", "settle", "cancelSale", "return", "refund", "resetCode", "ticket",
   "fund", "replace", "tip", "countCash", "cashMove", "fetchProof", "purchase",
-  "purchasePriceOverride", "asset", "purchaseDoc", "cancelPurchase", "payBill", "order",
+  "purchasePriceOverride", "fixedAsset", "asset", "purchaseDoc", "cancelPurchase", "payBill", "order",
   "approveOrder", "receiveOrder", "cancelOrder", "depreciate", "supplierReturn",
   "customer", "supplier", "stock", "materialUpdate", "pack", "unitCatalog",
   "materialPrice", "deliveryApp", "deliverySettle", "waste", "count", "transfer",
@@ -297,6 +297,7 @@ add("purchases.attach_document", "Attach purchase document", "purchasing", { act
 add("purchases.reverse", "Reverse supplier bill", "purchasing", { actions: ["cancelPurchase"], risk: "high" });
 add("purchases.pay_bill", "Pay supplier bill", "purchasing", { actions: ["payBill"] });
 add("purchases.receipt_scan", "Scan supplier receipt with AI", "purchasing", { actions: ["extractReceipt"] });
+add("assets.supervise", "Report damage and record penalties", "purchasing", { actions: ["fixedAsset"] });
 add("assets.register", "Register equipment purchase", "purchasing", { actions: ["asset"] });
 add("assets.depreciate", "Post monthly depreciation", "purchasing", { actions: ["depreciate"] });
 add("orders.create", "Create purchase order", "purchasing", { actions: ["order"] });
@@ -415,20 +416,31 @@ for (const def of list) {
 }
 
 const BUILTIN_EXTRA_PERMISSIONS = {
+  Supervisor: ["assets.supervise"],
   Admin: ["*"],
   Bar: [
     "inventory.transfer.create",
+    "sales.return.receive",
   ],
   Chef: [
     "inventory.request.view",
     "inventory.request.create",
     "inventory.transfer.create",
+    "sales.return.receive",
+  ],
+  "Butcher cashier": [
+    "sales.return.receive",
+    "inventory.request.view",
+    "inventory.request.create",
   ],
   Stock: [
     "inventory.request.approve",
   ],
   "F&B": [
     "inventory.request.approve",
+    "bank_sms.settings.view", "bank_sms.source.manage", "bank_sms.messages.view",
+    "bank_sms.messages.summary.view", "bank_sms.messages.filter", "bank_sms.messages.search",
+    "bank_sms.messages.detail", "bank_sms.messages.body.view", "bank_sms.messages.enrich",
   ],
   "Staff Kitchen": [
     "staff_food.view",
@@ -447,11 +459,6 @@ const BUILTIN_EXTRA_PERMISSIONS = {
     "bank_sms.messages.summary.view", "bank_sms.messages.filter", "bank_sms.messages.search",
     "bank_sms.messages.detail", "bank_sms.messages.body.view", "bank_sms.messages.enrich",
   ],
-  Auditor: [
-    "bank_sms.settings.view", "bank_sms.source.manage", "bank_sms.messages.view",
-    "bank_sms.messages.summary.view", "bank_sms.messages.filter", "bank_sms.messages.search",
-    "bank_sms.messages.detail", "bank_sms.messages.body.view", "bank_sms.messages.enrich",
-  ],
 };
 for (const role of Object.keys(VIEWS)) {
   // no-op: placeholder for symmetry; built-in roles get source management on mobile
@@ -460,13 +467,14 @@ for (const role of Object.keys(VIEWS)) {
 const SMS_SOURCE_DEFAULTS = ["bank_sms.settings.view", "bank_sms.source.manage"];
 for (const role of [
   "Finance & Accounting", "Main cashier", "Butcher cashier", "Bar", "Chef", "F&B",
-  "Stock", "Purchaser", "HR", "Auditor", "Waiter", "Staff Kitchen", "Staff Food",
+  "Stock", "HR", "Waiter", "Staff Kitchen", "Staff Food",
 ]) {
   const current = BUILTIN_EXTRA_PERMISSIONS[role] || [];
   BUILTIN_EXTRA_PERMISSIONS[role] = [...new Set([...current, ...SMS_SOURCE_DEFAULTS])];
 }
 
 const BUILTIN_ROLE_TRAITS = {
+  Supervisor: { mobile: true, windows: true },
   Admin: { cashier: false, terminal: "Main", mainCashier: true, butcherCashier: true, auditor: true, hr: true, bar: true, kitchen: true, finance: true, mobile: true, windows: true },
   "Finance & Accounting": { finance: true, mobile: true, windows: true },
   "Main cashier": { cashier: true, terminal: "Main", mainCashier: true, mobile: false, windows: true },
@@ -475,11 +483,9 @@ const BUILTIN_ROLE_TRAITS = {
   Chef: { kitchen: true, mobile: true, windows: true },
   "Staff Kitchen": { kitchen: true, mobile: true, windows: true },
   "Staff Food": { mobile: true, windows: true },
-  "F&B": { mobile: true, windows: true },
+  "F&B": { auditor: true, mobile: true, windows: true },
   Stock: { mobile: true, windows: true },
-  Purchaser: { mobile: true, windows: true },
   HR: { hr: true, mobile: true, windows: true },
-  Auditor: { auditor: true, mobile: true, windows: true },
   Waiter: { mobile: true, windows: true },
 };
 

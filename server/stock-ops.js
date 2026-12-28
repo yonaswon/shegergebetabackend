@@ -20,6 +20,10 @@ function materialDef(s, id) {
 }
 
 // The single inventory store a role transfers out of. Admin is unrestricted.
+function stationForRole(s, role) {
+  return stations.stationForRole(s, role);
+}
+
 function roleStore(s, role) {
   if (!role || role === "Admin") return null;
   if (role === "Butcher cashier") return "Butcher";
@@ -167,9 +171,19 @@ function materialCatalog(s) {
 
 function stationBoard(s, u, day, stationId) {
   const station = stations.get(s, stationId) || { id: stationId, name: stationId };
-  const bar = stationId === "Bar";
+  const kind =
+    stationId === "Bar"
+      ? "bar"
+      : stationId === "Kitchen"
+        ? "kitchen"
+        : stationId === "Butcher"
+          ? "butcher"
+          : station.builtin === false || !["Bar", "Kitchen"].includes(stationId)
+            ? "custom"
+            : "restricted";
+  const restricted = kind !== "kitchen";
   const audits = ((s.ops && s.ops.stockAudits) || [])
-    .filter((a) => a.store === stationId)
+    .filter((a) => a.store === stationId && (!day || !a.businessDay || a.businessDay <= day))
     .slice()
     .sort(
       (a, b) =>
@@ -177,53 +191,146 @@ function stationBoard(s, u, day, stationId) {
         (b.id || 0) - (a.id || 0),
     );
   const audit = audits[0] || null;
+  const afterAudit = (m) => {
+    if (!audit || !audit.businessDay) return true;
+    if (m.date > audit.businessDay) return true;
+    if (m.date < audit.businessDay) return false;
+    if (audit.lastMove) return (m.id || 0) > audit.lastMove;
+    if (audit.time && m.time) return String(m.time) > String(audit.time);
+    return false;
+  };
+  const withinDay = (m) => !day || !m.date || m.date <= day;
+  const mapMove = (m) => ({
+    id: m.id,
+    date: m.date || "",
+    time: m.time || "",
+    type: m.type || "",
+    qty: m.qty || 0,
+    before: m.before,
+    after: m.after,
+    source: m.source || "",
+    destination: m.destination || "",
+    other: m.qty > 0 ? m.source || m.destination || "" : m.destination || m.source || "",
+    reason: m.reason || "",
+    reference: m.reference || "",
+    actor: m.actor || "",
+  });
+  const usageTypes = new Set(["Sale", "Staff food"]);
   const rows = (s.stock || [])
     .filter((i) => i.store === stationId)
     .map((i) => {
-      const moves = (s.moves || []).filter(
-        (m) =>
-          m.stockId === i.id &&
-          m.date === day &&
-          (m.type === "Transfer in" || m.type === "Transfer out"),
+      const def =
+        (s.materials || []).find((m) => m.materialId === i.materialId) || null;
+      const allMoves = (s.moves || []).filter((m) => m.stockId === i.id && withinDay(m));
+      const sinceMoves = allMoves.filter((m) => afterAudit(m));
+      const todayMoves = allMoves.filter((m) => !day || m.date === day);
+      const transfers = sinceMoves.filter(
+        (m) => m.type === "Transfer in" || m.type === "Transfer out",
       );
-      const row = {
+      const transfersToday = todayMoves.filter(
+        (m) => m.type === "Transfer in" || m.type === "Transfer out",
+      );
+      const auditCount =
+        audit &&
+        audit.balances &&
+        Object.prototype.hasOwnProperty.call(audit.balances, i.id)
+          ? audit.balances[i.id]
+          : null;
+      const base = {
         stockId: i.id,
         materialId: i.materialId,
         name: i.name,
         unit: i.unit,
         allowDecimal: i.allowDecimal !== false,
-        auditCount:
-          audit &&
-          audit.balances &&
-          Object.prototype.hasOwnProperty.call(audit.balances, i.id)
-            ? audit.balances[i.id]
-            : null,
-        transfersIn: moves
+        materialCategory: i.materialCategory ?? def?.materialCategory ?? null,
+        special: (i.special ?? def?.special) === true,
+        auditCount,
+        lastClosingDate: audit ? audit.businessDay || "" : "",
+        transfersIn: transfers
           .filter((m) => m.qty > 0)
           .reduce((n, m) => n + m.qty, 0),
-        transfersOut: moves
+        transfersOut: transfers
           .filter((m) => m.qty < 0)
           .reduce((n, m) => n - m.qty, 0),
-        moves: moves
+        todayTransfersIn: transfersToday
+          .filter((m) => m.qty > 0)
+          .reduce((n, m) => n + m.qty, 0),
+        todayTransfersOut: transfersToday
+          .filter((m) => m.qty < 0)
+          .reduce((n, m) => n - m.qty, 0),
+      };
+      if (restricted) {
+        base.moves = transfers
           .slice()
           .sort(
             (a, b) =>
-              String(b.time || "").localeCompare(String(a.time || "")) ||
+              String(b.time || b.date || "").localeCompare(String(a.time || a.date || "")) ||
               (b.id || 0) - (a.id || 0),
           )
-          .map((m) => ({
-            time: m.time || "",
-            type: m.type,
-            qty: m.qty,
-            other: m.qty > 0 ? m.source : m.destination,
-            reason: m.reason || "",
-            reference: m.reference || "",
-          })),
+          .map(mapMove);
+        return base;
+      }
+      const usage = todayMoves
+        .filter((m) => m.qty < 0 && usageTypes.has(m.type))
+        .reduce((n, m) => n - m.qty, 0);
+      const wasteMoves = allMoves.filter((m) => m.type === "Waste");
+      const countMoves = allMoves.filter((m) => m.type === "Count adjustment");
+      const refundMoves = allMoves.filter((m) => m.type === "Customer return");
+      const remaining =
+        auditCount != null
+          ? auditCount + sinceMoves.reduce((n, m) => n + (m.qty || 0), 0)
+          : i.q;
+      return {
+        ...base,
+        q: i.q,
+        qty: i.q,
+        lastClosingQty: auditCount,
+        lastClosing: auditCount,
+        usage,
+        usageToday: usage,
+        todayUsage: usage,
+        sold: usage,
+        remaining,
+        waste: wasteMoves
+          .filter((m) => !day || m.date === day)
+          .reduce((n, m) => n - (m.qty || 0), 0),
+        wasteToday: wasteMoves
+          .filter((m) => !day || m.date === day)
+          .reduce((n, m) => n - (m.qty || 0), 0),
+        wasteTotal: wasteMoves.reduce((n, m) => n - (m.qty || 0), 0),
+        wasteHistory: wasteMoves
+          .slice()
+          .sort((a, b) => String(b.time || b.date || "").localeCompare(String(a.time || a.date || "")) || (b.id || 0) - (a.id || 0))
+          .map(mapMove),
+        countHistory: countMoves
+          .slice()
+          .sort((a, b) => String(b.time || b.date || "").localeCompare(String(a.time || a.date || "")) || (b.id || 0) - (a.id || 0))
+          .map(mapMove),
+        refundHistory: refundMoves
+          .slice()
+          .sort((a, b) => String(b.time || b.date || "").localeCompare(String(a.time || a.date || "")) || (b.id || 0) - (a.id || 0))
+          .map(mapMove),
+        transfers: transfers
+          .slice()
+          .sort((a, b) => String(b.time || b.date || "").localeCompare(String(a.time || a.date || "")) || (b.id || 0) - (a.id || 0))
+          .map(mapMove),
+        history: allMoves
+          .slice()
+          .sort(
+            (a, b) =>
+              String(b.time || b.date || "").localeCompare(String(a.time || a.date || "")) ||
+              (b.id || 0) - (a.id || 0),
+          )
+          .map(mapMove),
+        moves: allMoves
+          .slice()
+          .sort(
+            (a, b) =>
+              String(b.time || b.date || "").localeCompare(String(a.time || a.date || "")) ||
+              (b.id || 0) - (a.id || 0),
+          )
+          .map(mapMove),
       };
-      // Bar never receives live stock quantities; only the latest approved
-      // audit count and today's transfers are shared with the bar screen.
-      if (!bar) row.qty = i.q;
-      return row;
     })
     .sort((a, b) => String(a.name).localeCompare(String(b.name)));
   const pending = (s.stockTransfers || []).filter((t) => t.state === "In transit");
@@ -232,12 +339,16 @@ function stationBoard(s, u, day, stationId) {
     name: station.name || stationId,
     role: u.role,
     date: day,
-    bar,
+    kind,
+    restricted,
+    hasLiveStock: !restricted,
+    bar: stationId === "Bar",
     audit: audit
       ? {
           businessDay: audit.businessDay || "",
           time: audit.time || "",
           actor: audit.actor || "",
+          lastMove: audit.lastMove || 0,
         }
       : null,
     rows,
@@ -265,6 +376,7 @@ function stockMove(ctx, line, qty, type, reason, reference, other) {
     unit: line.unit,
     qty,
     reason,
+    actor: ctx.user || "",
   });
 }
 
@@ -661,12 +773,15 @@ function applyRequest(ctx) {
   }
   check(store && locs.includes(store), "Choose a valid destination inventory");
   check(
-    stationId === store || ["read", "write"].includes(rights[store]) || admin,
+    stationId === store ||
+      (u.role === "Butcher cashier" && store === "Butcher") ||
+      ["read", "write"].includes(rights[store]) ||
+      admin,
     "Permission denied for inventory " + store,
   );
-  const from = c.from ? text(c.from) : "Store";
-  check(locs.includes(from), "Choose a valid source inventory");
-  check(from !== store, "Choose another source and destination");
+  const from = "Store";
+  check(locs.includes(from), "Main Store inventory is unavailable");
+  check(from !== store, "Choose a destination other than Main Store");
   const seen = new Set();
   const lines = inputs.map((input) => {
     let def = null;
@@ -774,14 +889,9 @@ function applyApproveRequest(ctx) {
         ];
   const dest = r.store;
   const inputs = Array.isArray(c.lines) ? c.lines : null;
-  let from = r.from || "Store";
-  if (!inventory.locationsOf(s).includes(from)) from = "Store";
-  if (from === dest) from = inventory.locationsOf(s).find((l) => l !== dest) || from;
-  check(from !== dest, "Choose a different source and destination");
-  if (!admin && own && from !== own)
-    throw Error(
-      "Transfer stock only from " + (own === "Store" ? "Main Store" : own) + " inventory",
-    );
+  const from = "Store";
+  check(inventory.locationsOf(s).includes(from), "Main Store inventory is unavailable");
+  check(from !== dest, "Choose a destination other than Main Store");
   const approved = [];
   lines.forEach((line, idx) => {
     const def = materialDef(s, line.materialId);
@@ -803,34 +913,26 @@ function applyApproveRequest(ctx) {
     } else q = line.qty;
     check(Number.isSafeInteger(q) && q > 0, "Enter an approved quantity for " + (line.name || def.name));
     check(q <= line.qty, "Approved quantity exceeds the request for " + (line.name || def.name));
-    let src = (s.stock || []).find(
-      (x) =>
-        x.store === from &&
-        x.materialId === def.materialId &&
-        (x.q >= q || rights[from] === "write"),
+    const src = (s.stock || []).find(
+      (x) => x.store === from && x.materialId === def.materialId,
     );
-    if (!src || src.q < q) {
-      const alt = (s.stock || [])
-        .filter(
-          (x) =>
-            x.materialId === def.materialId &&
-            x.store !== dest &&
-            (admin || rights[x.store] === "write" || own === x.store) &&
-            (!own || admin || x.store === own) &&
-            x.q >= q,
-        )
-        .sort((a, b) => (a.store === from ? -1 : 0) - (b.store === from ? -1 : 0))[0];
-      if (alt) src = alt;
-    }
-    check(src, "Source stock not found for " + def.name);
+    check(src, "Source stock not found for " + def.name + " at Main Store");
+    const approver =
+      admin ||
+      u.role === "Stock" ||
+      u.role === "F&B" ||
+      own === "Store" ||
+      rights[from] === "write";
+    check(approver, "Permission denied for inventory Main Store");
     check(
       admin ||
-        rights[src.store] === "write" ||
-        (own === src.store && (!rights[src.store] || rights[src.store] === "none")),
-      "Permission denied for inventory " + src.store,
+        rights[dest] === "write" ||
+        u.role === "Stock" ||
+        u.role === "F&B" ||
+        stationForRole(s, u.role) === dest,
+      "Permission denied for inventory " + dest,
     );
-    check(rights[dest] === "write" || admin, "Permission denied for inventory " + dest);
-    check(q <= src.q, "Insufficient " + src.name + " at " + src.store);
+    check(q <= src.q, "Insufficient " + src.name + " at Main Store");
     const destLine =
       (s.stock || []).find((x) => x.store === dest && x.materialId === def.materialId) ||
       productRules.at(s, def, dest);
@@ -862,7 +964,6 @@ function applyApproveRequest(ctx) {
 // request and transfer capabilities, and material definitions copy their
 // special conversion settings onto existing stock lines.
 function migrate(s) {
-  if (s.stationStockVersion) return false;
   const permissions = require("./permissions");
   const order = permissions.allKeys();
   const grant = (role, keys) => {
@@ -873,33 +974,60 @@ function migrate(s) {
     ]);
     s.rolePermissions[role] = order.filter((k) => set.has(k));
   };
-  grant("Bar", ["inventory.transfer.create"]);
-  grant("Chef", [
-    "inventory.request.view",
-    "inventory.request.create",
-    "inventory.transfer.create",
-  ]);
-  grant("Stock", ["inventory.request.approve"]);
-  grant("F&B", ["inventory.request.approve"]);
-  for (const st of s.stations || [])
-    if (!st.builtin && st.role) grant(st.role, ["inventory.transfer.create"]);
-  // Legacy access lists without rolePermissions still receive the approval action.
-  for (const role of ["Stock", "F&B"]) {
-    if (Array.isArray(s.rolePermissions?.[role])) continue;
-    const cur = s.access?.[role];
-    if (cur && Array.isArray(cur.actions) && !cur.actions.includes("approveRequest"))
-      s.access[role] = { ...cur, actions: [...cur.actions, "approveRequest"] };
+  let changed = false;
+  if (!s.stationStockVersion) {
+    grant("Bar", ["inventory.transfer.create"]);
+    grant("Chef", [
+      "inventory.request.view",
+      "inventory.request.create",
+      "inventory.transfer.create",
+    ]);
+    grant("Stock", ["inventory.request.approve"]);
+    grant("F&B", ["inventory.request.approve"]);
+    for (const st of s.stations || [])
+      if (!st.builtin && st.role) grant(st.role, ["inventory.transfer.create"]);
+    // Legacy access lists without rolePermissions still receive the approval action.
+    for (const role of ["Stock", "F&B"]) {
+      if (Array.isArray(s.rolePermissions?.[role])) continue;
+      const cur = s.access?.[role];
+      if (cur && Array.isArray(cur.actions) && !cur.actions.includes("approveRequest"))
+        s.access[role] = { ...cur, actions: [...cur.actions, "approveRequest"] };
+    }
+    for (const line of s.stock || []) {
+      const def = (s.materials || []).find((m) => m.materialId === line.materialId);
+      if (!def) continue;
+      if (def.special !== undefined || line.special !== undefined)
+        line.special = def.special === true;
+      if (def.specialItems !== undefined || line.specialItems !== undefined)
+        line.specialItems = structuredClone(def.specialItems || []);
+    }
+    s.stationStockVersion = 1;
+    changed = true;
   }
-  for (const line of s.stock || []) {
-    const def = (s.materials || []).find((m) => m.materialId === line.materialId);
-    if (!def) continue;
-    if (def.special !== undefined || line.special !== undefined)
-      line.special = def.special === true;
-    if (def.specialItems !== undefined || line.specialItems !== undefined)
-      line.specialItems = structuredClone(def.specialItems || []);
+  if (!s.refundWorkflowVersion) {
+    const roles = new Set(["Bar", "Chef", "Butcher cashier"]);
+    for (const st of s.stations || []) if (!st.builtin && st.role) roles.add(st.role);
+    for (const role of roles) {
+      if (Array.isArray(s.rolePermissions?.[role])) {
+        const needed = ["sales.return.receive"];
+        if (role === "Butcher cashier")
+          needed.push("inventory.request.view", "inventory.request.create");
+        if (!needed.every((k) => s.rolePermissions[role].includes(k))) {
+          grant(role, needed);
+          changed = true;
+        }
+      } else {
+        const cur = s.access?.[role];
+        if (cur && Array.isArray(cur.actions) && !cur.actions.includes("return")) {
+          s.access[role] = { ...cur, actions: [...cur.actions, "return"] };
+          changed = true;
+        }
+      }
+    }
+    s.refundWorkflowVersion = 1;
+    changed = true;
   }
-  s.stationStockVersion = 1;
-  return true;
+  return changed;
 }
 
 module.exports = {
