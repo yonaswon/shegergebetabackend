@@ -247,8 +247,11 @@ function guard(s, c, d, today, u) {
         throw Error("Use the original business date");
     }
   }
+  const adminStockAdjustment =
+    u.role === "Admin" && ["add", "decrease"].includes(c.kind);
   if (
     ["waste", "count"].includes(c.action) &&
+    !adminStockAdjustment &&
     ["Bar", "Butcher"].includes(s.stock.find((i) => i.id === +c.item)?.store)
   )
     throw Error("Submit stock for approval");
