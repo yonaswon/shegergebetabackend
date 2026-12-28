@@ -67,6 +67,7 @@ function receipts(db) {
       pending: !sync?.synced || Date.now() - sync.synced > 45000,
     };
   }
-  return { receive, summary };
+  const totals=()=>db.prepare("SELECT DISTINCT day FROM cenet_receipts").all();
+  return { receive, summary, totals };
 }
 module.exports = receipts;

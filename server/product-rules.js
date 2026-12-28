@@ -14,6 +14,7 @@ function link(s,row) {
   const existing = s.materials.find(m=>same(m,row));
   if (existing) {
     row.materialId=existing.materialId;
+    if(existing.retired)row.retired=true;
     return existing;
   }
   const materialId = (s.materials.at(-1)?.materialId || 0)+1;
@@ -34,12 +35,12 @@ function at(s,material,store) {
     if (!same(existing,material)) throw Error("Choose matching item and unit at another location");
     return existing;
   }
-  const line={...copyFields(material),id:(s.stock.at(-1)?.id||0)+1,store,
+  const line={...copyFields(material),...(material.retired?{retired:true}:{}),id:(s.stock.at(-1)?.id||0)+1,store,
     materialId:material.materialId,q:0,cost:material.buyingPrice??material.cost??0};
   s.stock.push(line);
   return line;
 }
-function syncDefinition(s,line,keys) {
+function syncDefinition(s,line,keys=definitionKeys) {
   for (const row of [...s.materials,...s.stock]) {
     if (row.materialId===line.materialId && row!==line)
       Object.assign(row,copyFields(line,keys));

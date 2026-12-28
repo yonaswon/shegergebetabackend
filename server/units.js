@@ -360,18 +360,29 @@ function applyPackTree(s, material, treeId) {
   return material;
 }
 
-function reapplyTree(s, tree) {
+function reapplyTree(s, tree, remove = false) {
   for (const item of [...(s.stock||[]),...(s.materials||[])]) {
     if (+item.packTree !== tree.id) continue;
     const oldPacks = item.packs || [];
     const crateLabel = oldPacks.find((p) => p.id === +item.defaultPack)?.label;
-    applyPackTree(s, item, tree.id);
-    for (const product of s.products || []) {
+    if (remove) Object.assign(item,{packTree:null,packs:[],defaultPack:null});
+    else applyPackTree(s, item, tree.id);
+    if (item.buyingUnit && item.buyingUnit!==item.unit &&
+        !item.packs.some(p=>p.label===item.buyingUnit && p.factor===item.buyingPriceFactor))
+      setBuyingPrice(s,item,item.buyingPrice||0,item.unit);
+    for (const product of [...(s.products || []),...(s.staffFoodProducts||[])]) {
+      for(const [index,[id,q]] of (product.recipe||[]).entries()){
+        const input=product.recipeInputs?.[index];
+        if(id===item.id && input && input.unit!==item.unit &&
+           !item.packs.some(p=>p.label===input.unit && p.factor===input.factor))
+          Object.assign(input,{unit:item.unit,qty:q/1000,factor:1000});
+      }
+      if(product.recipe?.[0]?.[0]!==item.id)continue;
       if (!product.cratePack) continue;
       const previous = oldPacks.find((p) => p.id === +product.cratePack);
       if (!previous) continue;
       const next = (item.packs || []).find((p) => p.label === previous.label);
-      if (next) product.cratePack = next.id;
+      product.cratePack = next?.id ?? null;
     }
     if (crateLabel) {
       const next = item.packs.find((p) => p.label === crateLabel);
@@ -421,7 +432,7 @@ function migrateLegacyPacks(s) {
       let n = 2;
       const base = name;
       while (s.packTrees.some((t) => norm(t.name) === norm(name))) name = base + " " + n++;
-      const id = s.packTrees.reduce((max, t) => Math.max(max, +t.id || 0), 0) + 1;
+      const id = s.packTrees.reduce((max, t) => Math.max(max, +t.id || 0), s.lastTreeId||0) + 1;
       tree = { id, name, baseUnit: item.unit, levels };
       s.packTrees.push(tree);
     }

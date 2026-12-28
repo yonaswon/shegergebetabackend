@@ -872,25 +872,28 @@ function matches(u, pw) {
     timingSafeEqual(Buffer.from(u.hash, "hex"), hash(String(pw), u.salt))
   );
 }
-function create(file) {
+// The Android caller commits the entire draft and command queue together in
+// the private Android cache. Discard the draft if validation or persistence fails.
+function create(file, draft = null) {
   const business=require('./business'),dailySales=require('./daily-sales');
   const day=()=>business.dateAt(Date.now(),loadCutoff());
   function loadCutoff(){
+    if(draft)return draft.state.dailyConfig?.cutoff??6;
     const row=db.prepare("select json_extract(body,'$.dailyConfig.cutoff') as cutoff,json_extract(body,'$.dailyConfig.pendingCutoff.at') as pending from snapshots where id=1").get();
     return row?.pending&&row.pending<=Date.now()?6:row?.cutoff??6
   }
-  const db = new DatabaseSync(file);
+  const db = draft ? null : new DatabaseSync(file);
   // Set the busy handler before WAL/schema creation. If two processes open the
   // same database at startup, journal_mode=WAL can briefly need an exclusive lock.
-  db.exec("pragma busy_timeout=15000");
-  db.exec("pragma journal_mode=WAL");
-  db.exec(
+  db?.exec("pragma busy_timeout=15000");
+  db?.exec("pragma journal_mode=WAL");
+  db?.exec(
     "create table if not exists snapshots (id integer primary key, body text); create table if not exists commands(id text primary key, actor text, version integer); create table if not exists sessions(token text primary key, user text, platform text, role text, expires integer); create index if not exists sessions_user on sessions(user); create table if not exists change_events(id integer primary key autoincrement, at integer);",
   );
-  db.exec("CREATE TABLE IF NOT EXISTS meal_exceptions(time TEXT, date TEXT, actor TEXT, target INTEGER, detail TEXT)");
+  db?.exec("CREATE TABLE IF NOT EXISTS meal_exceptions(time TEXT, date TEXT, actor TEXT, target INTEGER, detail TEXT)");
   const changeSeq = () => db.prepare("select coalesce(max(id),0) as seq from change_events").get().seq;
   const notifyChange = () => db.prepare("insert into change_events(at) values(?)").run(Date.now());
-  db.prepare(
+  db?.prepare(
     "update sessions set role = case role when 'Auditor' then 'F&B' when 'Purchaser' then 'Finance & Accounting' else role end where role in ('Auditor','Purchaser')",
   ).run();
   const sessions = {
@@ -920,8 +923,9 @@ function create(file) {
     if(db.prepare("select 1 from sqlite_master where type='table' and name='outbox'").get()&&db.prepare("select 1 from outbox limit 1").get())throw Error("Synchronize outstanding receipts before migrating allowances");
     db.prepare("VACUUM INTO ?").run(file+".before-inventory-"+Date.now()+".sqlite");
   }
-  const receipts=require("./receipts")(db);
+  const receipts=draft ? {summary:date=>draft.state.invoiceTotals?.[date]||{amount:0,count:0,pending:true}} : require("./receipts")(db);
   function load() {
+    if(draft)return structuredClone(draft.state);
     const state = JSON.parse(
       db.prepare("select body from snapshots where id=1").get()?.body || "null",
     );
@@ -1037,6 +1041,7 @@ function create(file) {
     return state;
   }
   function save(s) {
+    if(draft){draft.state=s;return;}
     db.prepare("insert or replace into snapshots values(1,?)").run(
       JSON.stringify(s),
     );
@@ -1318,18 +1323,20 @@ function create(file) {
     s.journals.push(j);
     return j;
   }
-  db.exec(
+  db?.exec(
     "create table if not exists outbox(sequence integer primary key autoincrement, event text unique, actor text, body text)",
   );
-  db.exec(
+  db?.exec(
     "create table if not exists menu_assets(hash text primary key, mime text, bytes blob, width integer, height integer, size integer, created_at text)",
   );
-  const files=require("./purchase-reader").storage(db,load);
+  const files=draft ? {} : require("./purchase-reader").storage(db,load);
   function queue() {
     return db.prepare("select * from outbox order by sequence").all();
   }
   function run(user, c, enqueue = false, verified = null, role = null, extracted = null) {
-    db.exec("BEGIN IMMEDIATE");
+    const originalCommand=c;
+    if(c.action==="collect" && c.grouped && !c.provider && Array.isArray(c.transfers) && !c.transfers.length && verified==null)verified=[];
+    db?.exec("BEGIN IMMEDIATE");
     try {
       let s = load(),
         u = s.users.find((x) => x.user === user && x.active);
@@ -1339,7 +1346,7 @@ function create(file) {
         typeof c.key === "string" && c.key.length >= 12,
         "Missing request ID",
       );
-      let prev = db.prepare("select * from commands where id=?").get(c.key);
+      let prev = db?.prepare("select * from commands where id=?").get(c.key);
       if (prev) {
         check(prev.actor === user);
         if(c.action==="employeeSale")check(s.sales.some(x=>x.eventKey===c.key&&x.mealInfo&&x.employee===+c.employee&&x.terminal===c.terminal),"Duplicate checkout identifier");
@@ -1751,18 +1758,18 @@ function create(file) {
       if(flow&&!flow.post)detail=flow.detail;
       else switch (c.action) {
         case "fixedAsset":
-          check(!enqueue && d===day() && (admin || u.role==="Supervisor"),"Use Admin or Supervisor online today");
+          check(d===day() && (admin || (!enqueue && u.role==="Supervisor")),"Use Admin or Supervisor today");
           detail=fixedAssets.apply({s,c,admin,add,check,find,journal,money,u,d});
           break;
         case "dailySales":
           check(!cashierQueue&&d===day(),"Use current business day online");
           if (["approveStation","recordLoss","decideLoss","closeCounter"].includes(c.op)) {
-            check(!enqueue && s.dailyConfig,"Connect to review the audit");
+            check((!enqueue || admin) && s.dailyConfig,"Connect to review the audit");
             detail=require("./station-audit").apply({s,c,d,u,admin,canAct,check,find,add,journal,stockAccount,dateLocked});
             break;
           }
           if (["acceptCounter","depositWallet","reviewDeposit","fundMain","sendAdmin"].includes(c.op)) {
-            check(!enqueue && s.dailyConfig, "Connect to the server with daily sales enabled");
+            check((!enqueue || admin) && s.dailyConfig, "Connect to the server with daily sales enabled");
             detail = require("./cashier-audit").apply({s,c,d,u,admin,check,find,add,journal,balance,money,canAct});
             break;
           }
@@ -3126,7 +3133,9 @@ function create(file) {
           if(store) check(inventory.locationsOf(s).includes(store));
           else {
             check(inventory.locationsOf(s).some(loc=>rights[loc]==="write"),"Permission denied for inventory");
-            check(!s.materials.some(m=>m.name.toLowerCase()===item.toLowerCase()),"Material already exists");
+            check(!s.materials.some(m=>!m.retired&&m.name.toLowerCase()===item.toLowerCase()),"Material already exists");
+            const retired=s.materials.find(m=>m.retired&&m.name.toLowerCase()===item.toLowerCase());
+            if(retired)check(retired.unit===unit,"Use the previous base unit for retained stock");
           }
           check(
             !s.stock.some((x) => x.name === item && x.store === store),
@@ -3179,9 +3188,53 @@ function create(file) {
           };
           check(definition.wastageThreshold >= 0 && definition.wastageThreshold <= 100, "Check wastage threshold");
           const material = productsV2.link(s,definition);
+          if(!store && material.retired){
+            // Explicitly re-adding a catalog entry preserves stock and historical IDs.
+            delete material.retired;
+            delete definition.retired;
+            for(const row of s.stock.filter(i=>i.materialId===material.materialId))delete row.retired;
+            productsV2.syncDefinition(s,definition);
+          }
           setStockLimits(s, material, c.stockLimits, admin);
           wastage.recordPrice(s, s.materials.find(m=>m.materialId===definition.materialId) || definition, user, new Date().toISOString());
           if(store) add(s.stock,definition);
+          break;
+        }
+        case "deleteMaterial": {
+          check(admin,"Admin required");
+          const mat=s.materials.find(m=>m.materialId===c.materialId);
+          check(mat && !mat.retired && mat.name===c.name && mat.unit===c.unit,"Material changed. Refresh and review.");
+          const lines=s.stock.filter(i=>i.materialId===mat.materialId);
+          const ids=new Set(lines.map(i=>i.id));
+          check(typeof c.removeBalances==="boolean" && Array.isArray(c.removeStock) &&
+            (c.removeBalances || !c.removeStock.length),"Confirm stock choice");
+          const seen=new Set();
+          for(const {id,q} of c.removeStock){
+            check(ids.has(id)&&!seen.has(id)&&Number.isSafeInteger(q)&&q>0,"Invalid stock removal");
+            seen.add(id);
+            const item=find(lines,id);
+            movement(id,-q,"Material removed",mat.name);
+            s.moves.at(-1).type="Stock adjustment";
+            const {value}=fifo.consume(s,item,q);
+            if(value)journal("Material removal · "+item.name+" · "+item.store,
+              [[stockAccount(item.store,s),-value],[5060,value]]);
+          }
+          mat.retired=true;
+          for(const line of lines){
+            line.retired=true;
+            if(c.removeBalances && !line.q) line.removedBalance=true;
+          }
+          for(const list of [s.products,s.staffFoodProducts||[]]){
+            for(const p of list){
+              if(!p.recipe?.some(([id])=>ids.has(id)))continue;
+              if(list===s.products)productsV2.remember(s,p);
+              if(ids.has(p.recipe[0][0]))p.cratePack=null;
+              if(p.recipeInputs)p.recipeInputs=p.recipeInputs.filter((_,i)=>!ids.has(p.recipe[i]?.[0]));
+              p.recipe=p.recipe.filter(([id])=>!ids.has(id));
+              p.revision=(p.revision||1)+1;
+            }
+          }
+          detail=mat.name+" · "+seen.size+" stock adjustments";
           break;
         }
         case "materialUpdate": {
@@ -3370,6 +3423,23 @@ function create(file) {
           detail = cleaned.length + " units";
           break;
         }
+        case "deleteHierarchy": {
+          check(admin,"Admin required");
+          const tree=find(s.packTrees,c.id);
+          // RPC encoders can reorder object fields. Compare the ordered levels,
+          // including aliases, independently of object key order.
+          check(tree.name===c.name && Array.isArray(c.levels) && tree.levels.length===c.levels.length &&
+            tree.levels.every((level,index)=>{
+              const other=c.levels[index];
+              return other && level.label===other.label && level.count===other.count &&
+                JSON.stringify(level.aliases||[])===JSON.stringify(other.aliases||[]);
+            }),"Hierarchy changed. Refresh and review.");
+          units.reapplyTree(s,tree,true);
+          s.lastTreeId=Math.max(s.lastTreeId||0,tree.id);
+          s.packTrees=s.packTrees.filter(t=>t!==tree);
+          detail=tree.name;
+          break;
+        }
         case "pack": {
           if (!c.item) {
             check(admin || canAct("pack") || canAct("unitCatalog"), "Permission denied");
@@ -3391,6 +3461,7 @@ function create(file) {
               detail = current.name;
             } else {
               const saved = add(s.packTrees, {
+                id: Math.max(s.lastTreeId||0,...s.packTrees.map(t=>t.id))+1,
                 name: tree.name,
                 baseUnit: tree.baseUnit,
                 levels: tree.levels,
@@ -3463,7 +3534,7 @@ function create(file) {
             const memo="Equipment · "+tag+" · "+ref;
             let paid;
             if(c.op==="buy"){
-              check(admin && !enqueue && d===day(),"Admin online required");
+              check(admin && d===day(),"Admin required today");
               check(net===money(c.price)*Number(c.qty),"Check purchase total");
               const account=Number(c.source);
               check([1000,1040].includes(account) && balance(account)>=net,"Insufficient safe or bank balance");
@@ -4190,7 +4261,7 @@ function create(file) {
             );
           check(
             !menuData.menuImage ||
-              !!db.prepare("select 1 from menu_assets where hash=?").get(menuData.menuImage),
+              !!(draft && s.products.some(p=>p.menuImage===menuData.menuImage)) || !!db?.prepare("select 1 from menu_assets where hash=?").get(menuData.menuImage),
             "Menu image is missing. Upload it again.",
           );
           let fields = {
@@ -5204,7 +5275,7 @@ function create(file) {
         for(const t of o.shifts.filter(t=>!t.end))if(find(s.people,t.waiter).cash<=o.settings.low)operations.notify(o,["Main cashier"],"Low working cash · "+t.name,d,d+":low:"+t.id);
       }
       if (enqueue) {
-        let event = { ...c, date: d };
+        let event = { ...(flow ? originalCommand : c), date: d };
         if (["sale","employeeSale","specialSale"].includes(c.action)){
           const saved=s.sales.find(x=>x.eventKey===c.key);
           if(saved.vip)event.vipVersion=saved.vipVersion;
@@ -5217,7 +5288,8 @@ function create(file) {
           event.catalog = c.cart.map(([id]) => {const {image,comment,description,...item}=find(s.products,id);return item});
         if(c.action==="collect")event.saleKeys=c.ids.map(id=>find(s.sales,id).eventKey);
         if (c.action === "settle") event.saleKey = find(s.sales, c.id).eventKey;
-        db.prepare("insert into outbox(event,actor,body) values (?,?,?)").run(
+        if(draft)draft.event=event;
+        else db.prepare("insert into outbox(event,actor,body) values (?,?,?)").run(
           c.key,
           user,
           JSON.stringify(event),
@@ -5273,6 +5345,7 @@ function create(file) {
             info.fileName + " · " + info.bytes + " bytes · v" + info.version;
         save(s);
       }
+      if(draft)return;
       db.prepare("insert into commands values(?,?,?)").run(
         c.key,
         user,
@@ -5281,7 +5354,7 @@ function create(file) {
       notifyChange();
       db.exec("COMMIT");
     } catch (e) {
-      db.exec("ROLLBACK");
+      db?.exec("ROLLBACK");
       if(c?.action==="employeeSale"&&!enqueue){
         const detail=/duplicate|already connected/i.test(e.message)?"Duplicate payment":/changed|Refresh/i.test(e.message)?"Stale checkout":/Insufficient/.test(e.message)?"Insufficient stock":"Checkout validation failed";
         db.prepare("INSERT INTO meal_exceptions VALUES(?,?,?,?,?)").run(new Date().toISOString(),day(),user,Number.isSafeInteger(+c.employee)?+c.employee:null,detail);
@@ -5479,7 +5552,7 @@ function create(file) {
     }
     if(inv.stores.length||stationWorkspaceId||butcherInventory||hasView("stock","request","purchases","products","close")||hasAction("purchase","request","order","transfer","approveRequest")||hasPerm("inventory.materials.view","inventory.request.view")){
       const canSeeCost = admin || inv.access.cost || hasAction("materialPrice") || hasPerm("inventory.materials.cost.view");
-      out.materials = (s.materials||[]).filter(m=>inv.stores.some(loc=>inv.access[loc]==="write") && !stock.some(i=>i.materialId===m.materialId)).map(m=>{
+      out.materials = (s.materials||[]).filter(m=>!m.retired && inv.stores.some(loc=>inv.access[loc]==="write") && !stock.some(i=>i.materialId===m.materialId)).map(m=>{
         const {stockLimits,...visible}=m;
         const {buyingPrice,buyingPriceExact,buyingPriceFactor,buyingUnit,...basic}=visible;
         return canSeeCost?visible:basic;
@@ -5488,7 +5561,7 @@ function create(file) {
       const stationStock = butcherInventory
         ? stock.filter((item) => item.store === "Butcher")
         : stock;
-      out.stock=stationStock.map(item=>{
+      out.stock=stationStock.filter(i=>!i.removedBalance||i.q).map(item=>{
         if(canSeeCost)return item;
         const {buyingPriceExact,buyingPriceFactor,...projected}=item;
         return projected;
@@ -5719,7 +5792,7 @@ function create(file) {
     }
     if (hasView("audit")) {
       out.audit=s.audit;
-      if(admin)out.audit=s.audit.concat(db.prepare("SELECT *, 'Rejected employee meal' AS action FROM meal_exceptions ORDER BY rowid DESC LIMIT 500").all()).sort((a,b)=>String(a.time).localeCompare(String(b.time)))
+      if(admin)out.audit=s.audit.concat(draft ? [] : db.prepare("SELECT *, 'Rejected employee meal' AS action FROM meal_exceptions ORDER BY rowid DESC LIMIT 500").all()).sort((a,b)=>String(a.time).localeCompare(String(b.time)))
     }
     if (hasView("payroll")) out.payroll = s.payroll;
     if (hasView("employees", "attendance") || hasAction("person", "punch", "attendanceMapping", "attendanceSchedule", "attendanceCorrection"))
@@ -5914,6 +5987,7 @@ function create(file) {
       size: asset.size,
     };
   }
+  if(draft)return {run,view};
   return {
     load,
     sessions,

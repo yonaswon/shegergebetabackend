@@ -182,7 +182,7 @@ defmodule Gebeta do
           {%{error: "Admin access required"}, s, []}
 
         platform == "android" and
-            (op in ["push", "replica"] or
+            (op == "push" or (op == "replica" and (session["role"] != "Admin" or c["adminCache"] != true)) or
                (op == "command" and
                   c["action"] in
                     ["sale", "employeeSale", "specialSale", "punch", "attendanceShift",

@@ -149,7 +149,7 @@ function materialCatalog(s) {
   for (const line of s.stock || [])
     if (line && line.materialId != null && !map.has(line.materialId))
       map.set(line.materialId, line);
-  return [...map.values()]
+  return [...map.values()].filter(m=>!m.retired)
     .map((m) => ({
       materialId: m.materialId,
       name: m.name,

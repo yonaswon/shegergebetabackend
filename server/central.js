@@ -443,10 +443,11 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   if (op === "push") {
     if (!u.role.endsWith("cashier")) {
       if (
-        ["fixedAsset", "fetchProof", "extractReceipt"].includes(c.action) || (c.action==="asset" && c.op==="buy") ||
-        (c.action === "dailySales" && ["acceptCounter","depositWallet","reviewDeposit","fundMain","sendAdmin","approveStation","recordLoss","decideLoss","closeCounter"].includes(c.op)) ||
+        ["fetchProof", "extractReceipt"].includes(c.action) ||
+        (role!=="Admin" && (c.action==="fixedAsset" || (c.action==="asset" && c.op==="buy"))) ||
+        (role!=="Admin" && c.action === "dailySales" && ["acceptCounter","depositWallet","reviewDeposit","fundMain","sendAdmin","approveStation","recordLoss","decideLoss","closeCounter"].includes(c.op)) ||
         (c.action === "operations" && c.op === "invoiceUpload") ||
-        (c.action === "collect" && c.grouped) ||
+        (c.action === "collect" && c.grouped && (role!=="Admin" || c.provider || !Array.isArray(c.transfers) || c.transfers.length)) ||
         (c.action === "settle" && c.proof)
       )
         throw Error("This action requires a connection");
@@ -512,6 +513,15 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   }
   if (op === "version") return { version: state.version, day:today };
   if (op === "replica") {
+    if(platform==="android"){
+      if(role!=="Admin")throw Error("Admin required");
+      const snapshot=officeReplicaFor(user,role);
+      for(const account of snapshot.users){delete account.hash;delete account.salt;}
+      if(snapshot.attendanceConfig?.collector)delete snapshot.attendanceConfig.collector.agents;
+      snapshot.invoiceTotals={};
+      for(const {day} of store.receipts.totals())snapshot.invoiceTotals[day]=store.receipts.summary(day);
+      return snapshot;
+    }
     if (!u.role.endsWith("cashier")) return officeReplicaFor(user, role);
     const r = state,
       terminal = u.role.split(" ")[0];
