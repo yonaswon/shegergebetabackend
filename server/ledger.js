@@ -1371,7 +1371,7 @@ function create(file, draft = null) {
         requirePerm = (k) => check(canPerm(k), "Permission denied: " + (permissions.get(k)?.label || k) + " (" + k + ")"),
         need = () => {};
       if(u.role==="Supervisor")check(c.action==="fixedAsset","Permission denied");
-      const capability=({specialSale:'sale',matchSpecial:'settle',employeeSale:'sale',collect:"settle",declarePayment:"settle",moveVisit:"settle",closeVisit:"settle",openDay:"close",assignVisit:"settle",replenish:"replace",materialUpdate:"stock"})[c.action]||c.action;
+      const capability=({cashierDamage:"refund",specialSale:'sale',matchSpecial:'settle',employeeSale:'sale',collect:"settle",declarePayment:"settle",moveVisit:"settle",closeVisit:"settle",openDay:"close",assignVisit:"settle",replenish:"replace",materialUpdate:"stock"})[c.action]||c.action;
       check(c.action==="dailySales"||c.action==="operations"||canAct(capability), "Permission denied: " + (ACTION_DEFS[c.action] || c.action));
       // A review records a new decision, even when an older client sends the request date.
       const decisionOnly = admin && (
@@ -1609,7 +1609,7 @@ function create(file, draft = null) {
             const conv = wholeLine ? line : baseQty(dest, split);
             check(dest.allowDecimal !== false || conv.q % 1000 === 0, "Enter a whole number for " + dest.name);
             check(
-              !allocations.some((l) => l.itemId === dest.id) &&
+              (!allocations.some((l) => l.itemId === dest.id && !l.mini) || (flow?.post && row.mini)) &&
                 !prepared.some((p) => p.dest.id === dest.id),
               "Combine repeated material and location",
             );
@@ -1627,6 +1627,7 @@ function create(file, draft = null) {
             movement(part.dest.id, part.conv.q, "Purchase " + ref, ref, supplier);
             const batch = fifo.receive(s, part.dest, part.conv.q, share, "Purchase " + ref, d);
             allocations.push({
+              ...(row.mini && flow?.post ? {mini:row.mini}:{}),
               item: part.dest.name,
               store: part.dest.store,
               itemId: part.dest.id,
@@ -1761,7 +1762,12 @@ function create(file, draft = null) {
       if(flow?.post)c={action:"purchase",date:d,version:c.version,key:c.key,...flow.post};
       if(flow&&!flow.post)detail=flow.detail;
       else switch (c.action) {
+        case "cashierDamage":
+          check(!enqueue && d===day() && u.role==="Main cashier","Use the Main cashier online today");
+          detail=fixedAssets.apply({s,c:{...c,op:"cashierDamage"},admin:false,add,check,find,journal,money,u,d});
+          break;
         case "fixedAsset":
+          check(c.op!=="cashierDamage","Use Refunds");
           check(d===day() && (admin || (!enqueue && u.role==="Supervisor")),"Use Admin or Supervisor today");
           detail=fixedAssets.apply({s,c,admin,add,check,find,journal,money,u,d});
           break;
@@ -3243,6 +3249,11 @@ function create(file, draft = null) {
         }
         case "materialUpdate": {
           need("stock");
+          if(c.op==="mini"){
+            check(admin,"Administrator required");
+            detail=require("./mini-materials").save(s,c,money);
+            break;
+          }
           if (c.op === "regroup") {
             check(admin, "Administrator required");
             const categories = s.materialCategories || [];
@@ -4041,6 +4052,11 @@ function create(file, draft = null) {
           }
           if (c.kind === "add" || c.kind === "decrease") {
             check(admin, "Administrator required");
+            const batch=c.adjustments || [c];
+            check(Array.isArray(batch) && batch.length && batch.length<=100,"Select up to 100 materials");
+            const original=c;
+            for(const adjustment of batch){
+            c={...adjustment,reason:original.reason,reference:original.reference,kind:original.kind};
             const add = c.kind === "add";
             let i = c.item ? find(s.stock, c.item) : null;
             if (i && c.store && i.store !== name(c.store)) i = null;
@@ -4108,6 +4124,9 @@ function create(file, draft = null) {
                 );
             }
             detail = i.name + " · " + delta / 1000 + " " + i.unit + " · " + i.store;
+            }
+            c=original;
+            if(batch.length>1)detail=batch.length+" stock adjustments · "+name(c.reason);
             break;
           }
           let i = find(s.stock, c.item);
@@ -5418,6 +5437,10 @@ function create(file, draft = null) {
       demo: s.demo,
       stations: s.stations || stations.builtins(),
     };
+    if(u.role==="Main cashier" && hasAction("refund")){
+      const {items,employees}=s.damagePicker || fixedAssets.project(s,false,user);
+      out.damagePicker={items,employees};
+    }
     if(admin || (u.role==="Supervisor" && hasAction("fixedAsset")))
       out.fixedAssets=fixedAssets.project(s,admin,user);
     if(u.role==="Supervisor"){
@@ -5884,6 +5907,7 @@ function create(file, draft = null) {
     out.materialCategories=s.materialCategories||[];
     out.units = s.units || [];
     out.packTrees = s.packTrees || [];
+    if(admin || u.role==="Finance & Accounting")out.miniMaterials=require("./mini-materials").list(s);
     if (admin || hasView("settings", "tables", "products"))
       out.menuSite = menu.publicSiteSettings(s.menuSite);
     if (

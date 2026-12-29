@@ -361,7 +361,7 @@ function applyPackTree(s, material, treeId) {
 }
 
 function reapplyTree(s, tree, remove = false) {
-  for (const item of [...(s.stock||[]),...(s.materials||[])]) {
+  for (const item of [...(s.stock||[]),...(s.materials||[]),...(s.miniMaterials||[]).filter(m=>!m.deleted)]) {
     if (+item.packTree !== tree.id) continue;
     const oldPacks = item.packs || [];
     const crateLabel = oldPacks.find((p) => p.id === +item.defaultPack)?.label;
@@ -370,6 +370,7 @@ function reapplyTree(s, tree, remove = false) {
     if (item.buyingUnit && item.buyingUnit!==item.unit &&
         !item.packs.some(p=>p.label===item.buyingUnit && p.factor===item.buyingPriceFactor))
       setBuyingPrice(s,item,item.buyingPrice||0,item.unit);
+    if(item.parentId) continue;
     for (const product of [...(s.products || []),...(s.staffFoodProducts||[])]) {
       for(const [index,[id,q]] of (product.recipe||[]).entries()){
         const input=product.recipeInputs?.[index];

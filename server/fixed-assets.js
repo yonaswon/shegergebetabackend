@@ -82,6 +82,37 @@ function apply({s,c,admin,add,check,find,journal,money,u,d,purchase}) {
     e.loss=total-dep;
     e.state="Approved";
   }
+  if(c.op==="cashierDamage"){
+    check(u.role==="Main cashier" && ["cash","penalty"].includes(c.route),"Main cashier required");
+    check(Array.isArray(c.items) && c.items.length && c.items.length<=100,"Choose up to 100 damaged items");
+    const seen=new Set(), entries=[];
+    let total=0;
+    for(const row of c.items){
+      const item=find(f.items,row.fixedId), qty=number(row.qty), unit=price(s,item.id);
+      check(!seen.has(item.id) && unit>0 && unit===row.unit,"Check duplicate item or updated asset price");
+      seen.add(item.id);
+      apply({s,c:{op:"damage",route:"confirm",fixedId:item.id,qty,location:"In Use"},
+        admin:true,add,check,find,journal,money,u,d});
+      const loss=f.events.at(-1);
+      Object.assign(loss,{route:c.route,unit,recovery:unit*qty});
+      entries.push(loss);
+      total+=unit*qty;
+    }
+    check(Number.isSafeInteger(total) && total===c.total,"Review the latest damage total");
+    const rec=add(s.damageRecoveries ||= [],{time,amount:total,route:c.route,
+      items:entries.map(e=>({id:e.id,name:e.item,qty:e.qty,unit:e.unit}))});
+    const reason="Asset damage #"+rec.id+" · "+entries.map(e=>e.item+" × "+e.qty).join(", ").slice(0,140);
+    if(c.route==="cash"){
+      s.accounts[4190]??="Asset damage recovery";
+      check(s.accounts[4190]==="Asset damage recovery","Check recovery account");
+      rec.journal=journal(reason,[[1010,total],[4190,-total]]).id;
+    }else{
+      penalty(entries[0],total,reason);
+      Object.assign(rec,{employee:entries[0].employee,person:entries[0].person,penalty:entries[0].penalty});
+    }
+    for(const e of entries)Object.assign(e,{recoveryId:rec.id,employee:rec.employee,person:rec.person,penalty:rec.penalty,amount:e.recovery});
+    return reason;
+  }
   if(c.op==="category"){
     check(admin,"Admin required");
     const name=text(c.name,"a category name");

@@ -248,8 +248,9 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
     for (const extra of chunks.slice(1))
       lines.push({ text: "  " + extra, ...style });
   };
-  const head = (title) => {
+  const head = (title, delivery = false) => {
     align(t.header, "center", { bold: true, doubleHeight: true });
+    if (delivery) align("Delivery order", "center", { bold: true, doubleHeight: true });
     if (title) add(title, { align: "center", bold: true });
     for (const value of [t.address, t.phone, t.taxId].filter(Boolean))
       add(value, { align: "center" });
@@ -266,9 +267,7 @@ function layoutReceipt(sale, rawTemplate, opts = {}) {
   const due = Math.max(0, (sale.due || 0) - (sale.refundedAmount || 0));
 
   copyMark();
-  if (sale.tender === "delivery" || sale.deliveryAppId)
-    align("Delivery", "center", { bold: true, doubleHeight: true });
-  head(t.title);
+  head(t.title, sale.tender === "delivery" || !!sale.deliveryAppId);
   divider();
   if (t.voucher) {
     add(t.voucherLabel);
@@ -365,9 +364,9 @@ function layoutPickup(sale, rawTemplate, opts = {}) {
   const code = String(sale.code ?? "").padStart(t.codeDigits, "0");
   if (opts.copy && t.showCopyMark)
     align("*** " + t.copyLabel + " ***", "center", { bold: true, doubleHeight: true });
-  if (sale.tender === "delivery" || sale.deliveryAppId)
-    align("Delivery", "center", { bold: true, doubleHeight: true });
   align(t.header, "center", { bold: true, doubleHeight: true });
+  if (sale.tender === "delivery" || sale.deliveryAppId)
+    align("Delivery order", "center", { bold: true, doubleHeight: true });
   align(t.pickup.title, "center", { bold: true });
   divider();
   align("ORDER " + code, "center", { bold: true, doubleHeight: true });

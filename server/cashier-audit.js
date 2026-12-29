@@ -43,6 +43,12 @@ function positions(s, today) {
     }
     if(!x.dailyVersion && !cfg[x.terminal])row.recordedBank+=x.bank||0;
   }
+  for(const recovery of s.damageRecoveries||[]){
+    if(recovery.route!=="cash" || recovery.date<cfg.since)continue;
+    const row=get(recovery.date,"Main");
+    row.damageCash=(row.damageCash||0)+recovery.amount;
+    (row.damageLines ||= []).push(recovery);
+  }
   for (const r of s.returns || []) {
     const x = byId.get(r.sale);
     if (!r.refundedAt || !x || x.deliveryAppId || x.state === "Cancelled") continue;
@@ -97,7 +103,7 @@ function positions(s, today) {
     row.mapped = !!mapped;
     row.synced = verified ? feed.synced : null;
     row.net = row.transfers == null ? null :
-      row.sales - row.pending - row.unpaid - row.recordedBank - row.adjusted - row.refunds - (row.shortage||0);
+      row.sales + (row.damageCash||0) - row.pending - row.unpaid - row.recordedBank - row.adjusted - row.refunds - (row.shortage||0);
     row.remaining = row.net == null ? null : row.net - row.received;
     if(terminal==="Butcher" && row.remaining<0){
       row.difference=-row.remaining;
@@ -119,7 +125,7 @@ function positions(s, today) {
       day?.assignment || ops.differences.some(x=>x.date===date && x.counter===terminal && !x.resolved) ? "Resolve custody review" :
       ops.late.some(x=>x.original?.date===date && x.original?.terminal===terminal && !x.resolved) ? "Review late vouchers" :
       movement?.pending ? "Resolve cash transfer" :
-      !row.count && !row.refunds && !row.transfers && !row.sent && !row.incoming && !row.lastId ? "No sales" :
+      !row.count && !row.damageCash && !row.refunds && !row.transfers && !row.sent && !row.incoming && !row.lastId ? "No sales" :
       row.lossPending ? "Awaiting shortage decision" :
       row.pending ? "Awaiting discount approval" :
       row.unsettled ? "Awaiting cashier payment" :
@@ -205,7 +211,7 @@ function apply({s,c,d,u,admin,check,find,add,journal,balance,money,canAct}) {
     add(receipts,{businessDay:row.date,terminal:row.terminal,amount,time,staff:row.staff,
       deficit:row.deficit?row.remaining:undefined,sent:row.sent,incoming:row.incoming,adjusted:row.adjusted,
       sales:row.sales,transfers:row.transfers,delivery:row.delivery,matched:row.matched,
-      refunds:row.refunds,shortage:row.shortage||0,working,journal:entry?.id});
+      refunds:row.refunds,damageCash:row.damageCash||0,shortage:row.shortage||0,working,journal:entry?.id});
     notify(o,[row.terminal+" cashier","Admin"],memo+" accepted by "+u.user,d);
     return memo;
   }

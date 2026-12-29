@@ -146,8 +146,17 @@ function officeReplicaFor(user, role, r = store.load()) {
   };
   return r;
 }
+function cashierAssets(r, role, user){
+  delete r.miniMaterials;
+  delete r.damageRecoveries;
+  if(role==="Main cashier" && accessOf(r,role).actions.includes("refund")){
+    const {items,employees}=require("./fixed-assets").project(r,false,user);
+    r.damagePicker={items,employees};
+  }
+}
 function replicaFor(user, role) {
   const r = store.load();
+  cashierAssets(r,role,user);
   if(role!=="Admin")delete r.fixedAssets;
   const u0 = r.users.find((x) => x.user === user && x.active);
   if (!u0 || !role.endsWith("cashier") || !(u0.roles || [u0.role]).includes(role))
@@ -410,6 +419,8 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
     // Legacy interactive clients must pass the same rate and amount checks.
     // Reviewed receipt imports have their own totals and a validated extraction.
     if(c.action==="purchase"){
+      if(c.op==="record" && c.evidenceVersion!==1)
+        throw Error("Update the app to attach required purchase documents");
       if(c.purchaseVersion!==3 && (role!=="Admin"||c.extractionId))throw Error("Update the app and use Record purchase for receipt review.");
       if(c.invoice==="Invoice"&&c.allocations?.some(x=>x.overridePrice!=null))throw Error("Invoice amounts come from the verified receipt");
       c.pricingVersion=1;
@@ -534,6 +545,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
     }
     const r = state,
       terminal = u.role.split(" ")[0];
+    cashierAssets(r,role,user);
     if(r.dailyConfig){
       const view=store.view(user,role);
       r.mealReplica=view.meals;
@@ -625,7 +637,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       r[k] = k === "attendanceConfig" || k.startsWith("attendance") && k !== "attendance" ? undefined : [];
     return r;
   }
-  return {...store.view(user,role,op==="inventory"?c:{}),roleOptions};
+  return {...store.view(user,role,op==="inventory"?c:{},platform==="android" && op==="login" && role==="Admin" && c.fastStart===1),roleOptions};
 }
 process.stdin.on("data", async (buf) => {
   pending = Buffer.concat([pending, buf]);

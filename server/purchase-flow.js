@@ -1,6 +1,6 @@
 const { key, banks, inclusiveLineAmounts } = require("./purchase-reader");
 const paymentQr = require("../desktop/ui/payment-qr");
-const catalog = require("./product-rules");
+const catalog = require("./mini-materials");
 const units = require("./units");
 const fifo = require("./fifo");
 function check(ok, message) {
@@ -304,14 +304,38 @@ function prepare(ctx) {
     !f || (f.kind === "Invoice" && f.status !== "Reading"),
     "Finish reading the invoice first",
   );
-  const r = review?.analysis || f?.result;
+  const proof = {};
+  if(kind==="Purchase" && !review && c.evidenceVersion===1){
+    const loadProof=(id,kind)=>{
+      check(id,"Upload "+kind);
+      const file=files.read(id,user,admin);
+      check(file.owner===user && file.kind===kind && file.status!=="Reading","Check "+kind);
+      return file;
+    };
+    if(c.invoice==="Invoice"){
+      check(f && f.owner===user,"Upload the receipt");
+      proof.slip=loadProof(c.slipId,"Transfer slip");
+      check(proof.slip.hash!==f.hash,"Upload the bank transfer slip separately");
+      const used=x=>x.documents?.some(d=>d.kind==="Transfer slip" && d.hash===proof.slip.hash);
+      check(!s.purchases.some(b=>b.state!=="Reversed" && used(b)) &&
+        !queue.some(q=>q.state==="Pending" && used(q)),"Transfer slip already submitted");
+    }else{
+      proof.front=loadProof(c.frontId,"Seller ID front");
+      proof.back=loadProof(c.backId,"Seller ID back");
+      check(proof.front.hash!==proof.back.hash,"Upload both different sides of the ID");
+      if(c.documentId)proof.document=loadProof(c.documentId,"Purchase document");
+    }
+  }
+  const r = review?.analysis || f?.result || proof.document?.result;
   const more = (c.files || []).map((x) => files.read(x, user, admin));
   check(
     more.length <= 18 &&
-      more.every((x) => !["Invoice", "Payment"].includes(x.kind)),
+      more.every((x) => ["Other","Withholding","Other payment"].includes(x.kind)),
     "Check additional documents",
   );
   const docs = [...(review?.documents || []), ...more.map((x) => doc(x, user))];
+  for(const file of Object.values(proof))docs.push(doc(file,user));
+  check(docs.length+(f?1:0)<=20,"Maximum 20 documents");
   const finish = (b, reason = "") => {
     if (review)
       Object.assign(review, {
@@ -437,17 +461,36 @@ function prepare(ctx) {
     );
   const finance = ctx.role === "Finance & Accounting";
   const directManual = draft.receiptVersion && finance && !invoice;
-  const priceDifference = invoice && r?.lines && receiptPricing(s, r, draft, review);
+  const priceDifference = r?.lines && receiptPricing(s, r, draft, review);
+  for(const a of draft.allocations)if(a.item && +a.item<=-1000000000)catalog.convert(s,a);
   if (draft.receiptVersion && !review && kind === "Purchase" && invoice && r?.lines?.length) {
     check(draft.allocations.some(row => row.scanIndex != null), "Keep a receipt line or scan again");
   }
-  const pending = !review && (kind === "Request" || priceDifference ||
+  let pending = !review && (kind === "Request" || priceDifference ||
     (!admin && !directManual && (!invoice || !matches(s, r, draft))));
   let amount;
   try {
     amount = lines(s, draft.allocations).reduce((n, l, i) => n + (draft.allocations[i].receiptRate?.amount ?? l.amount), 0);
   } catch (e) {
     if (!pending || kind === "Request") throw e;
+  }
+  let checks=review?.checks;
+  if(kind==="Purchase" && !review && c.evidenceVersion===1){
+    const issues=[];
+    if(r?.error)issues.push("Document could not be read");
+    if(proof.slip){
+      const slip=proof.slip.result;
+      const actual=slip?.amount;
+      if(!actual || slip.error || slip.warnings?.length)issues.push("Verify bank transfer slip");
+      if(actual && actual!==amount)issues.push("Transfer amount differs");
+      if(r?.gross && r.gross!==amount)issues.push("Invoice total differs from purchase");
+      checks={actual,purchase:amount,printed:r?.gross,issues};
+    }else{
+      for(const file of [proof.front,proof.back])
+        if(!file.result?.verified)issues.push("Verify "+file.kind);
+      checks={issues};
+    }
+    if(issues.length)pending=true;
   }
   if (pending) {
     if (kind === "Request") {
@@ -468,7 +511,7 @@ function prepare(ctx) {
       invoiceKey,
       analysis: r,
       documents: docs,
-      priceDifference: !!priceDifference,
+      checks,priceDifference: !!priceDifference,
       requestRole: ctx.role,
     });
     return { detail: kind + " submitted #" + rec.id };
@@ -522,7 +565,7 @@ function prepare(ctx) {
     };
   }
   return {
-    post: { ...draft, pricingVersion: 1 },
+    post: { ...draft, allocations:draft.allocations.map(a=>catalog.convert(s,a)), pricingVersion: 1 },
     payment,
     after(b) {
       if (f) attach(b, doc(f, f.owner));
@@ -538,6 +581,7 @@ function prepare(ctx) {
         b.invoiceReference = draft.ref;
         b.invoiceReading = r;
       }
+      if(checks)b.documentChecks=checks;
       b.purchaseDetails = draft;
       if (review) {
         b.reviewId = review.id;
