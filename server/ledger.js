@@ -1567,7 +1567,11 @@ function create(file, draft = null) {
               : units.unitFactorMilli(s, source, row.unit || source.unit);
             let priceCents;
             let priceSource;
-            if (row.overridePrice !== undefined && row.overridePrice !== null && row.overridePrice !== "") {
+            if (flow?.post && row.receiptRate) {
+              priceCents = row.receiptRate.cents;
+              factor = row.receiptRate.basis;
+              priceSource = "Receipt";
+            } else if (row.overridePrice !== undefined && row.overridePrice !== null && row.overridePrice !== "") {
               check(canAct("purchasePriceOverride"), "Permission denied: purchasePriceOverride");
               priceCents = money(row.overridePrice, true);
               priceSource = "Override";
@@ -5275,6 +5279,7 @@ function create(file, draft = null) {
         for(const t of o.shifts.filter(t=>!t.end))if(find(s.people,t.waiter).cash<=o.settings.low)operations.notify(o,["Main cashier"],"Low working cash · "+t.name,d,d+":low:"+t.id);
       }
       if (enqueue) {
+        if(s.officeReplica)s.pendingRefresh=true;
         let event = { ...(flow ? originalCommand : c), date: d };
         if (["sale","employeeSale","specialSale"].includes(c.action)){
           const saved=s.sales.find(x=>x.eventKey===c.key);
@@ -5381,7 +5386,7 @@ function create(file, draft = null) {
       throw e;
     }
   }
-  function view(user, role = null, filters = {}) {
+  function view(user, role = null, filters = {}, deferReports = false) {
     let s = load(),
       u = s.users.find((x) => x.user === user && x.active);
     check(u, "Account disabled");
@@ -5790,7 +5795,8 @@ function create(file, draft = null) {
         .filter((p) => p.active !== false && p.role === "Waiter")
         .map((p) => ({ id: p.id, name: p.name }));
     }
-    if (hasView("audit")) {
+    if(deferReports && admin)out.reportsDeferred=true;
+    if (hasView("audit") && !out.reportsDeferred) {
       out.audit=s.audit;
       if(admin)out.audit=s.audit.concat(draft ? [] : db.prepare("SELECT *, 'Rejected employee meal' AS action FROM meal_exceptions ORDER BY rowid DESC LIMIT 500").all()).sort((a,b)=>String(a.time).localeCompare(String(b.time)))
     }

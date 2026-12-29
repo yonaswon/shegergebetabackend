@@ -806,7 +806,7 @@ function project(s, u, out, report, receipts, balance) {
     .map(x => ({ ...x, date: business.saleDate(cfg, x) }));
   // Only the unpaid portion is provisional. Rejection already adds it to due.
   const unapproved = x => admin && x.special?.status === "Pending" ? x.special.amount : 0;
-  if (report)
+  if (report && !out.reportsDeferred)
     result.sales = rows.map((x) => ({
       id: x.id,
       code: x.code || null,

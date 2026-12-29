@@ -104,9 +104,8 @@ if (!process.env.SG_TEST_ROOT && !process.env.SG_DB && (!process.env.SG_PORT || 
 }
 let pending = Buffer.alloc(0);
 let smsPendingEnqueued = false;
-function officeReplicaFor(user, role) {
+function officeReplicaFor(user, role, r = store.load()) {
   if(role==="Supervisor")throw Error("Office replica unavailable");
-  const r = store.load();
   if(role!=="Admin")delete r.fixedAssets;
   const u0 = r.users.find((x) => x.user === user && x.active);
   if (!u0 || role.endsWith("cashier") || !(u0.roles || [u0.role]).includes(role))
@@ -313,6 +312,11 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   role=op==="switchRole"||op==="login"?c.role||roleOptions[0]:role||roleOptions[0];
   if(!roleOptions.includes(role))throw Error("Role access revoked");
   u={...u,role,roles:[role]};
+  // Only clients that can render their own ledger request this handshake.
+  // Authentication, platform checks and session issuance are unchanged.
+  if(platform==="windows" && op==="login" && c.localLogin===1 && role!=="Supervisor"){
+    return {localLogin:1,user,role,roleOptions,version:state.version,replicaSchema:REPLICA_SCHEMA};
+  }
   if(["deviceAdmin","deviceEnroll"].includes(op)){
     if(platform!=="windows")throw Error("Paired Windows required");
     const result=store.devices.handle(op,c,state,u);
@@ -407,7 +411,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
     // Reviewed receipt imports have their own totals and a validated extraction.
     if(c.action==="purchase"){
       if(c.purchaseVersion!==3 && (role!=="Admin"||c.extractionId))throw Error("Update the app and use Record purchase for receipt review.");
-      if(c.invoice==="Invoice"&&c.allocations?.some(x=>x.overridePrice!=null))throw Error("Invoices use saved material prices");
+      if(c.invoice==="Invoice"&&c.allocations?.some(x=>x.overridePrice!=null))throw Error("Invoice amounts come from the verified receipt");
       c.pricingVersion=1;
     }
     if(c.action==="purchaseDoc"&&c.kind==="Invoice")throw Error("Use the invoice attachment review screen.");
@@ -515,14 +519,19 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   if (op === "replica") {
     if(platform==="android"){
       if(role!=="Admin")throw Error("Admin required");
-      const snapshot=officeReplicaFor(user,role);
+      const snapshot=officeReplicaFor(user,role,state);
       for(const account of snapshot.users){delete account.hash;delete account.salt;}
       if(snapshot.attendanceConfig?.collector)delete snapshot.attendanceConfig.collector.agents;
       snapshot.invoiceTotals={};
       for(const {day} of store.receipts.totals())snapshot.invoiceTotals[day]=store.receipts.summary(day);
       return snapshot;
     }
-    if (!u.role.endsWith("cashier")) return officeReplicaFor(user, role);
+    if (!u.role.endsWith("cashier")) {
+      const snapshot=officeReplicaFor(user,role,state);
+      if(platform==="windows" && role==="Admin" && c.blocksV1)
+        return require("./replica-sync").encode(snapshot,c.blocksV1);
+      return snapshot;
+    }
     const r = state,
       terminal = u.role.split(" ")[0];
     if(r.dailyConfig){

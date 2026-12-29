@@ -290,19 +290,23 @@ defmodule Transport do
     serve(listener)
   end
 
-  defp headers(socket, size, count) when count < 40 do
+  defp headers(socket, size, count, gzip) when count < 40 do
     case :gen_tcp.recv(socket, 0, 15000) do
       {:ok, :http_eoh} ->
-        size
+        {size, gzip}
 
       {:ok, {:http_header, _, :"Content-Length", _, n}} ->
-        headers(socket, String.to_integer(n), count + 1)
+        headers(socket, String.to_integer(n), count + 1, gzip)
 
       {:ok, {:http_header, _, :Origin, _, _}} ->
         raise "Browser clients disabled"
 
-      {:ok, {:http_header, _, _, _, _}} ->
-        headers(socket, size, count + 1)
+      {:ok, {:http_header, _, key, _, value}} ->
+        accepts = String.downcase(to_string(key)) == "accept-encoding" and
+          Enum.any?(String.split(String.downcase(to_string(value)), ","), fn coding ->
+            String.trim(coding) == "gzip"
+          end)
+        headers(socket, size, count + 1, gzip or accepts)
 
       _ ->
         raise "Bad headers"
@@ -845,16 +849,24 @@ defmodule Transport do
   defp status_text(_), do: "Error"
 
   defp rpc(socket) do
-    n = headers(socket, 0, 0)
+    {n, gzip} = headers(socket, 0, 0, false)
     true = n in 1..15_000_000
     :ok = :inet.setopts(socket, packet: :raw)
     {:ok, body} = :gen_tcp.recv(socket, n, 60000)
     req = JSON.decode!(body)
     true = is_map(req) and is_binary(req["op"]) and is_map(req["command"] || %{})
-    out = GenServer.call(Gebeta, req, 150_000) |> JSON.encode!()
+    json = GenServer.call(Gebeta, req, 150_000) |> JSON.encode!()
+    # Compress outside the serialized ledger process, only for compatible clients.
+    {encoding, out} =
+      if gzip and byte_size(json) >= 2048 and req["op"] in ~w(login replica state inventory command switchRole) do
+        {"Content-Encoding: gzip\r\n", :zlib.gzip(json)}
+      else
+        {"", json}
+      end
 
     :gen_tcp.send(socket, [
-      "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ",
+      "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nVary: Accept-Encoding\r\n",
+      encoding, "Content-Length: ",
       Integer.to_string(byte_size(out)),
       "\r\n\r\n",
       out

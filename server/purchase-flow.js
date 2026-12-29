@@ -1,4 +1,4 @@
-const { key, banks } = require("./purchase-reader");
+const { key, banks, inclusiveLineAmounts } = require("./purchase-reader");
 const paymentQr = require("../desktop/ui/payment-qr");
 const catalog = require("./product-rules");
 const units = require("./units");
@@ -133,7 +133,10 @@ function summary(d) {
     note: text(d.note, 700),
     receiptDate: text(d.receiptDate, 60),
     printedTotal: text(d.printedTotal, 30),
+    receiptVersion: d.receiptVersion === 1 ? 1 : undefined,
     allocations: (d.allocations || []).slice(0, 100).map((r) => ({
+      scanIndex: Number.isInteger(r.scanIndex) ? r.scanIndex : undefined,
+      accepted: r.accepted === true,
       item: +r.item || null,
       pack: +r.pack || 0,
       qty: text(r.qty, 24),
@@ -152,7 +155,8 @@ function matches(s, r, d) {
   if (
     !r ||
     r.error ||
-    r.needsReview ||
+    (r.needsReview && !(d.receiptVersion && r.confirmable &&
+      r.lines.every((l,i) => !l.needsConfirmation || d.allocations[i]?.accepted))) ||
     !r.supplierId ||
     r.supplierId !== +d.supplierId ||
     key(r.ref) !== key(d.ref) ||
@@ -171,6 +175,7 @@ function matches(s, r, d) {
       b = lines(s, r.lines);
     return a.every(
       (x, i) =>
+        (d.receiptVersion ? d.allocations[i].scanIndex === i : true) &&
         x.id === b[i].id &&
         x.q === b[i].q &&
         x.amount === b[i].amount &&
@@ -184,6 +189,42 @@ function matches(s, r, d) {
   } catch {
     return false;
   }
+}
+// Only server-owned scan data may supply a purchase amount. Keep the
+// exact line value and quantity as a rate, including fractional pack costs.
+function receiptPricing(s, scan, draft, reviewing) {
+  const printed = scan?.lines || [];
+  check(!scan.currency || scan.currency === "ETB", "Only ETB receipts are supported");
+  const amounts = inclusiveLineAmounts(scan);
+  const positional = !draft.receiptVersion || !draft.allocations.some(a => a.scanIndex != null);
+  const seen = new Set();
+  let mismatch = false;
+  for (const [i, row] of draft.allocations.entries()) {
+    const index = row.scanIndex ?? (positional && i < printed.length ? i : undefined);
+    if (index != null) row.scanIndex = index;
+    if (index == null) continue;
+    const source = printed[index];
+    check(source && !seen.has(index), "Check receipt line references");
+    seen.add(index);
+    if (!reviewing && draft.receiptVersion && source.needsConfirmation && row.item)
+      check(row.accepted, "Confirm the highlighted receipt line");
+    const cents = source.receiptCents ?? amounts[index];
+    if (!row.item || !Number.isSafeInteger(cents) || cents <= 0) continue;
+    const material = catalog.source(s, row.item);
+    if (!units.buyingRate(material).priceCents) {
+      mismatch = true;
+      continue;
+    }
+    const [saved] = lines(s, [row]);
+    const factor = material.packs?.find(p => p.id === row.pack)?.factor || 1000;
+    const quantity = source.qty > 0 ? source.qty : row.qty;
+    const basis = Math.round(Number(quantity) * 1000) * factor / 1000;
+    check(Number.isSafeInteger(basis) && basis > 0, "Check invoice quantity");
+    const amount = units.amountAtPrice(saved.q, cents, basis);
+    row.receiptRate = { cents, basis, amount, saved: saved.amount };
+    if (amount !== saved.amount) mismatch = true;
+  }
+  return mismatch;
 }
 function adjust(ctx, b, c) {
   const { s, d, movement, find, stockAccount, journal } = ctx;
@@ -263,7 +304,7 @@ function prepare(ctx) {
     !f || (f.kind === "Invoice" && f.status !== "Reading"),
     "Finish reading the invoice first",
   );
-  const r = f?.result;
+  const r = review?.analysis || f?.result;
   const more = (c.files || []).map((x) => files.read(x, user, admin));
   check(
     more.length <= 18 &&
@@ -376,7 +417,7 @@ function prepare(ctx) {
   const invoice = draft.invoice === "Invoice";
   check(invoice || draft.invoice === "Non-invoice", "Choose document type");
   check(invoice || !id, "Invoice image belongs to invoice purchases");
-  if (invoice && !admin) check(f, "An invoice photo is required");
+  if (invoice && (!admin || (draft.receiptVersion && !review))) check(f, "An invoice photo is required");
   const invoiceKey = invoice ? identity(s, draft, f) : null;
   if (invoiceKey) assertUnique(s, invoiceKey, review);
   if (review?.kind === "Purchase" && review.draft.invoice === "Invoice")
@@ -394,12 +435,17 @@ function prepare(ctx) {
       draft.allocations.every((a) => a.item && Number(a.qty) > 0),
       "Complete all request lines",
     );
-  const pending =
-    !review &&
-    (kind === "Request" || (!admin && (!invoice || !matches(s, r, draft))));
+  const finance = ctx.role === "Finance & Accounting";
+  const directManual = draft.receiptVersion && finance && !invoice;
+  const priceDifference = invoice && r?.lines && receiptPricing(s, r, draft, review);
+  if (draft.receiptVersion && !review && kind === "Purchase" && invoice && r?.lines?.length) {
+    check(draft.allocations.some(row => row.scanIndex != null), "Keep a receipt line or scan again");
+  }
+  const pending = !review && (kind === "Request" || priceDifference ||
+    (!admin && !directManual && (!invoice || !matches(s, r, draft))));
   let amount;
   try {
-    amount = lines(s, draft.allocations).reduce((n, l) => n + l.amount, 0);
+    amount = lines(s, draft.allocations).reduce((n, l, i) => n + (draft.allocations[i].receiptRate?.amount ?? l.amount), 0);
   } catch (e) {
     if (!pending || kind === "Request") throw e;
   }
@@ -422,6 +468,7 @@ function prepare(ctx) {
       invoiceKey,
       analysis: r,
       documents: docs,
+      priceDifference: !!priceDifference,
       requestRole: ctx.role,
     });
     return { detail: kind + " submitted #" + rec.id };

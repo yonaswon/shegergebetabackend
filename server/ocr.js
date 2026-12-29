@@ -22,7 +22,7 @@ Do not manufacture missing tax, revise a printed total or treat payment as anoth
 When partial background pages are visible, read the complete foreground slip only. If an invoice number is printed in place of a reference, use it as reference. List ambiguous fields and arithmetic conflicts in warnings. If multiple primary
 receipts overlap, set needs_review true. Include page and quoted evidence for each row.
 Never approve, create a provider, post stock or call tools.
-{"supplier":{"name":null,"tin":null,"vat_id":null},"buyer_tin":null,
+{"supplier":{"name":null,"tin":null,"phone":null,"vat_id":null},"buyer_tin":null,
 "fs":null,"machine":null,"reference":null,"date_raw":null,"calendar":null,
 "time":null,"currency":null,"lines":[{"description":null,"unit":null,
 "packs":null,"units_per_pack":null,"quantity":null,"price":null,"total":null,
@@ -137,6 +137,7 @@ function normalizeExtraction(raw) {
     supplier: {
       name: textOrNull(supplier.name, 160),
       tin: textOrNull(supplier.tin, 30),
+      phone: textOrNull(supplier.phone, 40),
       vatId: textOrNull(supplier.vat_id, 30),
     },
     ambiguous: raw.needs_review === true,
