@@ -190,6 +190,7 @@ function matches(s, r, d) {
     return false;
   }
 }
+const PRICE_TOLERANCE_CENTS = 1000;
 // Only server-owned scan data may supply a purchase amount. Keep the
 // exact line value and quantity as a rate, including fractional pack costs.
 function receiptPricing(s, scan, draft, reviewing) {
@@ -211,7 +212,8 @@ function receiptPricing(s, scan, draft, reviewing) {
     const cents = source.receiptCents ?? amounts[index];
     if (!row.item || !Number.isSafeInteger(cents) || cents <= 0) continue;
     const material = catalog.source(s, row.item);
-    if (!units.buyingRate(material).priceCents) {
+    const rate = units.buyingRate(material);
+    if (!rate.priceCents) {
       mismatch = true;
       continue;
     }
@@ -221,8 +223,23 @@ function receiptPricing(s, scan, draft, reviewing) {
     const basis = Math.round(Number(quantity) * 1000) * factor / 1000;
     check(Number.isSafeInteger(basis) && basis > 0, "Check invoice quantity");
     const amount = units.amountAtPrice(saved.q, cents, basis);
-    row.receiptRate = { cents, basis, amount, saved: saved.amount };
-    if (amount !== saved.amount) mismatch = true;
+    const savedUnitCents = (rate.priceCents * factor) / rate.factor;
+    const printedUnitCents = Number(quantity) > 0 ? cents / Number(quantity) : null;
+    const priceDifference =
+      !Number.isFinite(printedUnitCents) ||
+      !Number.isFinite(savedUnitCents) ||
+      Math.abs(printedUnitCents - savedUnitCents) > PRICE_TOLERANCE_CENTS + 1e-9;
+    row.receiptRate = {
+      cents,
+      basis,
+      amount,
+      saved: saved.amount,
+      priceDifference,
+      toleranceCents: PRICE_TOLERANCE_CENTS,
+      savedUnitCents,
+      printedUnitCents,
+    };
+    if (priceDifference) mismatch = true;
   }
   return mismatch;
 }

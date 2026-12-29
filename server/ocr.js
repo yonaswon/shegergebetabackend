@@ -8,7 +8,8 @@ machine ID, voucher/reference, VAT registration and TIN. Preserve raw date and t
 Read the seller's 10-digit TIN from the supplier header and the buyer's TIN separately.
 Keep leading zeros. Never use a VAT registration number, certificate, phone number or buyer TIN as the seller TIN.
 Do not guess EC versus Gregorian or resolve ambiguous day/month.
-Join wrapped item descriptions. Recognize quantity x price above the item,
+Join wrapped item descriptions while keeping the printed brand, flavour and spelling as written;
+do not replace product names with catalog names. Recognize quantity x price above the item,
 aligned columns, handwritten rows and asterisks used as amount markers.
 Record pack count only if printed. Keep 24x33cl separate from number of crates.
 Only printed product lines belong in lines. Never put VAT, TAX, TXBL, subtotal,
