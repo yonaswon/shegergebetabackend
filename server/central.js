@@ -150,8 +150,7 @@ function cashierAssets(r, role, user){
   delete r.miniMaterials;
   delete r.damageRecoveries;
   if(role==="Main cashier" && accessOf(r,role).actions.includes("refund")){
-    const {items,employees}=require("./fixed-assets").project(r,false,user);
-    r.damagePicker={items,employees};
+    r.damagePicker=require("./fixed-assets").damagePicker(r,user);
   }
 }
 function replicaFor(user, role) {

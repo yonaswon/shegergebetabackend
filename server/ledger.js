@@ -5438,8 +5438,7 @@ function create(file, draft = null) {
       stations: s.stations || stations.builtins(),
     };
     if(u.role==="Main cashier" && hasAction("refund")){
-      const {items,employees}=s.damagePicker || fixedAssets.project(s,false,user);
-      out.damagePicker={items,employees};
+      out.damagePicker=s.damagePicker || fixedAssets.damagePicker(s,user);
     }
     if(admin || (u.role==="Supervisor" && hasAction("fixedAsset")))
       out.fixedAssets=fixedAssets.project(s,admin,user);

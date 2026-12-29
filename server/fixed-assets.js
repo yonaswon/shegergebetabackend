@@ -39,6 +39,20 @@ function project(s,admin,user) {
     events:admin?[...f.events].reverse():f.events.filter(e=>e.actor===user).reverse().map(
       ({id,item,qty,person,employee,amount,state,date,kind,reason,rejection})=>({id,item,qty,person,employee,amount,state,date,kind,reason,rejection}))};
 }
+// The Main Cashier damage list must show every registered fixed asset, including
+// pieces kept in Store, with the combined available quantity and latest cost.
+function damagePicker(s,user) {
+  const f=s.fixedAssets||{items:[],events:[]};
+  const items=f.items.map(item=>{
+    const rows=active(s,item.id);
+    const counts=Object.fromEntries(locations.map(loc=>[loc,rows.reduce((x,a)=>({
+      count:x.count+a.pieces[loc], held:x.held+a.held[loc]
+    }),{count:0,held:0})]));
+    const available=locations.reduce((n,loc)=>n+counts[loc].count-counts[loc].held,0);
+    return {id:item.id,name:item.name,category:item.category,sub:item.sub,counts,available,price:price(s,item.id)};
+  });
+  return {items,employees:s.people.filter(p=>p.active).map(({id,name})=>({id,name}))};
+}
 function apply({s,c,admin,add,check,find,journal,money,u,d,purchase}) {
   const f=s.fixedAssets??={items:[],events:[]};
   const time=new Date().toISOString();
@@ -47,6 +61,7 @@ function apply({s,c,admin,add,check,find,journal,money,u,d,purchase}) {
     check(/^\d+$/.test(String(v)) && +v>=min && +v<=max,"Enter whole pieces or months from "+min+" to "+max);
     return +v;
   };
+  const anyLocation=c.op==="damage" && c.anyLocation===true;
   const loc=c.location||(c.op==="open"?"Store":"In Use");
   const event=fields=>add(f.events,{time,...fields});
   function penalty(e,amount,reason) {
@@ -60,8 +75,9 @@ function apply({s,c,admin,add,check,find,journal,money,u,d,purchase}) {
     let total=0,dep=0;
     for(const part of e.parts) {
       const a=find(s.purchases,part.id);
+      const location=part.location||e.location;
       const n=a.pieces.Store+a.pieces["In Use"];
-      check(a.state!=="Reversed" && a.held[e.location]>=part.qty && a.pieces[e.location]>=part.qty,"Review the asset count");
+      check(a.state!=="Reversed" && a.held[location]>=part.qty && a.pieces[location]>=part.qty,"Review the asset count");
       const share=v=>Number(BigInt(v)*BigInt(part.qty)/BigInt(n));
       const cost=a.pieceCost*part.qty;
       const accumulated=share(a.accumulated||0);
@@ -71,8 +87,8 @@ function apply({s,c,admin,add,check,find,journal,money,u,d,purchase}) {
       a.retiredSalvage=(a.retiredSalvage||0)+residual;
       a.retiredDepreciation=(a.retiredDepreciation||0)+accumulated;
       a.accumulated=(a.accumulated||0)-accumulated;
-      a.pieces[e.location]-=part.qty;
-      a.held[e.location]-=part.qty;
+      a.pieces[location]-=part.qty;
+      a.held[location]-=part.qty;
       Object.assign(part,{cost,accumulated});
       total+=cost;dep+=accumulated;
     }
@@ -91,7 +107,7 @@ function apply({s,c,admin,add,check,find,journal,money,u,d,purchase}) {
       const item=find(f.items,row.fixedId), qty=number(row.qty), unit=price(s,item.id);
       check(!seen.has(item.id) && unit>0 && unit===row.unit,"Check duplicate item or updated asset price");
       seen.add(item.id);
-      apply({s,c:{op:"damage",route:"confirm",fixedId:item.id,qty,location:"In Use"},
+      apply({s,c:{op:"damage",route:"confirm",fixedId:item.id,qty,location:"In Use",anyLocation:true},
         admin:true,add,check,find,journal,money,u,d});
       const loss=f.events.at(-1);
       Object.assign(loss,{route:c.route,unit,recovery:unit*qty});
@@ -138,13 +154,13 @@ function apply({s,c,admin,add,check,find,journal,money,u,d,purchase}) {
     else {
       check(c.decision==="Rejected","Choose a decision");
       e.rejection=text(c.reason,"a rejection reason");
-      for(const part of e.parts)find(s.purchases,part.id).held[e.location]-=part.qty;
+      for(const part of e.parts)find(s.purchases,part.id).held[part.location||e.location]-=part.qty;
       e.state="Rejected";
     }
     Object.assign(e,{reviewer:u.user,reviewedAt:time});
     return "Damage #"+e.id+" "+e.state;
   }
-  check(locations.includes(loc),"Choose Store or In Use");
+  check(anyLocation || locations.includes(loc),"Choose Store or In Use");
   if(["open","link","buy"].includes(c.op)) {
     check(admin,"Admin required");
     const a=purchase|| (c.op==="link"?find(s.purchases,c.purchase):null);
@@ -189,20 +205,22 @@ function apply({s,c,admin,add,check,find,journal,money,u,d,purchase}) {
   const item=find(f.items,c.fixedId),qty=number(c.qty),parts=[];
   const target=loc==="Store"?"In Use":"Store";
   let left=qty,estimate=0;
-  for(const a of active(s,item.id)){
+  const places=anyLocation?["In Use","Store"]:[loc];
+  for(const where of places) for(const a of active(s,item.id)){
     if(c.batch && a.id!==Number(c.batch))continue;
-    const take=Math.min(left,a.pieces[loc]-a.held[loc]);
+    const take=Math.min(left,a.pieces[where]-a.held[where]);
     if(!take)continue;
-    parts.push({id:a.id,qty:take});
-    if(c.op==="move"){a.pieces[loc]-=take;a.pieces[target]+=take}
+    parts.push({id:a.id,qty:take,...(anyLocation?{location:where}:{})});
+    if(c.op==="move"){a.pieces[where]-=take;a.pieces[target]+=take}
     else {
       estimate+=Math.round(remaining(a)*take/(a.pieces.Store+a.pieces["In Use"]));
-      a.held[loc]+=take;
+      a.held[where]+=take;
     }
     left-=take;if(!left)break;
   }
   check(!left,"Insufficient available pieces");
-  const base={item:item.name,fixedId:item.id,location:loc,qty,parts};
+  const used=anyLocation?[...new Set(parts.map(p=>p.location))]:[loc];
+  const base={item:item.name,fixedId:item.id,location:used.join(" + "),qty,parts};
   if(c.op==="move"){
     event({...base,kind:"Transfer",target,state:"Recorded"});
     return "Moved "+qty+" to "+target;
@@ -218,4 +236,4 @@ function apply({s,c,admin,add,check,find,journal,money,u,d,purchase}) {
   else check(!admin && c.route==="request","Choose a damage decision");
   return "Damage #"+e.id+" · "+item.name;
 }
-module.exports={apply,project,bookCost,salvage,remaining};
+module.exports={apply,project,damagePicker,bookCost,salvage,remaining};
