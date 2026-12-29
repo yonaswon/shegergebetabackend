@@ -709,9 +709,9 @@ function accessOf(s, role) {
   if (!legacy) return { views: [], actions: [], permissions: [], traits: {}, platforms: [] };
   const keys = s.rolePermissions?.[role] || [];
   return {
-    views: legacy.views,
-    actions: legacy.actions,
-    permissions: keys,
+    views: role==="Stock"?legacy.views.filter(x=>x!=="request"):legacy.views,
+    actions: role==="Stock"?legacy.actions.filter(x=>x!=="request"):legacy.actions,
+    permissions: role==="Stock"?keys.filter(x=>!["inventory.request.view","inventory.request.create"].includes(x)):keys,
     traits: permissions.traitsFor(keys, role),
     platforms: s.roleMeta?.[role]?.platforms || ["windows", "android"],
   };
@@ -3672,6 +3672,8 @@ function create(file, draft = null) {
           need("purchases");
           const b = find(s.purchases, c.id);
           check(b.state !== "Reversed", "Reversed purchases cannot take documents");
+          if(["Bank slip pending","Bank slip in review"].includes(b.slipStatus))
+            check((b.documents||[]).length<19,"Reserve the final document slot for the bank slip");
           const kind = String(c.kind || "Other");
           if(c.fileId){
             const f=files.read(c.fileId,user,admin);
@@ -5584,6 +5586,10 @@ function create(file, draft = null) {
         const {buyingPrice,buyingPriceExact,buyingPriceFactor,buyingUnit,...basic}=visible;
         return canSeeCost?visible:basic;
       });
+      if(u.role==="Stock"){
+        out.materials=[];
+        out.storeDispatch=inventory.rights(u,s).Store!=="read" && hasAction("transfer");
+      }
       const restrictedStock = !!out.stationBoard?.restricted || butcherInventory;
       const stationStock = butcherInventory
         ? stock.filter((item) => item.store === "Butcher")
@@ -5609,7 +5615,7 @@ function create(file, draft = null) {
         // never see their own live quantities.
         const ownStore = restrictedStock ? (stationWorkspaceId || "Butcher") : null;
         out.stockAvailability = (s.stock || [])
-          .filter((i) => !(ownStore && i.store === ownStore))
+          .filter((i) => (u.role!=="Stock" || i.store==="Store") && !(ownStore && i.store === ownStore))
           .map((i) => ({
             stockId: i.id,
             materialId: i.materialId,
@@ -5684,7 +5690,7 @@ function create(file, draft = null) {
       const canSeeValue = admin || inv.access.cost || hasPerm("inventory.materials.cost.view");
       const visibleStore = (loc) => admin || hasAction("approveRequest") || inv.stores.includes(loc) || (stationWorkspaceId && loc === stationWorkspaceId) || (butcherInventory && loc === "Butcher");
       out.stockTransfers = (s.stockTransfers || [])
-        .filter(t => visibleStore(t.to) || visibleStore(t.from) || (t.actor === user && visibleStore(t.from)))
+        .filter(t => u.role==="Stock" ? t.from==="Store" || t.to==="Store" : visibleStore(t.to) || visibleStore(t.from) || (t.actor === user && visibleStore(t.from)))
         .map(t => ({
           ...t,
           lines: (t.lines || []).map(({ value, ...line }) => canSeeValue ? { ...line, value } : line),

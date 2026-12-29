@@ -160,8 +160,14 @@ function stockStatus(q, minimum) {
   return minimum != null && q <= minimum ? "Low" : "Available";
 }
 function query(s, u, day, params = {}) {
-  const access = rights(u, s),
-    stores = locationsOf(s).filter((l) => ["read", "write"].includes(access[l]));
+  const access = rights(u, s);
+  // Main Store is the Stock workspace. Dispatch is authorized separately by
+  // stock-ops, so a missing location grant never enables counts or waste.
+  if(u.role==="Stock"){
+    for(const loc of locationsOf(s))if(loc!=="Store")access[loc]="none";
+    if(access.Store!=="write")access.Store="read";
+  }
+  const stores = locationsOf(s).filter((l) => ["read", "write"].includes(access[l]));
   const complete = stores.length === locationsOf(s).length;
   const totals = new Map();
   for (const line of s.stock) {
@@ -178,6 +184,7 @@ function query(s, u, day, params = {}) {
     if (status || total !== null || Object.keys(visible).length)
       stockLimits[m.materialId] = { total, stores: visible, status };
   }
+  const categories=new Map((s.materials||[]).map(m=>[m.materialId,m.materialCategory]));
   const stock = s.stock
     .filter((i) => stores.includes(i.store))
     .map(({ cost, batches, ...i }) => {
@@ -186,6 +193,7 @@ function query(s, u, day, params = {}) {
       if (limits && minimum !== null) limits.stores[i.store] = minimum;
       return {
         ...i,
+        materialCategory:categories.has(i.materialId)?categories.get(i.materialId):i.materialCategory,
         minimum,
         status: stockStatus(i.q, minimum),
         ...(access.cost ? { cost, ...fifo.project(s, { ...i, cost }, true) } : {}),

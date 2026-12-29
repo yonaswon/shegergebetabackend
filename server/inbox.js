@@ -104,7 +104,7 @@ function project(s, u, access, today) {
     if(!admin&&q.actor!==user)continue;
     const pending=q.state==="Pending";
     const supplier=s.suppliers.find(x=>x.id===+q.draft?.supplierId)?.name||q.draft?.supplier||q.analysis?.supplier?.name;
-    put("purchaseReview",q,q.kind==="Attachment"?"Review invoice · purchase #"+q.purchaseId:q.kind==="Request"?"Purchase request #"+q.id:"Review purchase #"+q.id,"Stock",admin&&pending?"purchaseReview":null,
+    put("purchaseReview",q,q.kind==="Bank slip"?"Verify bank slip · purchase #"+q.purchaseId:q.kind==="Attachment"?"Review invoice · purchase #"+q.purchaseId:q.kind==="Request"?"Purchase request #"+q.id:"Review purchase #"+q.id,"Stock",admin&&pending?"purchaseReview":null,
       {amount:q.draft?.requested??q.amount,mine:!admin&&q.actor===user,done:!pending,details:[supplier,q.conflict?"Duplicate · "+q.conflict:q.reason].filter(Boolean).join(" · "),reviewer:q.reviewedBy});
   }
   for(const x of s.sales.filter(x=>x.special&&x.state!=="Cancelled"&&(admin||x.actor===user&&(role===x.terminal+" cashier"||customRole||can("reviewSpecial"))))){

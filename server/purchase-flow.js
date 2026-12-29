@@ -286,6 +286,19 @@ function adjust(ctx, b, c) {
   }
   check(changed, "Choose Keep quantity if there is no adjustment");
 }
+function checkSlip(s, file, invoiceHash) {
+  check(file.kind==="Transfer slip" && file.status!=="Reading","Finish reading the bank slip");
+  check(file.hash!==invoiceHash,"Upload the bank transfer slip separately");
+  const used=x=>x.documents?.some(d=>d.kind==="Transfer slip" && d.hash===file.hash);
+  check(!s.purchases.some(b=>b.state!=="Reversed" && used(b)) &&
+    !s.purchaseReviews.some(q=>q.state==="Pending" && used(q)),"Transfer slip already submitted");
+}
+function slipIssues(slip, amount) {
+  const issues=[];
+  if(!slip?.amount || slip.error || slip.warnings?.length)issues.push("Verify bank transfer slip");
+  if(slip?.amount && slip.amount!==amount)issues.push("Transfer amount differs");
+  return issues;
+}
 function prepare(ctx) {
   const { s, admin, user, c, find, add, files, writable, money } = ctx;
   const queue = (s.purchaseReviews ||= []);
@@ -293,6 +306,8 @@ function prepare(ctx) {
   if (review) {
     check(admin && review.state === "Pending", "Pending admin review required");
     if (c.decision === "reject") {
+      if (review.kind === "Bank slip")
+        find(s.purchases, review.purchaseId).slipStatus="Bank slip pending";
       if (review.kind === "Attachment")
         find(s.purchases, review.purchaseId).invoiceStatus =
           "Invoice unattached";
@@ -305,6 +320,34 @@ function prepare(ctx) {
       return { detail: "Rejected " + review.kind + " #" + review.id };
     }
     check(c.decision === "approve", "Choose a review decision");
+  }
+  if (c.op==="slip" || review?.kind==="Bank slip") {
+    const b=find(s.purchases,review?.purchaseId || c.purchaseId);
+    check(b.state!=="Reversed" && b.invoiceAttachedAt &&
+      b.slipStatus===(review?"Bank slip in review":"Bank slip pending"),"No pending bank slip");
+    if(!admin)for(const row of b.allocations)writable(row.store);
+    const amount=b.net+(b.vat||0);
+    let evidence=review?.documents[0], checks=review?.checks;
+    if(!review){
+      check(c.slipId,"Upload bank slip");
+      const file=files.read(c.slipId,user,admin);
+      check(file.owner===user,"Upload bank slip");
+      checkSlip(s,file,b.documents.find(x=>x.kind==="Invoice")?.hash);
+      evidence=doc(file,user);
+      const issues=slipIssues(file.result,amount);
+      checks={actual:file.result?.amount,purchase:amount,issues};
+      if(issues.length){
+        add(queue,{kind:"Bank slip",state:"Pending",purchaseId:b.id,amount,checks,
+          documents:[evidence],requestRole:ctx.role,draft:{supplier:b.supplier,supplierId:b.supplierId}});
+        b.slipStatus="Bank slip in review";
+        return {detail:"Bank slip submitted for review #"+b.id};
+      }
+    }
+    attach(b,evidence);
+    b.slipStatus="Bank slip attached";
+    b.documentChecks={...b.documentChecks,slipPending:false,slip:checks};
+    if(review)Object.assign(review,{state:"Approved",reviewedBy:user,reviewedAt:now()});
+    return {detail:"Attached bank slip #"+b.id};
   }
   const kind =
     review?.kind ||
@@ -331,11 +374,10 @@ function prepare(ctx) {
     };
     if(c.invoice==="Invoice"){
       check(f && f.owner===user,"Upload the receipt");
-      proof.slip=loadProof(c.slipId,"Transfer slip");
-      check(proof.slip.hash!==f.hash,"Upload the bank transfer slip separately");
-      const used=x=>x.documents?.some(d=>d.kind==="Transfer slip" && d.hash===proof.slip.hash);
-      check(!s.purchases.some(b=>b.state!=="Reversed" && used(b)) &&
-        !queue.some(q=>q.state==="Pending" && used(q)),"Transfer slip already submitted");
+      if(c.slipId){
+        proof.slip=loadProof(c.slipId,"Transfer slip");
+        checkSlip(s,proof.slip,f.hash);
+      }
     }else{
       proof.front=loadProof(c.frontId,"Seller ID front");
       proof.back=loadProof(c.backId,"Seller ID back");
@@ -352,7 +394,7 @@ function prepare(ctx) {
   );
   const docs = [...(review?.documents || []), ...more.map((x) => doc(x, user))];
   for(const file of Object.values(proof))docs.push(doc(file,user));
-  check(docs.length+(f?1:0)<=20,"Maximum 20 documents");
+  check(docs.length+(f?1:0)+((review?.checks?.slipPending || (c.evidenceVersion===1 && f && !proof.slip && !review && kind==="Purchase"))?1:0)<=20,"Maximum 20 documents");
   const finish = (b, reason = "") => {
     if (review)
       Object.assign(review, {
@@ -495,13 +537,12 @@ function prepare(ctx) {
   if(kind==="Purchase" && !review && c.evidenceVersion===1){
     const issues=[];
     if(r?.error)issues.push("Document could not be read");
-    if(proof.slip){
-      const slip=proof.slip.result;
+    if(invoice){
+      const slip=proof.slip?.result;
       const actual=slip?.amount;
-      if(!actual || slip.error || slip.warnings?.length)issues.push("Verify bank transfer slip");
-      if(actual && actual!==amount)issues.push("Transfer amount differs");
+      if(proof.slip)issues.push(...slipIssues(slip,amount));
       if(r?.gross && r.gross!==amount)issues.push("Invoice total differs from purchase");
-      checks={actual,purchase:amount,printed:r?.gross,issues};
+      checks={actual,purchase:amount,printed:r?.gross,issues,slipPending:!proof.slip};
     }else{
       for(const file of [proof.front,proof.back])
         if(!file.result?.verified)issues.push("Verify "+file.kind);
@@ -599,6 +640,8 @@ function prepare(ctx) {
         b.invoiceReading = r;
       }
       if(checks)b.documentChecks=checks;
+      if(checks?.slipPending)b.slipStatus="Bank slip pending";
+      else if(docs.some(x=>x.kind==="Transfer slip"))b.slipStatus="Bank slip attached";
       b.purchaseDetails = draft;
       if (review) {
         b.reviewId = review.id;
