@@ -103,8 +103,10 @@ async function refresh(store, state, date, opts = {}) {
       const rows = await fetchRows(state.payproof, id, date, cfg);
       store.recordFeed(date, terminal, id, rows);
       changed.push(true);
-    } catch {
+    } catch (error) {
       store.recordFeed(date, terminal, id, null);
+      // Fail this batch once. The next five-second poll starts normally.
+      if (error.code === "PAYPROOF_OFFLINE") throw error;
       changed.push(false);
     } finally {
       running.delete(key);

@@ -5,8 +5,15 @@ defmodule Gebeta do
   @cashier ["Main cashier", "Butcher cashier"]
   def start_link(key), do: GenServer.start_link(__MODULE__, key, name: __MODULE__)
 
+  # A separate adapter uses the same transactional SQLite store and sessions.
+  # Start it on demand so first setup still has a single database initializer.
+  def init({:payproof, key}), do: {:ok, %{adapter: nil, key: key, subscribers: %{}}}
   def init(key) do
-    port =
+    Process.send_after(self(), :poll_changes, 750)
+    {:ok, %{adapter: open_adapter(), key: key, attempts: %{}, subscribers: %{}, change_seq: 0}}
+  end
+
+  defp open_adapter do
       Port.open({:spawn_executable, System.find_executable("node")}, [
         :binary,
         {:packet, 4},
@@ -15,8 +22,21 @@ defmodule Gebeta do
         args: ["server/central.js"]
       ])
 
-    Process.send_after(self(), :poll_changes, 750)
-    {:ok, %{adapter: port, key: key, attempts: %{}, subscribers: %{}, change_seq: 0}}
+  end
+
+  def rpc(req) do
+    c = req["command"] || %{}
+    verification = req["op"] == "command" and
+      (c["action"] == "fetchProof" or
+       (c["action"] == "collect" and c["grouped"] == true and match?([_ | _], c["transfers"])) or
+       (c["provider"] not in [nil, false, ""] and
+        (c["action"] in ~w(matchSpecial employeeSale collect) or
+         (c["action"] == "operations" and c["op"] == "correct"))))
+    if req["op"] == "payproof" or verification do
+      GenServer.call(Gebeta.PayProof, {:provider, req, System.monotonic_time(:millisecond)}, 150_000)
+    else
+      GenServer.call(Gebeta, req, 150_000)
+    end
   end
 
   defp query(port, args) do
@@ -126,6 +146,14 @@ defmodule Gebeta do
       end
     end
     {:reply, out, s}
+  end
+
+  def handle_call({:provider, req, queued}, from, s) do
+    if System.monotonic_time(:millisecond) - queued >= 4000 do
+      {:reply, %{error: "PayProof busy. Retry shortly."}, s}
+    else
+      handle_call(req, from, %{s | adapter: s.adapter || open_adapter()})
+    end
   end
 
   def handle_call(req, _, s) do
@@ -855,7 +883,7 @@ defmodule Transport do
     {:ok, body} = :gen_tcp.recv(socket, n, 60000)
     req = JSON.decode!(body)
     true = is_map(req) and is_binary(req["op"]) and is_map(req["command"] || %{})
-    json = GenServer.call(Gebeta, req, 150_000) |> JSON.encode!()
+    json = Gebeta.rpc(req) |> JSON.encode!()
     # Compress outside the serialized ledger process, only for compatible clients.
     {encoding, out} =
       if gzip and byte_size(json) >= 2048 and req["op"] in ~w(login replica state inventory command switchRole) do
@@ -880,7 +908,9 @@ keypath = System.get_env("SG_KEY", "data/bridge.key")
 unless File.exists?(keypath),
   do: File.write!(keypath, Base.url_encode64(:crypto.strong_rand_bytes(32)))
 
-{:ok, _} = Gebeta.start_link(File.read!(keypath))
+key = File.read!(keypath)
+{:ok, _} = Gebeta.start_link(key)
+{:ok, _} = GenServer.start_link(Gebeta, {:payproof, key}, name: Gebeta.PayProof)
 port = System.get_env("SG_PORT", "4488") |> String.to_integer()
 
 {:ok, listener} =

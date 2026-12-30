@@ -201,14 +201,15 @@ async function request(config, path) {
     response = await fetch("https://api.payproof.et/api/merchant/v1/" + path, {
       headers: { Authorization: "Bearer " + token },
       redirect: "error",
-      signal: AbortSignal.timeout(7000),
+      signal: AbortSignal.timeout(3500),
     });
+    if (response.ok) return await response.json();
   } catch {
-    throw Error("PayProof unreachable. Retry when online.");
+    throw Object.assign(Error("PayProof unreachable. Retry when online."), {code:"PAYPROOF_OFFLINE"});
   }
-  if (!response.ok)
-    throw Error("PayProof request failed (" + response.status + ")");
-  return response.json();
+  const error = Error("PayProof request failed (" + response.status + ")");
+  if (response.status >= 500 || response.status === 429) error.code = "PAYPROOF_OFFLINE";
+  throw error;
 }
 async function lookup(config, id) {
   if (!/^\d{1,18}$/.test(String(id))) throw Error("Select a verification");
