@@ -45,7 +45,9 @@ async function fetchRows(config, id, date, cutoff, get = request) {
       // The list contract can omit employee_id when employee_id filters the request.
       if (r.employee != null && String(r.employee) !== String(id))
         throw Error("Unexpected PayProof employee");
-      if (r.state !== "Verified") continue;
+      // PayProof status VERIFIED is authoritative. Receiver/account metadata is
+      // only a matching hint and must never discard an approved transfer.
+      if (!r.verified) continue;
       const time = Date.parse(
         r.transactionDate.replace(
           /^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d(?:\.\d+)?)$/,
@@ -71,6 +73,8 @@ async function fetchRows(config, id, date, cutoff, get = request) {
         bank: r.bank,
         ref: r.ref,
         amount: Math.round(+r.amount * 100),
+        receiverReview: r.state !== "Verified",
+        ...(r.state !== "Verified" ? { review: r.receiverMissing ? "Receiver account missing" : "Receiver account mismatch" } : {}),
       });
     }
     page = response.has_more ? response.next_page : null;
@@ -78,29 +82,52 @@ async function fetchRows(config, id, date, cutoff, get = request) {
   return rows;
 }
 const running = new Map();
-async function refresh(store, state, date) {
+async function refresh(store, state, date, opts = {}) {
   const cfg = state.dailyConfig;
-  if (!cfg || !state.payproof) return;
+  if (!cfg || !state.payproof) return false;
+  const force = opts.force === true;
+  const changed = [];
   for (const terminal of ["Main", "Butcher"]) {
     const id = cfg[terminal];
     if (!id) continue;
     const key = date + terminal + id;
-    if (running.has(key)) continue;
+    if (running.has(key)) { changed.push(false); continue; }
     const prev = state.transferFeed?.[date]?.[terminal];
     if (
+      !force &&
       prev?.id === id &&
       Date.now() - prev.checked < (prev.failed ? 15000 : 4000)
-    )
-      continue;
+    ) { changed.push(false); continue; }
     running.set(key, true);
     try {
       const rows = await fetchRows(state.payproof, id, date, cfg);
       store.recordFeed(date, terminal, id, rows);
+      changed.push(true);
     } catch {
       store.recordFeed(date, terminal, id, null);
+      changed.push(false);
     } finally {
       running.delete(key);
     }
   }
+  return changed.some(Boolean);
 }
-module.exports = { employees, fetchRows, refresh };
+async function refreshDays(store, state, dates, opts = {}) {
+  let any = false;
+  for (const date of [...new Set(dates)].filter(Boolean).sort()) {
+    if (await refresh(store, state, date, opts)) any = true;
+  }
+  return any;
+}
+function daysSince(state, today) {
+  const since = state.dailyConfig?.since;
+  if (!since || !today) return [];
+  const out = [];
+  let t = Date.parse(since + "T00:00:00Z"), end = Date.parse(today + "T00:00:00Z");
+  while (t <= end && out.length < 400) {
+    out.push(new Date(t).toISOString().slice(0, 10));
+    t += 86400000;
+  }
+  return out;
+}
+module.exports = { employees, fetchRows, refresh, refreshDays, daysSince };

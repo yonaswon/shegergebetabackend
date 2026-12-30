@@ -14,6 +14,7 @@ aligned columns, handwritten rows and asterisks used as amount markers.
 Record pack count only if printed. Keep 24x33cl separate from number of crates.
 Only printed product lines belong in lines. Never put VAT, TAX, TXBL, subtotal,
 total, payment, cash or change lines in lines; record tax and total values in their own fields.
+For meat, beef, siga, full bere, ሙሉ በሬ, ስጋ or ox, preserve the printed weight and kg unit. Never convert an animal count to kg. Leave missing weight unknown.
 Copy a printed unit word (bottle, crate, box, keg, kg, L, piece) into unit.
 Copy a printed pack size into units_per_pack (for example 24 in "Crate 24x33cl",
 30 in "30L", or 0.5 in "1/2 kg"). Set quantity to the count printed beside the unit.

@@ -4,6 +4,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const EC = require("../desktop/ui/ethiopian-calendar.js");
+const workSchedule = require("./work-schedule");
 
 const EAT_OFFSET_MS = 3 * 3600000;
 const DAY_MS = 86400000;
@@ -685,6 +686,9 @@ function groupMemberActive(group, person, date) {
 }
 
 function resolveShift(s, person, date) {
+  // A personal work calendar/time schedule overrides the shared shift templates.
+  const personal = workSchedule.attendanceShift(s, person, date);
+  if (personal) return { shift: personal, source: "Employee schedule" };
   const direct = s.attendanceAssignments
     .filter(
       (a) =>

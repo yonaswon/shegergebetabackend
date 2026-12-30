@@ -18,7 +18,7 @@ let enrichmentIdleWaiters = [];
 const ENRICHMENT_QUEUE_LIMIT = 5000;
 const ENRICHMENT_DELAY_MS = Number(process.env.SG_SMS_ENRICH_DELAY_MS || 250);
 const PARSED_SCHEMA_VERSION = 2;
-const READ_ROLES = new Set(["Admin", "Finance & Accounting", "F&B"]);
+const READ_ROLES = new Set(["Admin", "Finance & Accounting"]);
 
 function resolveDbPath() {
   if (process.env.SG_SMS_DB) return process.env.SG_SMS_DB;
@@ -557,15 +557,18 @@ function ingest(token, payload) {
 }
 function permissionAllowed({ role, permissionKeys }, key) {
   if (role === "Admin") return true;
+  if(role==="F&B")return false;
   if (Array.isArray(permissionKeys)) return permissionKeys.includes(key);
   // Compatibility for direct module callers/tests that only pass a role name.
+  if (key === "bank_sms.settings.view" || key === "bank_sms.source.manage")
+    return role === "SMS";
   if (READ_ROLES.has(role)) {
     return ![
-      "bank_sms.settings.view", "bank_sms.source.manage", "bank_sms.sources.view",
+      "bank_sms.sources.view",
       "bank_sms.sources.revoke_any",
     ].includes(key);
   }
-  return role === "Admin" || (key === "bank_sms.settings.view" || key === "bank_sms.source.manage");
+  return false;
 }
 
 function requireSmsPermission(ctx, ...keys) {

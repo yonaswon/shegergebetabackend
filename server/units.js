@@ -360,6 +360,20 @@ function applyPackTree(s, material, treeId) {
   return material;
 }
 
+// Persist labels because hierarchy row IDs are renumbered when a level is removed.
+function stockUnits(item, command={}) {
+  const names=[item.unit,...(item.packs||[]).map(p=>p.label)];
+  const display=command.displayUnit ?? item.displayUnit;
+  if(command.displayUnit && !names.includes(display)) throw Error("Choose a display unit from this hierarchy");
+  item.displayUnit=names.includes(display)?display:item.unit;
+  const entries=command.entryUnits===undefined?item.entryUnits:command.entryUnits;
+  if(command.entryUnits!=null && (!Array.isArray(entries)||!entries.length||entries.some(x=>!names.includes(x))))
+    throw Error("Select at least one valid entry unit");
+  const allowed=names.filter(n=>entries?.includes(n));
+  // Never silently expand a restricted list after deleting a hierarchy level.
+  item.entryUnits=entries?.length ? (allowed.length ? allowed : [item.unit]) : null;
+}
+
 function reapplyTree(s, tree, remove = false) {
   for (const item of [...(s.stock||[]),...(s.materials||[]),...(s.miniMaterials||[]).filter(m=>!m.deleted)]) {
     if (+item.packTree !== tree.id) continue;
@@ -367,6 +381,7 @@ function reapplyTree(s, tree, remove = false) {
     const crateLabel = oldPacks.find((p) => p.id === +item.defaultPack)?.label;
     if (remove) Object.assign(item,{packTree:null,packs:[],defaultPack:null});
     else applyPackTree(s, item, tree.id);
+    if(item.displayUnit || item.entryUnits) stockUnits(item);
     if (item.buyingUnit && item.buyingUnit!==item.unit &&
         !item.packs.some(p=>p.label===item.buyingUnit && p.factor===item.buyingPriceFactor))
       setBuyingPrice(s,item,item.buyingPrice||0,item.unit);
@@ -487,6 +502,7 @@ module.exports = {
   assertCatalog,
   parseAliases,
   treeById,
+  stockUnits,
   packsFromTree,
   describeTree,
   assertTree,

@@ -1,5 +1,6 @@
 const fifo = require("./fifo");
 const stations = require("./stations");
+const categoryVisibility = require("./category-visibility");
 const locations = ["Store", "Bar", "Kitchen", "Butcher"];
 function locationsOf(s) {
   return stations.locations(s);
@@ -16,6 +17,7 @@ function rights(user, state = null) {
   // The Butcher casher only ever works in Butcher inventory, even if the
   // account also carries other roles or extra location grants.
   const finish = (r) => {
+    if(user.role==="F&B")for(const loc of locs)if(r[loc]==="write")r[loc]="read";
     if (user.role === "Butcher cashier") {
       for (const loc of locs) if (loc !== "Butcher") r[loc] = "none";
     }
@@ -185,8 +187,10 @@ function query(s, u, day, params = {}) {
       stockLimits[m.materialId] = { total, stores: visible, status };
   }
   const categories=new Map((s.materials||[]).map(m=>[m.materialId,m.materialCategory]));
+  const visibilityTarget = categoryVisibility.targetForRole(s, u.role);
   const stock = s.stock
     .filter((i) => stores.includes(i.store))
+    .filter((i) => categoryVisibility.materialAllowedById(s, visibilityTarget, i.materialId))
     .map(({ cost, batches, ...i }) => {
       const limits = stockLimits[i.materialId];
       const minimum = limits?.stores[i.store] ?? i.minimum ?? null;
@@ -260,8 +264,15 @@ function query(s, u, day, params = {}) {
     actors = new Set(),
     types = new Set(),
     events = [];
+  const moveLine = (m) =>
+    (s.stock || []).find((x) => x.id === m.stockId) ||
+    (s.stock || []).find((x) => x.store === m.store && x.name === m.item && x.unit === m.unit);
   for (const m of s.moves) {
     if (!stores.includes(m.store)) continue;
+    if (visibilityTarget) {
+      const line = moveLine(m);
+      if (!line || !categoryVisibility.materialAllowedById(s, visibilityTarget, line.materialId)) continue;
+    }
     if (m.date === day) {
       const total = today[m.qty > 0 ? "in" : "out"];
       total[m.unit] = (total[m.unit] || 0) + Math.abs(m.qty);

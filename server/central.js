@@ -63,6 +63,7 @@ function replicaSpecialMaterials(r) {
       })),
       packs: (m.packs || []).map((p) => ({ ...p })),
       defaultPack: m.defaultPack ?? null,
+      displayUnit: m.displayUnit, entryUnits: m.entryUnits,
       packTree: m.packTree ?? null,
       allowDecimal: m.allowDecimal !== false,
       aliases: [...(m.aliases || [])],
@@ -89,6 +90,7 @@ function replicaStock(r, grants) {
           cost: 0,
           allowDecimal: i.allowDecimal !== false,
           packs: i.packs || [],
+          displayUnit: i.displayUnit, entryUnits: i.entryUnits,
           aliases: i.aliases || [],
           ...(i.special ? { special: true, specialItems: i.specialItems || [] } : {}),
         };
@@ -213,6 +215,7 @@ function replicaFor(user, role) {
   );
   r.products = r.products.filter(x => x.terminal === terminal || x.terminal==="Both");
   r.specialMaterials = replicaSpecialMaterials(r);
+    delete r.processing;
   delete r.vipHistory; delete r.previousRecipes; delete r.materials; delete r.codeHistory; delete r.catalogWarnings;
   r.replicaSchema = REPLICA_SCHEMA;
   r.units = r.units || [];
@@ -320,6 +323,10 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   role=op==="switchRole"||op==="login"?c.role||roleOptions[0]:role||roleOptions[0];
   if(!roleOptions.includes(role))throw Error("Role access revoked");
   u={...u,role,roles:[role]};
+  // Android already renders its own Admin replica. Sign in before fetching
+  // workspace data so returning devices can open their durable local copy.
+  if(platform==="android" && op==="login" && c.workspaceStart===1)
+    return {workspaceStart:1,user,role,roleOptions,version:state.version,day:require('./business').dateAt(Date.now(),state.dailyConfig?.cutoff)};
   // Only clients that can render their own ledger request this handshake.
   // Authentication, platform checks and session issuance are unchanged.
   if(platform==="windows" && op==="login" && c.localLogin===1 && role!=="Supervisor"){
@@ -371,16 +378,23 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
     }
     if(!state.dailyConfig||!(role==="Admin"||role==="F&B"||role.endsWith("cashier")||accessKeys().includes("sales.daily.report")))throw Error("Permission denied");
     const feed=require("./transfer-feed");
-    if ((role==="F&B" || role==="Admin") && c.businessDay && c.businessDay < today &&
-        /^\d{4}-\d{2}-\d{2}$/.test(c.businessDay) && c.businessDay >= state.dailyConfig.since &&
-        state.sales.some(x=>require("./business").saleDate(state.dailyConfig,x)===c.businessDay))
-      feed.refresh(store,state,c.businessDay).catch(()=>{});
-    const missed=Object.keys(state.transferFeed||{}).find(d=>d<today&&Object.values(state.transferFeed[d]).some(x=>x.failed&&Date.now()-x.checked>60000));
-    if(missed)feed.refresh(store,state,missed).catch(()=>{});
-    const yesterday=require("./business").dateAt(Date.now()-86400000,state.dailyConfig.cutoff);
-    if(yesterday>=state.dailyConfig.since&&(!state.transferFeed?.[yesterday]||Object.values(state.transferFeed[yesterday]).some(x=>x.checked<require("./business").start(today,state.dailyConfig.cutoff))))feed.refresh(store,state,yesterday).catch(()=>{});
-    feed.refresh(store,state,today).catch(()=>{});
-    return {daily:store.view(user,role).dailySales,day:today,version:state.version};
+    const business=require("./business");
+    const requested=/^\d{4}-\d{2}-\d{2}$/.test(c.businessDay||"") ? c.businessDay : today;
+    const yesterday=business.dateAt(Date.now()-86400000,state.dailyConfig.cutoff);
+    if(c.daily==="backfill"){
+      if(role!=="Admin")throw Error("Administrator required");
+      const dates=feed.daysSince(state,today);
+      await feed.refreshDays(store,state,dates,{force:true});
+      const latest=store.view(user,role);
+      return {daily:latest.dailySales,day:today,version:latest.version,backfilled:dates.length};
+    }
+    // Refresh today, yesterday and the selected day on every daily request.
+    // PayProof verification can arrive late, so cached rows are never final.
+    const dates=[today,yesterday,requested].filter(d=>d>=state.dailyConfig.since);
+    const failed=Object.keys(state.transferFeed||{}).filter(d=>Object.values(state.transferFeed[d]).some(x=>x.failed));
+    await feed.refreshDays(store,state,[...dates,...failed.slice(-2)],{force:true});
+    const latest=store.view(user,role);
+    return {daily:latest.dailySales,day:today,version:latest.version};
   }
   if(["command","push"].includes(op)&&(c.action==="proof"||c.action==="settle"&&state.proofs?.some(p=>p.id===+c.proof&&p.state==="Simulated")))throw Error("Use a verified transfer");
   if(op==="ptEvidence"){
@@ -454,6 +468,10 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       store.run(user, c, false, null, role, extracted);
     } else store.run(user,c,false,null,role);
   }
+  // Only acknowledge after normal authorization, validation and commit.
+  // A replica refresh reconciles the queue after all outstanding saves.
+  if (platform==="android" && role==="Admin" && op==="command" && c.androidAck===1)
+    return {saved:true,key:c.key};
   if (op === "push") {
     if (!u.role.endsWith("cashier")) {
       if (
@@ -598,6 +616,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
     );
     r.products = r.products.filter(x => x.terminal === terminal || x.terminal==="Both");
     r.specialMaterials = replicaSpecialMaterials(r);
+    delete r.processing;
     delete r.vipHistory; delete r.previousRecipes; delete r.materials; delete r.codeHistory; delete r.catalogWarnings;
     r.replicaSchema = REPLICA_SCHEMA;
     r.units = r.units || [];

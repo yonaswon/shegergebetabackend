@@ -65,6 +65,23 @@ function project(s, u, access, today) {
     });
   }
 
+  if (admin) {
+    for (const r of o.reports || []) {
+      if (r.food !== "extra") continue;
+      const pending = r.status === "Pending";
+      put("foodWaste", r, "Butcher wastage · " + r.name + " · " + (-r.diff / 1000) + " " + r.unit,
+        "Inventory approvals", pending ? "resolveWaste" : null,
+        { done: !pending, reviewer: r.reviewer, details: [r.reason, r.decision].filter(Boolean).join(" · ") });
+    }
+    for (const b of s.processing?.batches || []) {
+      if (!b.submitted || (!b.extras.length && Math.abs(b.reported-b.process.expected)<=b.process.tolerance)) continue;
+      const pending = b.state === "Pending";
+      put("foodYield", b, b.process.name + " #" + b.id + " · " + ((b.actual ?? b.reported) / 1000) + " " + b.process.unit,
+        "Inventory approvals", pending ? "finalize" : null,
+        { done: !pending, requestedAt:b.submitted, actor:b.submittedBy, reviewer:b.finishedBy,
+          details: b.process.outputName + " · " + b.process.destination });
+    }
+  }
   if(admin)for(const e of s.fixedAssets?.events||[]){
     if(e.kind!=="Damage" || e.penalty)continue;
     const pending=e.state==="Pending";
@@ -106,6 +123,40 @@ function project(s, u, access, today) {
     const supplier=s.suppliers.find(x=>x.id===+q.draft?.supplierId)?.name||q.draft?.supplier||q.analysis?.supplier?.name;
     put("purchaseReview",q,q.kind==="Bank slip"?"Verify bank slip · purchase #"+q.purchaseId:q.kind==="Attachment"?"Review invoice · purchase #"+q.purchaseId:q.kind==="Request"?"Purchase request #"+q.id:"Review purchase #"+q.id,"Stock",admin&&pending?"purchaseReview":null,
       {amount:q.draft?.requested??q.amount,mine:!admin&&q.actor===user,done:!pending,details:[supplier,q.conflict?"Duplicate · "+q.conflict:q.reason].filter(Boolean).join(" · "),reviewer:q.reviewedBy});
+  }
+  if (role === "F&B" || role === "Admin") {
+    const ptRecords = [
+      ...(s.pt?.costs || []).map((x) => ({ ...x, recordKind: "cost" })),
+      ...(s.pt?.purchases || []).map((x) => ({ ...x, recordKind: "purchase" })),
+    ];
+    for (const r of ptRecords) {
+      const stage = r.status === "Pending F&B" ? "F&B" : r.status === "Pending Admin" ? "Admin" : null;
+      const mineStage = (stage === "F&B" && role === "F&B") || (stage === "Admin" && role === "Admin");
+      if (!stage) {
+        if (role === "F&B" && !(r.approvals || []).some((a) => a.stage === "F&B")) continue;
+        if (role === "Admin" && !(r.approvals || []).length && r.status !== "Approved") continue;
+      }
+      const label = r.recordKind === "purchase"
+        ? "PT purchase · " + (r.materialName || "") + " · " + (r.vendor || "")
+        : "PT cost · " + (r.categoryName || "") + " · " + (r.payee || "");
+      const last = r.recordKind === "purchase" && r.materialId
+        ? require("./pt").purchaseHistory(s, r.materialId).lastBought
+        : null;
+      const details = [
+        r.recordKind === "purchase" ? r.qty + " " + r.unit + " · " + ((r.unitPrice || 0) / 100).toFixed(2) + " each" : r.reason,
+        r.reference ? "Ref " + r.reference : "",
+        last ? "Last bought " + last.date + " from " + last.vendor + " · " + (last.amount / 100).toFixed(2) : "",
+        r.rejectReason ? "Rejected: " + r.rejectReason : "",
+      ].filter(Boolean).join(" · ");
+      put("ptApproval", { ...r, id: r.recordKind + ":" + r.id, date: r.date }, r.no + " · " + label, "PT cost approvals",
+        mineStage ? "ptApprove" : null, {
+          ptId: r.id, recordKind: r.recordKind, amount: r.amount, mine: r.actor === user,
+          done: !mineStage, state: r.status, details,
+          requestedAt: r.createdAt || r.requestedAt || r.date,
+          reviewer: r.approvedBy || r.fbApprovedBy || r.reviewedBy,
+          note: r.rejectReason || "",
+        });
+    }
   }
   for(const x of s.sales.filter(x=>x.special&&x.state!=="Cancelled"&&(admin||x.actor===user&&(role===x.terminal+" cashier"||customRole||can("reviewSpecial"))))){
     const r=x.special
@@ -195,11 +246,12 @@ function project(s, u, access, today) {
   }
 
   for (const r of s.requests || []) {
+    if(role==="F&B") continue;
     const lines = Array.isArray(r.lines) && r.lines.length ? r.lines : null;
     const item = (s.stock || []).find((x) => x.id === r.item);
     const legacyAllowed =
       can("transfer") &&
-      grants[r.store] === "write" &&
+      (grants[r.store] === "write" || role==="F&B"&&grants[r.store]==="read") &&
       (s.stock || []).some(
         (i) =>
           i.name === r.name &&
@@ -372,6 +424,7 @@ function project(s, u, access, today) {
   }
 
   for (const r of o.reports || []) {
+    if(r.food)continue;
     if (grants[r.store] === "none") continue;
     if (
       !(

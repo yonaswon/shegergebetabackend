@@ -103,6 +103,10 @@ function account(s, p, date) {
     (x) => x.mealInfo && x.covered > (x.restored || 0),
   )?.planSnapshot;
   if (plan && usedPlan && usedPlan.id === plan.id) plan = usedPlan;
+  let unavailability = { unavailable: false, reason: "" };
+  try {
+    unavailability = require("./work-schedule").unavailable(s, p.id, date);
+  } catch {}
   return {
     id: p.id,
     name: p.name,
@@ -110,6 +114,8 @@ function account(s, p, date) {
     code: p.code,
     department: p.department,
     plan,
+    available: !unavailability.unavailable,
+    availability: unavailability.reason || "Available",
     used,
     paid: rows.reduce(
       (n, x) =>
@@ -264,6 +270,8 @@ function checkout({
   id,
 }) {
   const p = find(s.people, c.employee);
+  const unavailability = require("./work-schedule").unavailable(s, p.id, d);
+  check(!unavailability.unavailable, unavailability.reason === "Leave" ? "Employee is on approved leave today" : "Employee is off duty today");
   // A terminal stores only its own vouchers. Its provisioned account also
   // includes allowance already consumed at other counters on this day.
   const cached = s.mealReplica?.accounts?.find((x) => x.id === p.id);

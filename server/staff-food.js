@@ -3,6 +3,7 @@ const units = require("./units");
 const inventory = require("./inventory");
 const fifo = require("./fifo");
 const attendance = require("./attendance");
+const workSchedule = require("./work-schedule");
 
 const MEALS = ["breakfast", "lunch", "dinner"];
 const MEAL_LABEL = { breakfast: "Breakfast", lunch: "Lunch", dinner: "Dinner" };
@@ -116,7 +117,8 @@ function parseRecipe(s, recipe, canUse) {
   const entered = [];
   const rows = recipe.map(([id, qty, unit, location]) => {
     const mat = productsV2.source(s, id);
-    const store = location || "StaffKitchen";
+    const store = "StaffKitchen";
+    if (location && location !== "StaffKitchen") throw Error("Staff food ingredients must come from Staff Kitchen");
     if (!inventory.locationsOf(s).includes(store)) throw Error("Choose a valid inventory for each ingredient");
     if (!canUse(store) || (mat.store && !canUse(mat.store))) throw Error("Permission denied for recipe inventory");
     const dest = productsV2.at(s, mat, store);
@@ -273,7 +275,8 @@ function eligibility(s, person, date, meal, at = Date.now()) {
   if (!person || person.active === false) return { ok: false, status: "Inactive" };
   const limit = ensureLimit(s, person.id);
   if (!limit.enabled) return { ok: false, status: "Disabled" };
-  if (onLeave(s, person.id, date)) return { ok: false, status: "Leave" };
+  const unavailable = workSchedule.unavailable(s, person.id, date);
+  if (unavailable.unavailable) return { ok: false, status: unavailable.reason === "Leave" ? "Leave" : "Off" };
   if (!liveOnAttendance(s, person.id, date)) return { ok: false, status: "Not in" };
   if (!meal) return { ok: false, status: "Closed" };
   if (currentMeal(s, at) !== meal) return { ok: false, status: "Closed" };
@@ -285,8 +288,8 @@ function eligibility(s, person, date, meal, at = Date.now()) {
   return { ok: true, status: "Ready" };
 }
 
-function slipLine(name, meal) {
-  return String(name || "").trim() + "  " + MEAL_LABEL[meal];
+function slipLine(name, meal, productName = "", time = "", date = "") {
+  return [String(name || "").trim(), String(productName || "").trim(), MEAL_LABEL[meal] || "", time, date].filter(Boolean).join(" | ");
 }
 
 function serve(ctx) {
@@ -312,6 +315,7 @@ function serve(ctx) {
     const scaled = Math.round(q);
     check(scaled > 0, "Check recipe quantity");
     const row = find(s.stock, item);
+    check(row.store === "StaffKitchen", "Staff food ingredients must come from Staff Kitchen (" + row.name + " is in " + row.store + ")");
     check(row.q >= scaled, "Insufficient " + row.name + " at " + row.store);
     movement(item, -scaled, "Staff food · " + person.name, c.key);
     const taken = fifo.consume(s, row, scaled);
@@ -329,20 +333,24 @@ function serve(ctx) {
       ...Object.entries(byStore).map(([acct, value]) => [+acct, -value]),
     ]);
   }
+  const timeLabel = localStamp(at).slice(11, 16);
   const rec = {
     id: (s.staffFoodServes.at(-1)?.id || 0) + 1,
     date,
     time: new Date(at).toISOString(),
+    timeLabel,
     actor: user,
     person: person.id,
     name: person.name,
+    employeeName: person.name,
     meal,
+    mealLabel: MEAL_LABEL[meal],
     product: product.id,
     productName: product.name,
     recipe: product.recipe,
     used,
     cost,
-    line: slipLine(person.name, meal),
+    line: slipLine(person.name, meal, product.name, timeLabel, date),
   };
   s.staffFoodServes.push(rec);
   return { detail: rec.line, serve: rec, reprint: false };
@@ -361,11 +369,19 @@ function postRows(s, at = Date.now()) {
     date,
     meal,
     mealLabel: meal ? MEAL_LABEL[meal] : "Closed",
-    product: product ? { id: product.id, name: product.name } : null,
+    product: product ? { id: product.id, name: product.name, recipe: product.recipe, recipeInputs: product.recipeInputs || [] } : null,
     times: s.staffFoodTimes,
     employees: (s.people || []).map((p) => {
       const gate = eligibility(s, p, date, meal, at);
-      return { id: p.id, name: p.name, code: p.code || "", status: gate.status, ready: gate.ok, taken: gate.status === "Taken" };
+      const served = meal ? servesOn(s, p.id, date).find((x) => x.meal === meal) : null;
+      return {
+        id: p.id, name: p.name, code: p.code || "", status: gate.status, ready: gate.ok,
+        taken: gate.status === "Taken", slip: served?.line || "",
+        productName: served?.productName || product?.name || "",
+        mealLabel: MEAL_LABEL[meal] || "",
+        timeLabel: served?.timeLabel || localStamp(at).slice(11, 16),
+        date,
+      };
     }),
   };
 }

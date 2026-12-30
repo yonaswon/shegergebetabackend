@@ -124,7 +124,12 @@ function request(ctx) {
         stores.length > 0 && stores.every((store) => store === "Butcher"),
         "Only Butcher-only preparation can be refunded directly. Ask the station to submit a refund request.",
       );
-    const condition = row.condition === "Damaged" ? "Damaged" : "Sealed";
+    const rawCondition =
+      row.condition === undefined || row.condition === null || row.condition === ""
+        ? "Sealed"
+        : row.condition;
+    check(rawCondition === "Sealed", "Only sealed returns are accepted");
+    const condition = "Sealed";
     const gross = Math.round((sl.amount * nMilli) / lineMilli);
     let restored = 0;
     let staffCost = 0;

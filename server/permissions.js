@@ -31,8 +31,9 @@ const LEGACY_VIEW_KEYS = [
 
 const LEGACY_ACTION_KEYS = [
   "dayOps", "shiftOps", "dispatchCash", "receiveCash", "dailyAudit", "approveStock",
-  "submitCount", "barWaste", "handover", "ptDeposit", "ptCost", "ptReverse",
-  "ptCategory", "reviewSpecial", "sale", "correctMeal", "assignMeals", "mealPlan",
+  "submitCount", "barWaste", "handover", "ptDeposit", "ptCost", "ptPurchase", "ptMaterial",
+  "ptApprove", "ptApproveAll", "ptReverse", "ptCategory", "employeeCategory", "employeeWork",
+  "reviewSpecial", "sale", "correctMeal", "assignMeals", "mealPlan",
   "discount", "paymentPolicy", "registerTable", "rotateTableKey", "menuSettings",
   "correctPayment", "settle", "cancelSale", "return", "refund", "resetCode", "ticket",
   "fund", "replace", "tip", "countCash", "cashMove", "fetchProof", "purchase",
@@ -40,7 +41,7 @@ const LEGACY_ACTION_KEYS = [
   "approveOrder", "receiveOrder", "cancelOrder", "depreciate", "supplierReturn",
   "customer", "supplier", "stock", "materialUpdate", "pack", "unitCatalog",
   "materialPrice", "deliveryApp", "deliverySettle", "waste", "count", "transfer",
-  "request", "approveRequest", "product", "category", "mergeCategory", "receiptSettings", "person",
+  "request", "approveRequest", "confirmTransfer", "product", "category", "mergeCategory", "receiptSettings", "person",
   "station", "wastageApprove",
   "staffFoodProduct", "staffFoodProgram", "staffFoodLimit", "staffFoodServe", "staffFoodReprint",
   "employeeDoc", "punch", "attendanceShift", "attendanceGroup", "attendanceAssign",
@@ -254,6 +255,7 @@ add("inventory.materials.value.view", "View inventory values", "inventory", { ki
 add("inventory.request.create", "Create stock request", "inventory", { actions: ["request"] });
 add("inventory.request.approve", "Approve stock requests", "inventory", { actions: ["approveRequest"], description: "Approve, adjust or reject station stock requests and move stock from the source store." });
 add("inventory.transfer.create", "Transfer stock", "inventory", { actions: ["transfer"] });
+add("inventory.transfer.confirm", "Confirm and receive transferred stock", "inventory", { actions: ["confirmTransfer"] });
 add("inventory.count.adjust", "Adjust stock count", "inventory", { actions: ["count"] });
 add("inventory.waste.record", "Record waste", "inventory", { actions: ["waste"] });
 add("inventory.pack.manage", "Manage pack hierarchy", "inventory", { actions: ["pack"] });
@@ -314,8 +316,11 @@ add("accounts.create", "Add accounting account", "accounting", { actions: ["acco
 add("reports.export", "Export financial reports", "accounting", { kind: "view" });
 add("pt_costs.deposit", "Deposit PT funds", "accounting", { actions: ["ptDeposit"], adminOnly: true });
 add("pt_costs.cost.record", "Record PT cost", "accounting", { actions: ["ptCost"] });
+add("pt_costs.purchase.record", "Record PT material purchase", "accounting", { actions: ["ptPurchase"] });
+add("pt_costs.materials.manage", "Manage PT materials and services", "accounting", { actions: ["ptMaterial"] });
+add("pt_costs.approve", "Approve or reject PT costs", "accounting", { actions: ["ptApprove", "ptApproveAll"] });
 add("pt_costs.cost.reverse", "Reverse PT cost", "accounting", { actions: ["ptReverse"] });
-add("pt_costs.categories.manage", "Manage PT categories", "accounting", { actions: ["ptCategory"], adminOnly: true });
+add("pt_costs.categories.manage", "Manage PT categories", "accounting", { actions: ["ptCategory"] });
 add("bank_accounts.manage", "Add or edit bank account", "accounting", { actions: ["bankAccount"] });
 add("bank_statement_lines.create", "Add bank statement line", "accounting", { actions: ["bankLine"] });
 add("bank_statement_lines.delete", "Delete unmatched bank line", "accounting", { actions: ["deleteBankLine"] });
@@ -328,6 +333,8 @@ add("periods.reopen", "Reopen accounting period", "accounting", { actions: ["reo
 
 // ---- People / HR ----
 add("employees.detail.view", "Open employee profile", "people", { kind: "view", screen: "employees", requires: ["employees.view"] });
+add("employees.categories.manage", "Manage employee categories", "people", { actions: ["employeeCategory"] });
+add("employees.work.manage", "Manage employee work calendar, off days and working times", "people", { actions: ["employeeWork"] });
 add("employees.compensation.view", "View employee pay and compensation", "people", { kind: "view", data: true });
 add("employees.create", "Create employee", "people", { actions: ["person"] });
 add("employees.edit.basic", "Edit employee basic details", "people", { actions: ["person"] });
@@ -415,33 +422,58 @@ for (const def of list) {
   }
 }
 
+const SMS_SOURCE_KEYS = new Set(["bank_sms.settings.view", "bank_sms.source.manage"]);
+const STOCK_ROLE_KEYS = new Set([
+  "inventory.view",
+  "inventory.transfer.create",
+  "inventory.transfer.confirm",
+  "inventory.request.approve",
+]);
+function restrictRoleKeys(role, keys) {
+  const list = Array.isArray(keys) ? keys : [];
+  if (role === "Admin") return list;
+  if(role==="F&B"){
+    const allowed=list.filter(k=>{
+      if(k==="pt_costs.approve") return true;
+      const def=byKey.get(k);
+      if(!def || ["accounting","customers"].includes(def.category))return false;
+      if(/^(bank_sms|tickets|customers|inventory\.request|assets|orders)\./.test(k) || k.startsWith("allowances.")&&k!=="allowances.view")return false;
+      if(["inventory","suppliers"].includes(def.category))return def.kind==="view" && !k.endsWith(".write");
+      return !def.legacy.actions.some(a=>["supplier","supplierReturn","assignMeals","materialUpdate","materialPrice","stock","waste","count","pack","unitCatalog","approveRequest","request","asset","payBill","cancelPurchase"].includes(a));
+    });
+    return [...new Set([...allowed,"inventory.view","inventory.units.view","purchases.view","purchases.create","purchases.receipt_scan","suppliers.view","allowances.view"])];
+  }
+  if (role === "Stock") return list.filter((k) => STOCK_ROLE_KEYS.has(k));
+  if (role === "SMS") return list.filter((k) => SMS_SOURCE_KEYS.has(k));
+  return list.filter((k) => !SMS_SOURCE_KEYS.has(k));
+}
+
 const BUILTIN_EXTRA_PERMISSIONS = {
   Supervisor: ["assets.supervise"],
   Admin: ["*"],
   Bar: [
-    "inventory.transfer.create",
+    "inventory.transfer.confirm",
     "sales.return.receive",
   ],
   Chef: [
     "inventory.request.view",
     "inventory.request.create",
     "inventory.transfer.create",
+    "inventory.transfer.confirm",
     "sales.return.receive",
   ],
   "Butcher cashier": [
     "sales.return.receive",
     "inventory.request.view",
     "inventory.request.create",
+    "inventory.transfer.confirm",
   ],
   Stock: [
     "inventory.request.approve",
+    "inventory.transfer.confirm",
   ],
-  "F&B": [
-    "inventory.request.approve",
-    "bank_sms.settings.view", "bank_sms.source.manage", "bank_sms.messages.view",
-    "bank_sms.messages.summary.view", "bank_sms.messages.filter", "bank_sms.messages.search",
-    "bank_sms.messages.detail", "bank_sms.messages.body.view", "bank_sms.messages.enrich",
-  ],
+  "F&B": ["purchases.create","purchases.receipt_scan","allowances.view","pt_costs.approve"],
+  HR: ["employees.categories.manage", "employees.work.manage"],
   "Staff Kitchen": [
     "staff_food.view",
     "inventory.view",
@@ -450,27 +482,22 @@ const BUILTIN_EXTRA_PERMISSIONS = {
     "inventory.location.staffkitchen.read",
     "inventory.location.staffkitchen.write",
     "inventory.transfer.create",
+    "inventory.transfer.confirm",
     "inventory.count.adjust",
     "inventory.waste.record",
   ],
   "Staff Food": ["staff_food.view", "staff_food.post"],
   "Finance & Accounting": [
-    "bank_sms.settings.view", "bank_sms.source.manage", "bank_sms.messages.view",
-    "bank_sms.messages.summary.view", "bank_sms.messages.filter", "bank_sms.messages.search",
-    "bank_sms.messages.detail", "bank_sms.messages.body.view", "bank_sms.messages.enrich",
+    "pt_costs.cost.record", "pt_costs.purchase.record", "pt_costs.materials.manage", "pt_costs.categories.manage",
+    "employees.categories.manage", "employees.work.manage",
+    "bank_sms.messages.view", "bank_sms.messages.summary.view", "bank_sms.messages.filter",
+    "bank_sms.messages.search", "bank_sms.messages.detail", "bank_sms.messages.body.view",
+    "bank_sms.messages.enrich", "bank_sms.messages.export",
   ],
+  SMS: ["bank_sms.settings.view", "bank_sms.source.manage"],
 };
 for (const role of Object.keys(VIEWS)) {
-  // no-op: placeholder for symmetry; built-in roles get source management on mobile
-}
-// Every built-in role can use the mobile SMS source card, matching current behaviour.
-const SMS_SOURCE_DEFAULTS = ["bank_sms.settings.view", "bank_sms.source.manage"];
-for (const role of [
-  "Finance & Accounting", "Main cashier", "Butcher cashier", "Bar", "Chef", "F&B",
-  "Stock", "HR", "Waiter", "Staff Kitchen", "Staff Food",
-]) {
-  const current = BUILTIN_EXTRA_PERMISSIONS[role] || [];
-  BUILTIN_EXTRA_PERMISSIONS[role] = [...new Set([...current, ...SMS_SOURCE_DEFAULTS])];
+  // no-op: placeholder for symmetry
 }
 
 const BUILTIN_ROLE_TRAITS = {
@@ -485,6 +512,7 @@ const BUILTIN_ROLE_TRAITS = {
   "Staff Food": { mobile: true, windows: true },
   "F&B": { auditor: true, mobile: true, windows: true },
   Stock: { mobile: true, windows: true },
+  SMS: { mobile: true },
   HR: { hr: true, mobile: true, windows: true },
   Waiter: { mobile: true, windows: true },
 };
@@ -493,6 +521,7 @@ const BUILTIN_PLATFORMS = {
   "Main cashier": ["windows"],
   "Butcher cashier": ["windows"],
   Bar: ["android"],
+  SMS: ["android"],
 };
 
 function get(key) {
@@ -609,6 +638,7 @@ module.exports = {
   expandDependencies,
   permissionsFromLegacy,
   deriveLegacyPermissions,
+  restrictRoleKeys,
   traitsFor,
   platformsForPermissions,
   validateRegistry,

@@ -143,6 +143,7 @@ function rolePermissions(st) {
       "inventory.request.view",
       "inventory.request.create",
       "inventory.transfer.create",
+      "inventory.transfer.confirm",
       "inventory.location." + key + ".read",
       "inventory.location." + key + ".write",
     );

@@ -735,8 +735,9 @@ function project(s, u, out, report, receipts, balance) {
   const audit = admin || u.role === "Finance & Accounting" || (out.actions || []).includes("dailyAudit");
   if (!audit && !report && !waiter && !cashier && !allowanceAccess)
     return { enabled: true };
-  const day = out.day;
-  const result = { enabled: true, main, cashier, report, cutoff: cfg.cutoff };
+  const day = business.dateAt(Date.now(), cfg.cutoff);
+  const previousDay = new Date(Date.parse(day + "T00:00:00Z") - 86400000).toISOString().slice(0, 10);
+  const result = { enabled: true, main, cashier, report, cutoff: cfg.cutoff, businessDay: day, previousDay };
   if (audit) result.custody = require("./cashier-audit").project(s, u, day);
   if (allowanceAccess)
     Object.assign(result, {
@@ -917,6 +918,7 @@ function project(s, u, out, report, receipts, balance) {
         ...(date===day && funds?{issued:funds.issued,onHand:funds.working}:{})};
     }
     const derivedPayments = [];
+    let payproofActual = null;
     for (const terminal of ["Main", "Butcher"]) {
       if (!report && u.role !== terminal + " cashier") continue;
       const own = sales.filter((x) => x.terminal === terminal);
@@ -928,6 +930,7 @@ function project(s, u, out, report, receipts, balance) {
       const f = s.transferFeed?.[date]?.[terminal];
       const feed = f?.id === cfg[terminal] ? f : null;
       const transfers = feed?.synced ? sum(feed.rows, (x) => x.amount) : null;
+      if (transfers != null) payproofActual = (payproofActual || 0) + transfers;
       const matched =
         terminal === "Main"
           ? links.filter((x) => x.paidDate === date && x.status !== "Rejected")
@@ -991,6 +994,7 @@ function project(s, u, out, report, receipts, balance) {
           bank: transfers,
         });
     }
+    summary.payproofActual = payproofActual;
     if (derivedPayments.length) {
       const derivedTerminals = new Set(derivedPayments.map((t) => t.terminal));
       const base = sales.filter((x) => !derivedTerminals.has(x.terminal));

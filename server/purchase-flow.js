@@ -219,7 +219,7 @@ function receiptPricing(s, scan, draft, reviewing) {
     }
     const [saved] = lines(s, [row]);
     const factor = material.packs?.find(p => p.id === row.pack)?.factor || 1000;
-    const quantity = source.qty > 0 ? source.qty : row.qty;
+    const quantity = !require("./meat").meat(material) && source.qty > 0 ? source.qty : row.qty;
     const basis = Math.round(Number(quantity) * 1000) * factor / 1000;
     check(Number.isSafeInteger(basis) && basis > 0, "Check invoice quantity");
     const amount = units.amountAtPrice(saved.q, cents, basis);
@@ -496,6 +496,7 @@ function prepare(ctx) {
     "Add up to 100 materials",
   );
   const draft = summary(input);
+  if(ctx.role==="F&B")check(draft.supplierChoice!=="new" && draft.supplierId,"Choose an existing supplier");
   if (kind === "Request") draft.invoice = "Non-invoice";
   const invoice = draft.invoice === "Invoice";
   check(invoice || draft.invoice === "Non-invoice", "Choose document type");
@@ -510,6 +511,7 @@ function prepare(ctx) {
     for (const part of a.splits) writable(part.store);
     if (a.item) {
       const m = catalog.source(s, a.item);
+      if(require("./meat").meat(m))check(+a.qty>0&&!a.pack&&a.splits.length===1&&a.splits[0].store==="Butcher","Enter actual meat weight in kg for Butcher");
       if (m.store) writable(m.store);
     } else check(a.description, "Describe the unlisted material");
   }

@@ -8,10 +8,24 @@ const losses = s => s.ops.auditLosses || [];
 const matching = (s,date,kind,location) => losses(s).filter(r =>
   r.businessDay===date && r.kind===kind && r.location===location);
 
+// Latest stock audit that still describes the store: no movement for the store
+// happened on or before the audit day after the audit was taken.
+function validClosing(s,store,day,before=false){
+  const audits=(s.ops?.stockAudits||[]).filter(a=>a.store===store && a.businessDay &&
+    (!day || (before ? a.businessDay<day : a.businessDay<=day)));
+  const valid=audits.filter(a=>{
+    const moves=(s.moves||[]).filter(m=>m.store===store);
+    if(a.lastMove!==undefined&&a.lastMove!==null)
+      return !moves.some(m=>m.date<=a.businessDay && (m.id||0)>(a.lastMove||0));
+    // Older audits without lastMove compare same-day movement time only.
+    if(!a.time)return true;
+    return !moves.some(m=>m.date===a.businessDay && m.time && String(m.time)>String(a.time));
+  });
+  return valid.sort((a,b)=>String(b.businessDay).localeCompare(String(a.businessDay)) || (b.id||0)-(a.id||0))[0] || null;
+}
+
 function ledger(s,date,store) {
-  const approved = (s.ops.stockAudits || []).filter(a=>a.store===store && a.businessDay<date &&
-    !s.moves.some(m=>m.store===store && m.date<=a.businessDay && m.id>a.lastMove))
-    .sort((a,b)=>b.businessDay.localeCompare(a.businessDay) || b.id-a.id)[0];
+  const approved = validClosing(s,store,date,true);
   const materialDefs = new Map((s.materials || []).map((m) => [m.materialId, m]));
   const rows = new Map(s.stock.filter(x=>x.store===store).map(x=>[x.id,{
     id:x.id, materialId:x.materialId, name:x.name, unit:x.unit,
@@ -44,7 +58,14 @@ function ledger(s,date,store) {
         row.prices.push({product:p.id,name:p.name,price:p.price,units});
     }
   }
-  for (const row of rows.values()) row.opening=row.closing-row.incoming+row.outgoing;
+  const reviewed=review(s,date,store);
+  for(const row of rows.values()){
+    row.opening=row.closing-row.incoming+row.outgoing;
+    row.onHand=reviewed?.balances?.[row.id]??null;
+    row.waste=row.moves.filter(m=>/waste|wastage/i.test(m.type)&&m.qty<0).reduce((n,m)=>n-m.qty,0);
+    row.purchases=row.moves.filter(m=>/^Purchase/i.test(m.type||m.reason)&&m.qty>0).reduce((n,m)=>n+m.qty,0);
+    row.allowed=require("./category-visibility").materialAllowed(s,store,row);
+  }
   return {date,store,previousDate:approved?.businessDay,rows:[...rows.values()]};
 }
 
@@ -70,8 +91,8 @@ function cashProducts(s, date, terminal) {
 }
 
 function review(s,date,store) {
-  if (s.ops.reports.some(r=>r.date===date && r.store===store && r.status==="Pending")) return null;
-  const snapshot=(s.ops.stockAudits||[]).findLast(a=>a.businessDay===date && a.store===store);
+  if (s.ops?.reports?.some(r=>r.date===date && r.store===store && r.status==="Pending")) return null;
+  const snapshot=(s.ops?.stockAudits||[]).findLast(a=>a.businessDay===date && a.store===store);
   if (!snapshot || s.moves.some(m=>m.store===store && m.date<=date && m.id>snapshot.lastMove)) return null;
   return snapshot;
 }
@@ -90,9 +111,10 @@ function calendar(s,day,counters,stores) {
       waiting || row?.pending, row?.audited?row.received:row?.remaining);
   }
   for (const store of stores) {
-    const confirmed=review(s,date,store), waiting=matching(s,date,"stock",store).some(unresolved);
+    const pendingWaste=s.ops.reports.some(r=>r.food==="extra"&&r.store===store&&r.date===date&&r.status==="Pending");
+    const confirmed=review(s,date,store), waiting=pendingWaste||matching(s,date,"stock",store).some(unresolved);
     add("stock",store,(store==="Store"?"Main Store":store)+" stock",!!confirmed && !waiting,
-      waiting?"Shortage awaiting decision":confirmed?"Approved by "+confirmed.actor:"Review materials and movements",waiting);
+      pendingWaste?"Wastage awaiting admin":waiting?"Shortage awaiting decision":confirmed?"Approved by "+confirmed.actor:"Review materials and movements",waiting);
   }
   const open=items.filter(i=>!i.done);
   const state=!open.length?"audited":open.some(i=>i.state==="awaiting_admin")?"awaiting_admin":"awaiting_audit";
@@ -250,4 +272,4 @@ function apply(ctx) {
     day.status="Closed";
   return "Shortage #"+loss.id+" · "+loss.status;
 }
-module.exports={project,apply,calendar,unresolved};
+module.exports={ledger,review,project,apply,calendar,unresolved,validClosing};

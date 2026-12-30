@@ -1140,7 +1140,7 @@ function apply({
   }
   if (op === "matches") {
     const store=c.store||"Butcher",batch=store==="Bar"?day.barCount:day.count;
-    check(["Bar","Butcher"].includes(store)&&rights(u,s)[store] === "write" && batch);
+    check(["Bar","Butcher"].includes(store)&&rights(u,s)[store] !== "none" && batch);
     const matches = o.reports.filter(
       (r) =>
         r.batch === batch && r.store===store &&
@@ -1159,12 +1159,13 @@ function apply({
   }
   if (op === "review") {
     const r = find(o.reports, c.id);
+    check(!r.food,"Review this entry in the butcher audit");
     check(
       r.date === d &&
         r.status === "Pending" &&
         r.actor !== user &&
-        rights(u,s)[r.store] === "write",
-      "Independent stock reviewer with write access required",
+        (rights(u,s)[r.store] === "write" || (role==="F&B" && rights(u,s)[r.store]==="read")),
+      "Independent authorized stock reviewer required",
     );
     check(["Approved", "Rejected", "Recount"].includes(c.status));
     if (c.status === "Approved" && r.diff) {

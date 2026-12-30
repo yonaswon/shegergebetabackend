@@ -160,6 +160,12 @@ function normalize(data, bank, account) {
     provider: String(v.id),
     amount: v.amount,
     state: match ? "Verified" : "Review",
+    // PayProof approval is authoritative for daily totals. Account matching is
+    // kept as a separate flag so missing receiver metadata never drops a
+    // verified transfer from the counter feed.
+    verified: true,
+    accountMatch: !!match,
+    receiverMissing: !receiver,
     sender: String(
       v.payer?.official_receipt?.name ||
         v.payer?.ocr?.name ||

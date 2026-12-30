@@ -4,11 +4,21 @@ const fifo = require("./fifo");
 const inventory = require("./inventory");
 const stations = require("./stations");
 const productRules = require("./product-rules");
+const categoryVisibility = require("./category-visibility");
+const stationAudit = require("./station-audit");
 
 const TRANSIT_ACCOUNT = 1089;
 
 function text(value) {
   return String(value ?? "").trim();
+}
+
+function checkEntryUnit(material,input) {
+  const pack=input.pack && (material.packs||[]).find(p=>p.id===+input.pack);
+  const unit=input.pack ? pack?.label : input.unit || material.unit;
+  if((input.entryUnit && input.entryUnit!==unit) ||
+     (material.entryUnits?.length && !material.entryUnits.includes(unit)))
+    throw Error("Choose an allowed entry unit for "+material.name);
 }
 
 function materialDef(s, id) {
@@ -138,7 +148,7 @@ function ticketRecipe(s, ticket) {
   });
 }
 
-function materialCatalog(s) {
+function materialCatalog(s, target = null) {
   const map = new Map();
   for (const m of s.materials || [])
     if (m && m.materialId != null) map.set(m.materialId, m);
@@ -149,7 +159,7 @@ function materialCatalog(s) {
   for (const line of s.stock || [])
     if (line && line.materialId != null && !map.has(line.materialId))
       map.set(line.materialId, line);
-  return [...map.values()].filter(m=>!m.retired)
+  return [...map.values()].filter(m=>!m.retired && categoryVisibility.materialAllowed(s,target,m))
     .map((m) => ({
       materialId: m.materialId,
       name: m.name,
@@ -162,6 +172,7 @@ function materialCatalog(s) {
       })),
       packs: (m.packs || []).map((p) => ({ ...p })),
       defaultPack: m.defaultPack ?? null,
+      displayUnit: m.displayUnit, entryUnits: m.entryUnits,
       packTree: m.packTree ?? null,
       allowDecimal: m.allowDecimal !== false,
       aliases: [...(m.aliases || [])],
@@ -182,23 +193,21 @@ function stationBoard(s, u, day, stationId) {
             ? "custom"
             : "restricted";
   const restricted = kind !== "kitchen";
-  const audits = ((s.ops && s.ops.stockAudits) || [])
-    .filter((a) => a.store === stationId && (!day || !a.businessDay || a.businessDay <= day))
-    .slice()
-    .sort(
-      (a, b) =>
-        String(b.businessDay || "").localeCompare(String(a.businessDay || "")) ||
-        (b.id || 0) - (a.id || 0),
-    );
-  const audit = audits[0] || null;
+  const audit = stationAudit.validClosing(s, stationId, day);
   const afterAudit = (m) => {
-    if (!audit || !audit.businessDay) return true;
+    if (!audit || !audit.businessDay) return false;
     if (m.date > audit.businessDay) return true;
     if (m.date < audit.businessDay) return false;
     if (audit.lastMove) return (m.id || 0) > audit.lastMove;
     if (audit.time && m.time) return String(m.time) > String(audit.time);
     return false;
   };
+  const transferIn = (m) =>
+    m.qty > 0 &&
+    m.type === "Transfer in" &&
+    !/Transfer (cancelled|returned)/i.test(String(m.reason || ""));
+  const transferOut = (m) => m.qty < 0 && m.type === "Transfer out";
+  const isTransfer = (m) => transferIn(m) || transferOut(m);
   const withinDay = (m) => !day || !m.date || m.date <= day;
   const mapMove = (m) => ({
     id: m.id,
@@ -217,19 +226,21 @@ function stationBoard(s, u, day, stationId) {
   });
   const usageTypes = new Set(["Sale", "Staff food"]);
   const rows = (s.stock || [])
-    .filter((i) => i.store === stationId)
+    .filter((i) => {
+      if (i.store !== stationId) return false;
+      const def = (s.materials || []).find((m) => m.materialId === i.materialId) || null;
+      return categoryVisibility.materialAllowed(s, stationId, {
+        materialCategory: i.materialCategory ?? def?.materialCategory ?? null,
+      });
+    })
     .map((i) => {
       const def =
         (s.materials || []).find((m) => m.materialId === i.materialId) || null;
       const allMoves = (s.moves || []).filter((m) => m.stockId === i.id && withinDay(m));
-      const sinceMoves = allMoves.filter((m) => afterAudit(m));
+      const sinceMoves = audit ? allMoves.filter((m) => afterAudit(m)) : [];
       const todayMoves = allMoves.filter((m) => !day || m.date === day);
-      const transfers = sinceMoves.filter(
-        (m) => m.type === "Transfer in" || m.type === "Transfer out",
-      );
-      const transfersToday = todayMoves.filter(
-        (m) => m.type === "Transfer in" || m.type === "Transfer out",
-      );
+      const transfers = sinceMoves.filter(isTransfer);
+      const transfersToday = todayMoves.filter(isTransfer);
       const auditCount =
         audit &&
         audit.balances &&
@@ -245,22 +256,24 @@ function stationBoard(s, u, day, stationId) {
         materialCategory: i.materialCategory ?? def?.materialCategory ?? null,
         special: (i.special ?? def?.special) === true,
         auditCount,
+        purchasesIn: (audit?sinceMoves:todayMoves).filter(m=>m.qty>0 && /^Purchase/i.test(m.type||m.reason)).reduce((n,m)=>n+m.qty,0),
         lastClosingDate: audit ? audit.businessDay || "" : "",
         transfersIn: transfers
-          .filter((m) => m.qty > 0)
+          .filter(transferIn)
           .reduce((n, m) => n + m.qty, 0),
         transfersOut: transfers
-          .filter((m) => m.qty < 0)
+          .filter(transferOut)
           .reduce((n, m) => n - m.qty, 0),
         todayTransfersIn: transfersToday
-          .filter((m) => m.qty > 0)
+          .filter(transferIn)
           .reduce((n, m) => n + m.qty, 0),
         todayTransfersOut: transfersToday
-          .filter((m) => m.qty < 0)
+          .filter(transferOut)
           .reduce((n, m) => n - m.qty, 0),
       };
       if (restricted) {
         base.moves = transfers
+          .filter(transferIn)
           .slice()
           .sort(
             (a, b) =>
@@ -333,7 +346,9 @@ function stationBoard(s, u, day, stationId) {
       };
     })
     .sort((a, b) => String(a.name).localeCompare(String(b.name)));
-  const pending = (s.stockTransfers || []).filter((t) => t.state === "In transit");
+  const pending = (s.stockTransfers || []).filter((t) =>
+    ["In transit", "Awaiting approval"].includes(t.state),
+  );
   return {
     station: stationId,
     name: station.name || stationId,
@@ -406,15 +421,171 @@ function applyTransfer(ctx) {
   const rightsMap = rights || {};
   const stationId = stations.stationForRole(s, u.role);
   const own = roleStore(s, u.role);
+  const canConfirmDestination = (store) =>
+    !!(
+      admin ||
+      (stationId && stationId === store) ||
+      (own && own === store) ||
+      (!stationId && !own && rightsMap[store] === "write")
+    );
+
+  const applyReplenishment = (b, q, input, key) => {
+    const wastage = require("./wastage");
+    const counted = +input.remaining === 0 ? 0 : ctx.qtyFor(b, input.remaining);
+    const wasteQty = +input.wastage === 0 ? 0 : ctx.qtyFor(b, input.wastage);
+    check(counted >= 0 && wasteQty >= 0, "Check remaining and wastage");
+    const record = wastage.buildRecord(s, b, {
+      counted,
+      wastage: wasteQty,
+      actor: user,
+      date: d,
+      transferQty: q,
+    });
+    if (wasteQty) {
+      stockMove(ctx, b, -wasteQty, "Waste", "Replenishment wastage", key);
+      const consumed = fifo.consume(s, b, wasteQty);
+      if (consumed.value)
+        journal("Wastage · " + b.name + " · " + b.store, [
+          [stockAccount(b.store, s), -consumed.value],
+          [5010, consumed.value],
+        ]);
+    }
+    const delta = counted - b.q;
+    if (delta) {
+      stockMove(ctx, b, delta, "Count adjustment", "Replenishment count", key);
+      if (delta > 0)
+        fifo.receive(
+          s,
+          b,
+          delta,
+          Math.round((delta * (b.cost || b.buyingPrice || 0)) / 1000),
+          "count",
+          d,
+        );
+      else fifo.consume(s, b, -delta);
+    }
+    s.wastageRecords ||= [];
+    add(s.wastageRecords, record);
+  };
 
   if (["receive", "cancel", "reject"].includes(c.op)) {
     const t = find(transfers, c.id);
-    check(t.state === "In transit", "Transfer is not awaiting receipt");
+    const awaiting = t.state === "Awaiting approval";
+    check(t.state === "In transit" || awaiting, "Transfer is not awaiting receipt");
+    const linkedRequest = () => {
+      if (!t.requestId) return null;
+      return (s.requests || []).find((r) => r.id === t.requestId) || null;
+    };
     if (c.op === "receive") {
       check(
-        admin || rightsMap[t.to] === "write" || stationId === t.to || own === t.to,
+        canConfirmDestination(t.to),
         "Permission denied for inventory " + t.to,
       );
+      if (awaiting) {
+        let value = 0;
+        for (const line of t.lines || []) {
+          const sourceDef = materialDef(s, line.sourceMaterialId ?? line.materialId) || {};
+          const destDef = materialDef(s, line.materialId) || {
+            materialId: line.materialId,
+            name: line.name,
+            unit: line.unit,
+            allowDecimal: line.allowDecimal !== false,
+          };
+          const src =
+            (line.sourceStockId &&
+              (s.stock || []).find(
+                (x) => x.id === line.sourceStockId && x.store === t.from,
+              )) ||
+            (s.stock || []).find(
+              (x) =>
+                x.store === t.from &&
+                (line.sourceMaterialId != null
+                  ? x.materialId === line.sourceMaterialId
+                  : x.name === line.sourceName && x.unit === line.sourceUnit),
+            );
+          check(
+            src,
+            "Source stock not found for " +
+              (line.sourceName || sourceDef.name || "material") +
+              " at " +
+              t.from,
+          );
+          check(src.q >= line.sourceQty, "Insufficient " + src.name + " at " + t.from);
+          let dest = (s.stock || []).find(
+            (x) =>
+              x.store === t.to &&
+              (line.materialId != null
+                ? x.materialId === line.materialId
+                : x.name === line.name && x.unit === line.unit),
+          );
+          const hasReplenishment =
+            dest &&
+            dest.q !== 0 &&
+            t.from === "Store" &&
+            t.to !== "Store" &&
+            inventory.locationsOf(s).includes(t.to) &&
+            t.remaining !== undefined &&
+            t.remaining !== "" &&
+            t.wastage !== undefined &&
+            t.wastage !== "";
+          if (hasReplenishment)
+            applyReplenishment(
+              dest,
+              line.qty,
+              { remaining: t.remaining, wastage: t.wastage },
+              "ST-" + t.id,
+            );
+          if (!dest) dest = productRules.at(s, destDef, t.to);
+          check(
+            dest.allowDecimal !== false || line.qty % 1000 === 0,
+            "Enter a whole number for " + dest.name,
+          );
+          const taken = fifo.consume(s, src, line.sourceQty);
+          fifo.receive(s, dest, line.qty, taken.value, "Transfer from " + t.from, d);
+          value += taken.value || 0;
+          stockMove(
+            ctx,
+            src,
+            -line.sourceQty,
+            "Transfer out",
+            "To " +
+              t.to +
+              (line.sourceName && line.sourceName !== line.name ? " as " + line.name : ""),
+            "ST-" + t.id,
+            t.to,
+          );
+          stockMove(
+            ctx,
+            dest,
+            line.qty,
+            "Transfer in",
+            "From " + t.from,
+            "ST-" + t.id,
+            t.from,
+          );
+        }
+        if (value && stockAccount(t.from, s) !== stockAccount(t.to, s))
+          journal("Stock transfer · " + t.from + " → " + t.to, [
+            [stockAccount(t.to, s), value],
+            [stockAccount(t.from, s), -value],
+          ]);
+        Object.assign(t, {
+          state: "Received",
+          receivedBy: user,
+          receivedAt: new Date().toISOString(),
+          receivedDate: d,
+        });
+        const req = linkedRequest();
+        if (req)
+          Object.assign(req, {
+            state: "Approved",
+            reviewedBy: user,
+            reviewedAt: new Date().toISOString(),
+            confirmedBy: user,
+            confirmedAt: new Date().toISOString(),
+          });
+        return "Received transfer · " + t.from + " → " + t.to;
+      }
       let value = 0;
       for (const line of t.lines || []) {
         const def = materialDef(s, line.materialId);
@@ -455,8 +626,35 @@ function applyTransfer(ctx) {
       admin ||
       (c.op === "cancel"
         ? t.actor === user || rightsMap[t.from] === "write" || own === t.from
-        : rightsMap[t.to] === "write" || stationId === t.to || own === t.to);
+        : canConfirmDestination(t.to));
     check(allowed, "Permission denied");
+    if (awaiting) {
+      Object.assign(t, {
+        state: c.op === "cancel" ? "Cancelled" : "Rejected",
+        closedBy: user,
+        closedAt: new Date().toISOString(),
+        reason: text(c.reason).slice(0, 160),
+      });
+      const req = linkedRequest();
+      if (req && ["Requested", "Awaiting approval"].includes(req.state))
+        Object.assign(req, {
+          state: c.op === "cancel" ? "Cancelled" : "Rejected",
+          reviewedBy: user,
+          reviewedAt: new Date().toISOString(),
+          reviewDate: d,
+          response:
+            text(c.reason).slice(0, 160) ||
+            (c.op === "cancel" ? "Transfer cancelled" : "Rejected"),
+        });
+      return (
+        "Transfer " +
+        (c.op === "cancel" ? "cancelled" : "rejected") +
+        " · " +
+        t.from +
+        " ← " +
+        t.to
+      );
+    }
     let value = 0;
     for (const line of t.lines || []) {
       const def = materialDef(s, line.sourceMaterialId);
@@ -540,13 +738,27 @@ function applyTransfer(ctx) {
   }
   const sourceDef = materialDef(s, a.materialId) || a;
   const destDef = conv ? conv.destDef : sourceDef;
+  checkEntryUnit(sourceDef,{pack:c.pack,entryUnit:c.entryUnit});
   const { q } = baseQty(a, { qty: c.qty, pack: c.pack });
   check(q <= a.q, "Insufficient " + a.name + " at " + a.store);
   const outQ = convertedQty(q, conv);
   const dispatch =
     c.dispatch === true || c.dispatch === "on" || c.dispatch === "true";
+  check(u.role !== "Bar", "Bar only requests stock");
+  if (!admin) {
+    const senderTarget = categoryVisibility.targetForRole(s, u.role);
+    check(
+      !senderTarget || categoryVisibility.materialAllowed(s, senderTarget, sourceDef),
+      "This material category is hidden for your stock",
+    );
+    check(
+      categoryVisibility.materialAllowed(s, destStore, destDef),
+      "This material category is hidden for " + destStore,
+    );
+  }
+  const awaitingApproval = !admin && a.store !== destStore;
   let b = null;
-  if (!dispatch) {
+  if (!dispatch && !awaitingApproval) {
     if (c.to && !conv) {
       b = find(s.stock, c.to);
       check(b.store === destStore, "Destination location changed");
@@ -578,10 +790,12 @@ function applyTransfer(ctx) {
   const link = c.id ? find(s.requests, c.id) : null;
   if (link) {
     check(link.state === "Requested", "Request is already decided");
-    check(link.item == null || (b && link.item === b.id), "Request item changed");
+    if (!awaitingApproval)
+      check(link.item == null || (b && link.item === b.id), "Request item changed");
   }
   if (
     !dispatch &&
+    !awaitingApproval &&
     !conv &&
     a.store === "Store" &&
     stations.isPreparationInventory(s, b.store) &&
@@ -594,42 +808,64 @@ function applyTransfer(ctx) {
         c.wastage !== "",
       "Record currently available and wastage before replenishing",
     );
-    const wastage = require("./wastage");
-    const counted = +c.remaining === 0 ? 0 : ctx.qtyFor(b, c.remaining);
-    const wasteQty = +c.wastage === 0 ? 0 : ctx.qtyFor(b, c.wastage);
-    check(counted >= 0 && wasteQty >= 0, "Check remaining and wastage");
-    const record = wastage.buildRecord(s, b, {
-      counted,
-      wastage: wasteQty,
-      actor: user,
-      date: d,
-      transferQty: q,
+    applyReplenishment(b, q, c, c.key);
+  }
+
+  if (awaitingApproval) {
+    const existing = (s.stock || []).find((x) =>
+      conv
+        ? x.store === destStore && x.materialId === destDef.materialId
+        : x.store === destStore && x.name === a.name && x.unit === a.unit,
+    );
+    if (existing)
+      check(
+        existing.unit === destDef.unit && existing.name === destDef.name,
+        "Choose matching item and unit at another location",
+      );
+    check(
+      destDef.allowDecimal !== false || outQ % 1000 === 0,
+      "Enter a whole number for " + destDef.name,
+    );
+    const record = add(transfers, {
+      from: a.store,
+      to: destStore,
+      state: "Awaiting approval",
+      note: text(c.note).slice(0, 160),
+      time: new Date().toISOString(),
+      remaining: c.remaining,
+      wastage: c.wastage,
+      lines: [
+        {
+          materialId: destDef.materialId,
+          name: destDef.name,
+          unit: destDef.unit,
+          qty: outQ,
+          sourceMaterialId: a.materialId,
+          sourceName: a.name,
+          sourceUnit: a.unit,
+          sourceQty: q,
+          sourceStockId: a.id,
+          value: null,
+        },
+      ],
     });
-    if (wasteQty) {
-      stockMove(ctx, b, -wasteQty, "Waste", "Replenishment wastage", c.key);
-      const consumed = fifo.consume(s, b, wasteQty);
-      if (consumed.value)
-        journal("Wastage · " + b.name + " · " + b.store, [
-          [stockAccount(b.store, s), -consumed.value],
-          [5010, consumed.value],
-        ]);
+    if (link) {
+      link.state = "Awaiting approval";
+      link.transfer = record.id;
     }
-    const delta = counted - b.q;
-    if (delta) {
-      stockMove(ctx, b, delta, "Count adjustment", "Replenishment count", c.key);
-      if (delta > 0)
-        fifo.receive(
-          s,
-          b,
-          delta,
-          Math.round((delta * (b.cost || b.buyingPrice || 0)) / 1000),
-          "count",
-          d,
-        );
-      else fifo.consume(s, b, -delta);
-    }
-    s.wastageRecords ||= [];
-    add(s.wastageRecords, record);
+    return (
+      a.name +
+      (conv ? " as " + destDef.name : "") +
+      " · " +
+      q / 1000 +
+      " " +
+      a.unit +
+      " · " +
+      a.store +
+      " → " +
+      destStore +
+      " · awaiting approval"
+    );
   }
 
   if (dispatch) {
@@ -801,6 +1037,11 @@ function applyRequest(ctx) {
           materialDef(s, id);
     }
     check(def, "Choose a material to request");
+    if (!admin)
+      check(
+        categoryVisibility.materialAllowedById(s, store, def.materialId),
+        "This material category is hidden for " + store,
+      );
     check(!seen.has(def.materialId), "Combine repeated materials");
     seen.add(def.materialId);
     const destLine = (s.stock || []).find(
@@ -811,6 +1052,7 @@ function applyRequest(ctx) {
     );
     const probe = destLine ||
       sourceLine || { ...def, packs: def.packs || [], allowDecimal: def.allowDecimal };
+    checkEntryUnit(def,input);
     const { q } = baseQty(probe, {
       qty: input.qty,
       pack: input.pack,
@@ -854,6 +1096,7 @@ function applyApproveRequest(ctx) {
     admin,
     check,
     find,
+    add,
     journal,
     stockAccount,
     baseQty,
@@ -909,7 +1152,8 @@ function applyApproveRequest(ctx) {
           ...def,
           packs: def.packs || [],
         };
-      q = baseQty(probe, { qty: raw }).q;
+      checkEntryUnit(def,{pack:inputs[idx].pack,entryUnit:inputs[idx].entryUnit});
+      q = baseQty(probe, { qty: raw, pack:inputs[idx].pack }).q;
     } else q = line.qty;
     check(Number.isSafeInteger(q) && q > 0, "Enter an approved quantity for " + (line.name || def.name));
     check(q <= line.qty, "Approved quantity exceeds the request for " + (line.name || def.name));
@@ -933,31 +1177,57 @@ function applyApproveRequest(ctx) {
       "Permission denied for inventory " + dest,
     );
     check(q <= src.q, "Insufficient " + src.name + " at Main Store");
+    if (!admin)
+      check(
+        categoryVisibility.materialAllowed(s, dest, def),
+        "This material category is hidden for " + dest,
+      );
     const destLine =
       (s.stock || []).find((x) => x.store === dest && x.materialId === def.materialId) ||
       productRules.at(s, def, dest);
     check(destLine.allowDecimal !== false || q % 1000 === 0, "Enter a whole number for " + destLine.name);
-    const moved = fifo.transfer(s, src, destLine, q, d);
-    stockMove(ctx, src, -q, "Transfer out", "Request #" + r.id + " · to " + dest, "REQ-" + r.id, dest);
-    stockMove(ctx, destLine, q, "Transfer in", "Request #" + r.id + " · from " + src.store, "REQ-" + r.id, src.store);
-    if (moved.value && stockAccount(src.store, s) !== stockAccount(dest, s))
-      journal("Stock request #" + r.id + " · " + def.name + " · " + src.store + " → " + dest, [
-        [stockAccount(dest, s), moved.value],
-        [stockAccount(src.store, s), -moved.value],
-      ]);
     approved.push({ ...line, approvedQty: q, approvedFrom: src.store });
   });
   check(approved.some((l) => l.approvedQty > 0), "Approve at least one material");
+  const transfer = add((s.stockTransfers ||= []), {
+    from,
+    to: dest,
+    state: "Awaiting approval",
+    requestId: r.id,
+    note: "Request #" + r.id,
+    time: new Date().toISOString(),
+    lines: approved
+      .filter((l) => l.approvedQty > 0)
+      .map((l) => {
+        const def = materialDef(s, l.materialId);
+        const src = (s.stock || []).find(
+          (x) => x.store === from && x.materialId === l.materialId,
+        );
+        return {
+          materialId: l.materialId,
+          name: def.name,
+          unit: def.unit,
+          qty: l.approvedQty,
+          sourceMaterialId: l.materialId,
+          sourceName: def.name,
+          sourceUnit: def.unit,
+          sourceQty: l.approvedQty,
+          sourceStockId: src.id,
+          value: null,
+        };
+      }),
+  });
   Object.assign(r, {
     lines: approved,
     from,
-    state: "Approved",
+    state: "Awaiting approval",
+    transfer: transfer.id,
     approvedBy: user,
     reviewedBy: user,
     approvedAt: new Date().toISOString(),
     approvedDate: d,
   });
-  return "Approved request #" + r.id + " · " + dest;
+  return "Released request #" + r.id + " · awaiting " + dest + " approval";
 }
 
 // One-time upgrade for existing databases: station/stock roles receive the new
@@ -983,11 +1253,11 @@ function migrate(s) {
       "inventory.transfer.create",
     ]);
     grant("Stock", ["inventory.request.approve"]);
-    grant("F&B", ["inventory.request.approve"]);
+    
     for (const st of s.stations || [])
       if (!st.builtin && st.role) grant(st.role, ["inventory.transfer.create"]);
     // Legacy access lists without rolePermissions still receive the approval action.
-    for (const role of ["Stock", "F&B"]) {
+    for (const role of ["Stock"]) {
       if (Array.isArray(s.rolePermissions?.[role])) continue;
       const cur = s.access?.[role];
       if (cur && Array.isArray(cur.actions) && !cur.actions.includes("approveRequest"))
@@ -1025,6 +1295,47 @@ function migrate(s) {
       }
     }
     s.refundWorkflowVersion = 1;
+    changed = true;
+  }
+  if (!s.stockRoleCleanupVersion) {
+    s.roles ||= {};
+    s.rolePermissions ||= {};
+    s.access ||= {};
+    if (!Object.hasOwn(s.roles, "SMS")) {
+      s.roles.SMS = [];
+      changed = true;
+    }
+    const confirmRoles = new Set([
+      "Bar",
+      "Chef",
+      "Butcher cashier",
+      "Stock",
+      "F&B",
+      "Staff Kitchen",
+    ]);
+    for (const st of s.stations || [])
+      if (!st.builtin && st.role) confirmRoles.add(st.role);
+    for (const role of Object.keys(s.roles)) {
+      if (role === "Admin") continue;
+      const legacy = s.access[role] || {};
+      let keys = Array.isArray(s.rolePermissions[role])
+        ? s.rolePermissions[role]
+        : permissions.permissionsFromLegacy(legacy.views || [], legacy.actions || [], role);
+      const previous = [...keys].sort().join("|");
+      keys = permissions.expandDependencies(keys.filter((k) => permissions.isKnown(k)));
+      if (confirmRoles.has(role)) keys.push("inventory.transfer.confirm");
+      if (role === "Stock") keys.push("inventory.request.approve");
+      if (role === "Bar") keys = keys.filter((k) => k !== "inventory.transfer.create");
+      keys = permissions.expandDependencies(keys).filter((k) => permissions.isKnown(k));
+      keys = permissions.restrictRoleKeys(role, keys);
+      const next = order.filter((k) => keys.includes(k));
+      if (next.slice().sort().join("|") !== previous) {
+        s.rolePermissions[role] = next;
+        s.access[role] = permissions.deriveLegacyPermissions(next);
+        changed = true;
+      }
+    }
+    s.stockRoleCleanupVersion = 1;
     changed = true;
   }
   return changed;
