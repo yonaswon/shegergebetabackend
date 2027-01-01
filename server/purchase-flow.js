@@ -9,6 +9,9 @@ const mor = require("./mor");
 function check(ok, message) {
   if (!ok) throw Error(message);
 }
+// Bank fees, VAT rounding or OCR cutting a few birr: accept payment amounts
+// within ETB 3.00 above or below the purchase total as a full settlement.
+const PAYMENT_TOLERANCE = 300; // cents
 const text = (v, n = 160) =>
   String(v ?? "")
     .trim()
@@ -329,7 +332,7 @@ function slipIssues(slip, amount) {
   // must still be able to confirm the purchase payment.
   const blocking=(slip?.warnings||[]).filter(w=>!/receiver|beneficiary|account\s*holder|payee|\bname\b/i.test(String(w||"")));
   if(!slip?.amount || slip.error || blocking.length)issues.push("Verify bank transfer slip");
-  if(slip?.amount && slip.amount!==amount)issues.push("Transfer amount differs");
+  if(slip?.amount && Math.abs(slip.amount-amount)>PAYMENT_TOLERANCE)issues.push("Transfer amount differs");
   return issues;
 }
 function reviewEvent(q,user,action,reason="") {
@@ -582,21 +585,24 @@ function prepare(ctx) {
     check(file.result?.documentKind !== "Purchase document", "Use a transfer screenshot, not the purchase voucher");
     check(file.hash !== b.documents?.find((x) => x.kind === "Invoice")?.hash, "Upload a separate payment screenshot");
     checkSlip(s, file, b.documents?.find((x) => x.kind === "Invoice")?.hash);
-    const amount = c.amount !== undefined && c.amount !== null && c.amount !== "" ? money(c.amount) : Number(file.result?.amount || 0);
+    let amount = c.amount !== undefined && c.amount !== null && c.amount !== "" ? money(c.amount) : Number(file.result?.amount || 0);
     check(Number.isSafeInteger(amount) && amount > 0, "Enter the payment amount");
+    const slipAmount = Number(file.result?.amount || 0);
+    if (Math.abs(amount - balance) <= PAYMENT_TOLERANCE) amount = balance;
     check(amount <= balance, "Payment exceeds the remaining balance of ETB " + (balance / 100).toFixed(2));
     const reference = text(file.result?.reference || c.paymentReference || c.reference, 100);
     check(reference, "Transaction reference is required");
     financeRules.assertUniqueTransaction(s, reference, { purchaseId: b.id });
-    if (file.result?.amount && Number(file.result.amount) !== amount) {
+    if (file.result?.amount && Math.abs(Number(file.result.amount) - amount) > PAYMENT_TOLERANCE) {
       check(text(c.reason, 300), "Give a reason for the payment difference");
     }
+    const bankAmount = slipAmount || amount;
     const payment = {
       bank: text(file.result?.bank || c.bank, 60),
       reference,
       amount,
-      actual: amount,
-      difference: 0,
+      actual: bankAmount,
+      difference: bankAmount !== amount && Math.abs(bankAmount - amount) <= PAYMENT_TOLERANCE ? bankAmount - amount : 0,
       reading: file.result || null,
       evidenceId: file.id,
       transactionDate: text(file.result?.transactionDate, 60) || null,
@@ -1011,15 +1017,18 @@ function prepare(ctx) {
     if(priceDecision)draft.priceDecision=priceDecision;
     const explicitPartial=c.partial===true||c.payment?.partial===true;
     const explicitAmount=c.payment?.amount!==undefined&&c.payment?.amount!==""?money(c.payment.amount):null;
-    if(explicitPartial||(explicitAmount!==null&&explicitAmount<amount)){
-      const requested=explicitAmount??Number(proof.slip.result?.amount||0);
+    const slipAmount=Number(proof.slip.result?.amount||0);
+    if(explicitPartial||(explicitAmount!==null&&amount-explicitAmount>PAYMENT_TOLERANCE)){
+      const requested=explicitAmount??slipAmount;
       check(requested>0&&requested<=amount,"Enter a partial payment up to the purchase total");
       partialAmount=requested;
+    }else if(explicitAmount!==null&&Math.abs(explicitAmount-amount)>PAYMENT_TOLERANCE){
+      check(false,"Payment amount differs from purchase");
     }else{
-      check(!proof.slip.result?.amount||proof.slip.result.amount===amount,"Payment amount differs from purchase");
+      check(!slipAmount||Math.abs(slipAmount-amount)<=PAYMENT_TOLERANCE,"Payment amount differs from purchase");
     }
-    const slipAmount=partialAmount??proof.slip.result?.amount;
-    checks={...checks,actual:slipAmount,purchase:amount,remaining:partialAmount?amount-partialAmount:0,slipPending:false};
+    const recordedSlipAmount=partialAmount??slipAmount;
+    checks={...checks,actual:recordedSlipAmount,purchase:amount,remaining:partialAmount?amount-partialAmount:0,slipPending:false};
   }
   if(kind==="Purchase" && !review && (modern || c.evidenceVersion===1)){
     const issues=[];
@@ -1085,9 +1094,12 @@ function prepare(ctx) {
   let payment = shared ? (() => {
     const paidAmount=partialAmount??amount;
     const slip=proof.slip.result||{};
+    const slipAmount=Number(slip.amount||0);
+    const bankAmount=partialAmount!==null?paidAmount:(slipAmount||paidAmount);
     const reference=text(slip.reference || c.paymentReference || c.payment?.reference,100);
     if(reference)financeRules.assertUniqueTransaction(s,reference,{purchaseId:review.purchaseId,reviewId:review.id});
-    const candidate={reference,bank:text(slip.bank||c.payment?.bank,60),amount:paidAmount,actual:paidAmount,difference:0,
+    const candidate={reference,bank:text(slip.bank||c.payment?.bank,60),amount:paidAmount,actual:bankAmount,
+      difference:partialAmount===null&&bankAmount!==paidAmount&&Math.abs(bankAmount-paidAmount)<=PAYMENT_TOLERANCE?bankAmount-paidAmount:0,
       reading:slip,evidenceId:proof.slip.id,partial:paidAmount<amount,
       transactionDate:text(slip.transactionDate,60)||null,
       senderName:text(slip.senderName,160)||null,receiverName:text(slip.receiverName,160)||null,
@@ -1118,7 +1130,7 @@ function prepare(ctx) {
     financeRules.assertUniqueTransaction(s, reference, { reviewId: review?.id });
     const reason = text(p.reason, 500);
     check(
-      actual === amount || reason,
+      Math.abs(actual - amount) <= PAYMENT_TOLERANCE || reason,
       "Give a reason for the payment difference",
     );
     const qrText = text(p.qr, 700);
@@ -1216,4 +1228,4 @@ function prepare(ctx) {
     },
   };
 }
-module.exports = { prepare, identity, assertUnique, duplicate };
+module.exports = { prepare, identity, assertUnique, duplicate, PAYMENT_TOLERANCE };
