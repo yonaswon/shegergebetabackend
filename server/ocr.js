@@ -5,8 +5,15 @@ Return exactly one JSON object using the schema below. Missing or illegible = nu
 Keep original Amharic and Latin text, punctuation and leading zeros in IDs.
 Distinguish seller from customer by headings and location. Separate FS number,
 machine ID, voucher/reference, VAT registration and TIN. Preserve raw date and time.
+The fiscal FS number is the number printed after labels such as "FS No.", "FS No", "FS number" or "Fiscal No." (for example 00016239). Put exactly that number in the fs field and also use it as the document reference when present.
+Never put product names, product descriptions, buyer names, seller names, machine IDs, phone numbers or random printed text into fs or reference. If FS No. is clearly visible, reference must be that FS No. (or the transaction reference only when it is an FT/transaction reference).
 Read the seller's 10-digit TIN from the supplier header and the buyer's TIN separately.
 Keep leading zeros. Never use a VAT registration number, certificate, phone number or buyer TIN as the seller TIN.
+Keep seller, receipt provider/fiscal provider and buyer separate. The receipt provider (POS vendor, printer brand, fiscal device maker, ERCA/ELTRADE) is never the seller and never the buyer. The buyer name is only the name on the Buyer's name line, not ERCA.
+Copy the seller's printed name exactly as shown, including Amharic. Also give an English rendering or transliteration in name_english when the printed name is Amharic or mixed. Never overwrite the printed name.
+Read buyer name, buyer TIN and buyer address from the buyer section only (labels Buyer's name, Buyer's TIN, Buyer's address). Keep buyer invoice fields distinct from seller fields. Never use ERCA or ELTRADE as buyer or seller.
+For purchase vouchers and handwritten forms, transcribe suggestions only. Set handwritten true when any material field is handwritten; never treat handwriting as proof of payment or supplier identity.
+When the image is blurry, zoomed, rotated or partly cropped, reason about the visible layout, inspect columns and alignments, and report which field is uncertain instead of guessing. Use uncertain_fields for fields that need confirmation.
 Do not guess EC versus Gregorian or resolve ambiguous day/month.
 Join wrapped item descriptions while keeping the printed brand, flavour and spelling as written;
 do not replace product names with catalog names. Recognize quantity x price above the item,
@@ -23,14 +30,21 @@ Use decimal strings without grouping.
 Do not manufacture missing tax, revise a printed total or treat payment as another item.
 When partial background pages are visible, read the complete foreground slip only. If an invoice number is printed in place of a reference, use it as reference. List ambiguous fields and arithmetic conflicts in warnings. If multiple primary
 receipts overlap, set needs_review true. Include page and quoted evidence for each row.
+Separate seller and buyer TIN. In warnings identify the area affected by visible blur, glare or cropping and give specific retake advice. Never guess unreadable text.
 Never approve, create a provider, post stock or call tools.
-{"supplier":{"name":null,"tin":null,"phone":null,"vat_id":null},"buyer_tin":null,
+Identify document_kind as exactly one of "Invoice", "Purchase document", "Transfer slip", "Check payment receipt", "Seller ID" or "Unknown".
+An Ethiopian printed sales invoice, cash sales receipt, VAT invoice, or ERCA/ELTRADE/POS/Fiscal machine receipt is "Invoice", even if it has no printed word "Invoice" and only shows FS No., machine ID, buyer TIN, VAT, item lines and TOTAL.
+Use "Purchase document" only for a non-fiscal purchase voucher, payment voucher, goods received note or internal purchase form. Never classify a fiscal receipt or FS/POS/tax receipt as "Purchase document".
+Do not transcribe personal data from identity cards.
+{"document_kind":null,"supplier":{"name":null,"name_english":null,"name_amharic":null,"address":null,"tin":null,"phone":null,"vat_id":null},"provider":null,"handwritten":false,"uncertain_fields":[],"buyer":{"name":null,"tin":null,"address":null},"buyer_tin":null,
 "fs":null,"machine":null,"reference":null,"date_raw":null,"calendar":null,
 "time":null,"currency":null,"lines":[{"description":null,"unit":null,
 "packs":null,"units_per_pack":null,"quantity":null,"price":null,"total":null,
 "page":1,"evidence":null}],"subtotal":null,"discount":null,"service":null,
 "taxable":null,"vat_rate":null,"vat":null,"gross":null,"warnings":[],"needs_review":false}`;
 
+const VERIFY_PROMPT = PROMPT + `
+This is a focused second review of the same receipt, especially when the photo is blurry, zoomed, rotated, partly cropped or has handwriting. Re-read the layout column by column, compare the printed arithmetic, and correct any field you misread. Keep the exact same JSON schema. Separate seller, receipt/fiscal provider and buyer. Keep Amharic names and give English renderings. Use uncertain_fields for anything still uncertain. Return only the JSON object.`;
 function cents(value) {
   if (value === null || value === undefined || value === "") return null;
   const clean = String(value).replace(/,/g, "").trim();
@@ -53,12 +67,58 @@ function currencyText(value) {
   if (/^(?:etb|birr|br\.?|ብር)$/i.test(t)) return "ETB";
   return /^[A-Za-z]{3}$/.test(t) ? t.toUpperCase() : null;
 }
+function normalizeDocumentKind(value, data = {}) {
+  const raw = textOrNull(value, 80);
+  if (!raw) return null;
+  const phrase = raw
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+  if (/^(unknown|unclear|none|null|other|not sure)$/.test(phrase)) return null;
+  if (/(check|cheque)\s*(payment\s*)?receipt/.test(phrase))
+    return "Check payment receipt";
+  if (
+    /(bank\s*)?(transfer\s*(slip|screenshot|confirmation|advice|receipt)|slip)|bank\s*(confirmation|slip)|payment\s*(screenshot|confirmation)/.test(
+      phrase,
+    )
+  )
+    return "Transfer slip";
+  if (/seller\s*id|^id\b|identity|identification/.test(phrase))
+    return "Seller ID";
+  let kind = null;
+  if (
+    /invoice|receipt|pos\b|fiscal|erca|eltrade|cash\s*sale/.test(phrase)
+  )
+    kind = "Invoice";
+  else if (
+    /purchase\s*(document|voucher|order|form)|goods\s*received|receiving\s*(voucher|note)|grn|^voucher$|payment\s*voucher/.test(
+      phrase,
+    )
+  )
+    kind = "Purchase document";
+  else kind = raw.slice(0, 40);
+  const fiscal = !!(
+    textOrNull(data.fs, 60) ||
+    textOrNull(data.machine, 60) ||
+    (textOrNull(data.buyerTin ?? data.buyer_tin, 30) &&
+      ((cents(data.vat) ?? 0) > 0 ||
+        (decimal(data.vatRate ?? data.vat_rate) ?? 0) > 0))
+  );
+  if (kind === "Purchase document" && fiscal) kind = "Invoice";
+  return kind;
+}
 /** Validate and normalize untrusted model output. No model result is auto-approved. */
 function normalizeExtraction(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw))
     throw Error("Receipt reader did not return a JSON object");
   const supplier =
     raw.supplier && typeof raw.supplier === "object" ? raw.supplier : {};
+  const buyer =
+    raw.buyer && typeof raw.buyer === "object" ? raw.buyer : {};
+  const provider =
+    raw.provider && typeof raw.provider === "object" ? raw.provider : {};
+  const settledTin = textOrNull(String(raw.buyer_tin ?? buyer.tin ?? "").replace(/[^0-9]/g, ""), 30);
   const rawLines = Array.isArray(raw.lines) ? raw.lines : [];
   if (rawLines.length > 200)
     throw Error("Receipt has too many lines to review");
@@ -138,13 +198,25 @@ function normalizeExtraction(raw) {
   return {
     supplier: {
       name: textOrNull(supplier.name, 160),
+      nameEnglish: textOrNull(supplier.name_english ?? supplier.nameEnglish, 160),
+      nameAmharic: textOrNull(supplier.name_amharic ?? supplier.nameAmharic, 160),
+      address:textOrNull(supplier.address,240),
       tin: textOrNull(supplier.tin, 30),
       phone: textOrNull(supplier.phone, 40),
       vatId: textOrNull(supplier.vat_id, 30),
     },
+    provider: textOrNull(typeof raw.provider === "string" ? raw.provider : provider.name, 120),
+    handwritten: raw.handwritten === true,
+    uncertainFields: (Array.isArray(raw.uncertain_fields) ? raw.uncertain_fields : []).map((x) => textOrNull(x, 80)).filter(Boolean).slice(0, 40),
+    buyer: {
+      name: textOrNull(buyer.name ?? raw.buyer_name, 160),
+      tin: settledTin,
+      address: textOrNull(buyer.address ?? raw.buyer_address, 240),
+    },
     ambiguous: raw.needs_review === true,
-    buyerTin: textOrNull(raw.buyer_tin, 30),
-    fs: textOrNull(raw.fs, 60),
+    documentKind: normalizeDocumentKind(raw.document_kind, raw),
+    buyerTin: settledTin,
+    fs: textOrNull(raw.fs ?? raw.fs_no ?? raw.fsNumber ?? raw.fs_number, 60),
     machine: textOrNull(raw.machine, 60),
     reference: textOrNull(raw.reference, 60),
     dateRaw: textOrNull(raw.date_raw, 60),
@@ -346,8 +418,10 @@ async function extract(
 }
 module.exports = {
   PROMPT,
+  VERIFY_PROMPT,
   OPENROUTER_URL,
   requestJson,
+  normalizeDocumentKind,
   normalizeExtraction,
   parseJsonText,
   parseModelText,

@@ -1,4 +1,5 @@
 const fixedAssets = require("./fixed-assets");
+const supplierCategories = require("./supplier-categories");
 require("../desktop/runtime/legacy-compat");
 const vipPricing=require("../desktop/ui/vip");
 const deliveryPricing=require("../desktop/ui/delivery-price");
@@ -686,6 +687,7 @@ function normalizeAccess(s) {
       }[role] || [];
       keys = permissions.expandDependencies([...new Set([...keys, ...extra.filter((k) => permissions.isKnown(k))])]);
     }
+    if(role==="Stock" && !keys.includes("buy_requests.view")) keys.push("buy_requests.view");
     keys = permissions.restrictRoleKeys(role, keys);
     // Keep legacy views/actions exact so existing clients and tests retain
     // their saved role capabilities.
@@ -1006,7 +1008,17 @@ function create(file, draft = null) {
         "extractions",
       ])
         state[k] ||= [];
-      for (const purchase of state.purchases || []) purchase.documents ||= [];
+      for (const purchase of state.purchases || []) {
+        purchase.documents ||= [];
+        purchase.edits ||= [];
+        if (!Array.isArray(purchase.payments)) purchase.payments = purchase.payment && typeof purchase.payment === "object" ? [{ ...purchase.payment, amount: Number(purchase.payment.amount ?? purchase.payment.actual ?? 0) }] : [];
+        purchase.paidAmount = purchase.payments.reduce((n, p) => n + (Number(p?.amount ?? p?.actual) || 0), 0);
+        purchase.balanceDue = Math.max(0, (purchase.net || 0) + (purchase.vat || 0) - purchase.paidAmount);
+      }
+      for (const supplier of state.suppliers || []) {
+        if (!Array.isArray(supplier.bankAccounts)) supplier.bankAccounts = [];
+      }
+      state.financeVersion ||= 1;
       for (const person of state.people || []) {
         person.documents ||= [];
         person.leaveDays ??= 0;
@@ -1373,7 +1385,7 @@ function create(file, draft = null) {
       }
       // Add and edit share the user command. Only a still-unused name can
       // proceed from an older form. BEGIN IMMEDIATE keeps that check atomic.
-      const freshAccount = c.action === "user" && u.role === "Admin" &&
+      const freshAccount = c.action === "user" && (!c.op || c.op==="create") && u.role === "Admin" &&
         Number.isSafeInteger(c.version) && c.version > 0 && c.version < s.version &&
         typeof c.newPassword === "string" && c.newPassword.length > 0 &&
         !s.users.some(x => x.user === name(c.user));
@@ -1388,15 +1400,19 @@ function create(file, draft = null) {
         canPerm = (k) => admin || (access.permissions || []).includes(k),
         requirePerm = (k) => check(canPerm(k), "Permission denied: " + (permissions.get(k)?.label || k) + " (" + k + ")"),
         need = () => {};
-      if(u.role==="Supervisor")check(c.action==="fixedAsset","Permission denied");
+      if(u.role==="Supervisor")check(c.action==="fixedAsset" ||
+        (c.action==="dailySales" && c.op==="recordLoss" && c.kind==="stock" && ["Cash","Penalty"].includes(c.decision)),"Permission denied");
       const capability=c.action==="transfer"&&["receive","reject","cancel"].includes(c.op)?"confirmTransfer":({cashierDamage:"refund",specialSale:'sale',matchSpecial:'settle',employeeSale:'sale',collect:"settle",declarePayment:"settle",moveVisit:"settle",closeVisit:"settle",openDay:"close",assignVisit:"settle",replenish:"replace",materialUpdate:"stock"})[c.action]||c.action;
-      check(c.action==="foodBatch"||c.action==="dailySales"||c.action==="operations"||canAct(capability), "Permission denied: " + (ACTION_DEFS[c.action] || c.action));
+      const stockRequest=u.role==="Stock" && canPerm("buy_requests.view") && c.action==="purchase" &&
+        c.op==="record" && c.purchaseVersion===3 && c.evidenceVersion===2 && c.invoice==="Pending documents";
+      check(stockRequest||c.action==="foodBatch"||c.action==="dailySales"||c.action==="operations"||canAct(capability) ||
+        (c.action==="fixedAsset" && c.op==="confirmCash" && u.role==="Main cashier"), "Permission denied: " + (ACTION_DEFS[c.action] || c.action));
       // A review records a new decision, even when an older client sends the request date.
       const decisionOnly = admin && (
         ["approveOrder","approveBudget","reviewLeave","approvePenalty","wastageApprove"].includes(c.action) ||
         (c.action === "reviewSpecial" && c.decision === "Approved")
       );
-      const d = decisionOnly || c.action === "reviewSpecial" ? day() : c.date || day();
+      const d = decisionOnly || (c.action==="purchase" && c.op==="review") || c.action === "reviewSpecial" ? day() : c.date || day();
       check(
         /^\d{4}-\d\d-\d\d$/.test(d) &&
           new Date(d).toISOString().startsWith(d) &&
@@ -1445,7 +1461,7 @@ function create(file, draft = null) {
           return rec;
         }
         if (input.supplierChoice === "new" || input.newSupplier) {
-          check(u.role!=="F&B","Select a registered supplier");
+          check(u.role!=="F&B" || flow?.post?.evidenceVersion===2,"Select a registered supplier");
           const label = name(input.supplier || input.newSupplier);
           const tin = String(input.tin || "").trim();
           check(!tin || /^\d{10}$/.test(tin), "Use the ten digit supplier TIN");
@@ -1455,11 +1471,25 @@ function create(file, draft = null) {
             ),
             "Supplier with this TIN or name already exists",
           );
+          const accounts=Array.isArray(input.bankAccounts)?input.bankAccounts.map(a=>{
+            const bank=name(a.bank),number=String(a.number||"").replace(/[ -]/g,"");
+            check(bank.length<=80&&/^\+?\d{4,32}$/.test(number),"Check account or wallet number");
+            const holderName=String(a.holderName||a.accountHolder||a.holder||"").trim().slice(0,160);
+            check(holderName,"Enter the bank account holder name");
+            return {bank,number,holderName};
+          }):[];
+          const morInfo=input.mor&&typeof input.mor==="object"?input.mor:null;
+          const printed=String(input.supplierPrinted||"").trim().slice(0,160);
           return add(s.suppliers, {
             ...blank,
             name: label,
             tin,
+            category:supplierCategories.selected(s,input.supplierCategory),
+            address:String(input.address||"").trim().slice(0,240),
             phone: String(input.phone || "").trim().slice(0, 40),
+            bankAccounts:accounts,
+            ...(morInfo?{mor:morInfo,morName:morInfo.name||"",morStatus:morInfo.status||"unverified",morVerifiedAt:morInfo.status==="verified"?morInfo.fetchedAt||null:null}:{}),
+            ...(printed&&printed.toLowerCase()!==label.toLowerCase()?{aliases:[printed]}:{}),
           });
         }
         if (input.supplierId) {
@@ -1680,7 +1710,7 @@ function create(file, draft = null) {
         return { allocations, net, vat: 0 };
       };
       const rights=inventory.rights(u,s);
-      const writable=loc=>check(rights[loc]==="write" || (u.role==="F&B" && c.action==="purchase" && rights[loc]==="read"),"Permission denied for inventory "+loc);
+      const writable=loc=>check(stockRequest ? loc==="Store" : rights[loc]==="write" || (u.role==="F&B" && c.action==="purchase" && rights[loc]==="read"),"Permission denied for inventory "+loc);
       const movement = (id, n, reason, reference, other) => {
         let i = find(s.stock, id);
         if(!["sale","employeeSale","specialSale","cancelSale","return","refund","staffFoodServe"].includes(c.action))writable(i.store);
@@ -1789,7 +1819,8 @@ function create(file, draft = null) {
           break;
         case "fixedAsset":
           check(c.op!=="cashierDamage","Use Refunds");
-          check(d===day() && (admin || (!enqueue && u.role==="Supervisor")),"Use Admin or Supervisor today");
+          if(c.op==="confirmCash")check(d===day() && u.role==="Main cashier","Use the Main cashier online today");
+          else check(d===day() && (admin || (!enqueue && u.role==="Supervisor")),"Use Admin or Supervisor today");
           detail=fixedAssets.apply({s,c,admin,add,check,find,journal,money,u,d});
           break;
         case "foodBatch":
@@ -1798,7 +1829,7 @@ function create(file, draft = null) {
           break;
         case "dailySales":
           check(!cashierQueue&&d===day(),"Use current business day online");
-          if (["approveStation","recordLoss","decideLoss","closeCounter"].includes(c.op)) {
+          if (["approveStation","recordLoss","decideLoss","closeCounter","confirmCashLoss"].includes(c.op)) {
             check((!enqueue || admin) && s.dailyConfig,"Connect to review the audit");
             detail=require("./station-audit").apply({s,c,d,u,admin,canAct,check,find,add,journal,stockAccount,dateLocked});
             break;
@@ -1902,23 +1933,46 @@ function create(file, draft = null) {
           detail=collections.apply({s,c,d,user,u,check,find,add,journal,balance,money,verified,canAct,dateLocked});break;
         case "user": {
           authorize();
+          check(!c.op || ["create","update","delete"].includes(c.op),"Unknown user action");
+          const id=name(c.user);
+          const original=c.op==="update"?name(c.originalUser):id;
+          const old=s.users.find(x=>x.user===original);
+          check(original!==user && id!==user,"Cannot change your own access here");
+          if(c.op==="update" || c.op==="delete")check(old,"Account no longer exists. Refresh the user list.");
+          if(c.op==="create" || original!==id)
+            check(!s.users.some(x=>x.user.toLowerCase()===id.toLowerCase()),"Username already exists");
+          const waiters=s.dailyConfig?.waiters;
+          const linkedId=old?.employeeId || waiters?.[original];
+          if(c.op==="delete" || original!==id){
+            check(!(s.ops?.days||[]).some(day=>day.assignment && [day.assignment.from,day.assignment.to].includes(original)),
+              "Resolve the pending cash handover first");
+          }
+          if(c.op==="delete"){
+            check(!linkedId || !s.people.find(p=>p.id===linkedId)?.cash,"Return working money before deleting this login");
+            if(waiters)delete waiters[original];
+            s.users.splice(s.users.indexOf(old),1);
+            detail="Deleted user · "+original;
+            break;
+          }
           check(Object.hasOwn(s.roles, c.role));
-          let id = name(c.user),
-            old = s.users.find((x) => x.user === id);
-          check(id !== user, "Cannot change your own access here");
           const assigned=[...new Set([c.role,...(c.roles||[])])];
           check(assigned.every(r=>Object.hasOwn(s.roles,r)));
           let values = { user: id, role: c.role, roles:assigned, active: c.active !== false };
           if(s.dailyConfig&&c.employeeId!==undefined){
             const person=c.employeeId?find(s.people,c.employeeId):null;
-            check(!person||!s.users.some(a=>a.user!==id&&a.employeeId===person.id),"Employee already has an account");
+            check(!person||!s.users.some(a=>a!==old&&a.employeeId===person.id),"Employee already has an account");
+            if(linkedId && (person?.id!==linkedId || !assigned.includes("Waiter") || !values.active))
+              check(!s.people.find(p=>p.id===linkedId)?.cash,"Return working money before changing this login");
             if(person){
               check(!person.cash||assigned.includes("Waiter"),"Return working money before changing roles");
               person.role=assigned.includes("Waiter")?"Waiter":c.role;
             }
             values.employeeId=person?.id||null;
-            delete s.dailyConfig.waiters[id];
+            delete s.dailyConfig.waiters[original];
             if(person&&assigned.includes("Waiter"))s.dailyConfig.waiters[id]=person.id;
+          }else if(original!==id && waiters && Object.hasOwn(waiters,original)){
+            waiters[id]=waiters[original];
+            delete waiters[original];
           }
           if(c.inventory!==undefined){
             const grants=inventory.none(s);
@@ -1929,11 +1983,11 @@ function create(file, draft = null) {
             }
             values.inventory={...grants,cost:c.inventory.cost===true,value:c.inventory.value===true};
           } else if(!old) values.inventory=inventory.none(s);
-          if (!old || c.newPassword)
+          if (!old || (typeof c.newPassword==="string" && c.newPassword.trim()))
             Object.assign(values, credential(c.newPassword));
           if (old) Object.assign(old, values);
           else s.users.push(values);
-          detail = id + " · " + assigned.join(", ")+(values.inventory?" · Inventory "+JSON.stringify(values.inventory):"");
+          detail = (original!==id?original+" → ":"")+id + " · " + assigned.join(", ")+(values.inventory?" · Inventory "+JSON.stringify(values.inventory):"");
           break;
         }
         case "role": {
@@ -2144,38 +2198,79 @@ function create(file, draft = null) {
           break;
         }
         case "supplier": {
+          if(["categoryCreate","categoryRename","categoryDelete"].includes(c.op)){
+            requirePerm("suppliers.edit.basic");
+            detail=supplierCategories.manage(s,c);
+            break;
+          }
+          s.supplierCategories=supplierCategories.list(s);
+          let supplierId = c.id;
           const label = name(c.name);
           const phone = String(c.phone || "").trim().slice(0, 40);
           const email = String(c.email || "").trim().slice(0, 120);
           if (email) check(/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email), "Check email address");
           const tin = String(c.tin || "").trim();
           check(!tin || /^\d{10}$/.test(tin), "Use the ten digit supplier TIN");
-          const terms = Number(c.termsDays ?? (c.id?find(s.suppliers,c.id).termsDays:0) ?? 0);
+          const terms = Number(c.termsDays ?? (supplierId?find(s.suppliers,supplierId).termsDays:0) ?? 0);
           check(Number.isInteger(terms) && terms >= 0 && terms <= 180, "Payment terms must be 0–180 days");
           check(
             !s.suppliers.some(
               (x) =>
-                x.id !== +c.id &&
+                x.id !== +supplierId &&
                 (tin
                   ? x.tin === tin
                   : x.name.trim().toLowerCase() === label.toLowerCase()),
             ),
             "Supplier with this TIN or name already exists",
           );
+          const morInput = c.mor && typeof c.mor === "object" ? c.mor : null;
+          const mor = morInput ? {
+            status: ["verified","not_found","mismatch","unavailable","invalid"].includes(morInput.status) ? morInput.status : "verified",
+            tin: String(morInput.tin || tin || "").replace(/\D/g,"").slice(0,10) || null,
+            name: String(morInput.name || "").trim().slice(0,200) || null,
+            nameAmharic: String(morInput.nameAmharic || "").trim().slice(0,200) || null,
+            taxAuthority: String(morInput.taxAuthority || "").trim().slice(0,120) || null,
+            taxCenter: String(morInput.taxCenter || "").trim().slice(0,120) || null,
+            region: String(morInput.region || "").trim().slice(0,120) || null,
+            orders: Array.isArray(morInput.orders) ? morInput.orders.slice(0,50) : [],
+            source: String(morInput.source || "").slice(0,240) || null,
+            fetchedAt: String(morInput.fetchedAt || new Date().toISOString()).slice(0,40),
+            checkedBy: String(morInput.checkedBy || user || "").slice(0,120) || null,
+          } : undefined;
+          const printedName = String(c.supplierPrinted || "").trim().slice(0,160);
+          const existingAliases = supplierId ? (find(s.suppliers, supplierId).aliases || []) : [];
+          const aliases = [...new Set([...existingAliases, ...(printedName && printedName.toLowerCase() !== label.toLowerCase() ? [printedName] : [])])].slice(0,30);
           const fields = {
             name: label,
             tin,
             phone,
             email,
             termsDays: terms,
+            ...(aliases.length ? { aliases } : {}),
+            ...(mor ? { mor, morName: mor.name || "", morStatus: mor.status, morVerifiedAt: mor.status === "verified" ? mor.fetchedAt : null } : {}),
             ...(Array.isArray(c.materialIds)?{materialIds:[...new Set(c.materialIds.map(id=>{check(s.materials.some(m=>m.materialId===+id),"Check supplier material");return +id}))]}:{}),
             address: String(c.address || "").trim().slice(0, 240),
-            category: String(c.category || "").trim().slice(0, 80),
+            category: c.category===undefined && supplierId ? find(s.suppliers,supplierId).category||"" :
+              supplierCategories.selected(s,c.category),
             notes: String(c.notes || "").trim().slice(0, 300),
             active: c.active !== false,
           };
-          if (c.id) {
-            const current = find(s.suppliers, c.id);
+          if(mor && mor.tin && tin && mor.tin !== tin) check(false,"MOR response TIN differs from supplier TIN");
+          if(mor && mor.status==="verified" && !mor.name) check(false,"MOR did not return a business name");
+          if(mor && mor.status==="verified" && tin && mor.tin!==tin) check(false,"MOR response TIN differs from supplier TIN");
+          if(c.bankAccounts!==undefined){
+            if(supplierId)requirePerm("suppliers.edit.basic");
+            check(Array.isArray(c.bankAccounts)&&c.bankAccounts.length<=50,"Check supplier accounts");
+            fields.bankAccounts=c.bankAccounts.map(a=>{
+              const bank=name(a.bank),number=String(a.number||"").replace(/[ -]/g,"");
+              check(bank.length<=80 && /^\+?\d{4,32}$/.test(number),"Check account or wallet number");
+              const holderName=String(a.holderName||a.accountHolder||a.holder||"").trim().slice(0,160);
+              return {bank,number,...(holderName?{holderName}:{}),...(a.id?{id:a.id}:{})};
+            });
+            check(new Set(fields.bankAccounts.map(a=>a.bank.toLowerCase()+"|"+a.number)).size===fields.bankAccounts.length,"Duplicate supplier account");
+          }
+          if (supplierId) {
+            const current = find(s.suppliers, supplierId);
             const changed = (keys) => keys.some((k) => (current[k] ?? "") !== (fields[k] ?? ""));
             if (changed(["name", "phone", "email", "address", "category", "notes"])) requirePerm("suppliers.edit.basic");
             if ((current.tin ?? "") !== fields.tin) requirePerm("suppliers.edit.tax");
@@ -2189,7 +2284,19 @@ function create(file, draft = null) {
             Object.assign(current, fields);
           } else {
             requirePerm("suppliers.create");
-            add(s.suppliers, fields);
+            const created=add(s.suppliers, fields);
+            supplierId=created.id;
+          }
+          if(c.miniChanges?.length){
+            requirePerm("suppliers.edit.materials");
+            const supplier=find(s.suppliers,supplierId);
+            check(Array.isArray(c.miniChanges) && c.miniChanges.length<=100,"Check mini materials");
+            for(const change of c.miniChanges){
+              const old=s.miniMaterials?.find(m=>m.id===+change.miniId);
+              check((!change.miniId || old?.supplierId===supplier.id) &&
+                (change.remove || supplier.materialIds?.includes(+change.materialId)),"Choose this supplier’s material");
+              require("./mini-materials").save(s,{...change,supplierId:supplier.id},money);
+            }
           }
           break;
         }
@@ -2379,9 +2486,13 @@ function create(file, draft = null) {
               offlineHours <= 168,
             "Check VAT, labels, return caps and offline hours",
           );
+          if(c.companyTin)check(/^\d{10}$/.test(String(c.companyTin).trim().replace(/[ -]/g,"")),"Enter the 10-digit company TIN");
           s.settings = {
             ...require("./tickets").progressSettings(s.settings,c,d),
             company: name(c.company),
+            companyAddress: String(c.companyAddress ?? s.settings.companyAddress ?? "").trim().slice(0,250),
+            companyTin: String(c.companyTin ?? s.settings.companyTin ?? "").trim().replace(/[ -]/g,"").slice(0,30),
+            companyName: String(c.companyName ?? s.settings.companyName ?? "").trim().slice(0,160),
             invoice: name(c.invoice),
             other: name(c.other),
             vat: String(c.vat),
@@ -2541,8 +2652,9 @@ function create(file, draft = null) {
             }
             const i = find(s.stock, a.itemId);
             movement(i.id, -q, "Supplier return " + ref + " · " + reason,ref,b.supplier);
-            const value = fifo.consume(s, i, q).value;
+            const {value,layers} = fifo.consume(s, i, q);
             rows.push({
+              ...(b.purchaseType?{returnedLayers:layers.map(({batchId,qty})=>({batchId,qty}))}:{}),
               allocIndex: idx,
               itemId: i.id,
               name: i.name,
@@ -3585,7 +3697,7 @@ function create(file, draft = null) {
         case "purchase": {
           need("purchases");
           const invoice = c.invoice;
-          let ref = purchaseRef(invoice, c.ref);
+          let ref = flow?.post && invoice==="Invoice" && !c.ref ? "" : purchaseRef(invoice, c.ref);
           const supplierRec = takeSupplier(c);
           let supplier = supplierRec.name,
             tin = supplierRec.tin || String(c.tin || "").trim();
@@ -3594,7 +3706,7 @@ function create(file, draft = null) {
           check(
             !s.purchases.some(
               (x) =>
-                x.ref === ref &&
+                ref && x.ref === ref &&
                 ((tin && x.tin === tin) ||
                   x.supplier.toLowerCase() === supplier.toLowerCase()) &&
                 x.state !== "Reversed",
@@ -3703,6 +3815,10 @@ function create(file, draft = null) {
             extraction.postedAt = new Date().toISOString();
           }
           flow?.after(batch);
+          if(batch.purchaseType) for(const [line,a] of allocations.entries()){
+            const layer=s.batches.find(x=>x.id===a.batchId);
+            if(layer)layer.origin={purchaseId:batch.id,type:batch.purchaseType,batchId:layer.id,line:line+1};
+          }
           const variance=flow?.payment?.difference||0;
           if(variance){
             let code=s.paymentDifferenceAccount;
@@ -3736,6 +3852,14 @@ function create(file, draft = null) {
           need("purchases");
           const b = find(s.purchases, c.id);
           check(b.state !== "Reversed", "Reversed purchases cannot take documents");
+          if(b.purchaseType==="Pending documents" || b.documentsCompletedAt){
+            check(u.role==="Finance & Accounting","Finance & Accounting required for additional documents");
+            check(c.kind!=="Invoice","Use Complete documents for a receipt");
+          }
+          if(b.purchaseType){
+            const reserve=(b.purchaseType==="Pending documents"?3:0)+Number(b.slipStatus!=="Bank slip attached")+Number(b.checkStatus==="Pending")+(b.purchaseType==="Purchase voucher"?["Seller ID front","Seller ID back"].filter(k=>!b.documents.some(x=>x.kind===k)).length:0);
+            check((b.documents||[]).length<20-reserve,"Reserve space for missing payment documents");
+          }
           if(["Bank slip pending","Bank slip in review"].includes(b.slipStatus))
             check((b.documents||[]).length<19,"Reserve the final document slot for the bank slip");
           const kind = String(c.kind || "Other");
@@ -3826,7 +3950,7 @@ function create(file, draft = null) {
             ...reverseStock,
             [1090, -b.vat],
             ...(b.payment?.difference?[[b.differenceAccount,-b.payment.difference]]:[]),
-            [settlementAccount, b.payment?.actual??(b.net + b.vat)],
+            [settlementAccount, (b.payment?.difference ? b.payment.actual : (b.net + b.vat))],
           ]);
           b.reversedJournalId = reversal.id;
           break;
@@ -5422,7 +5546,7 @@ function create(file, draft = null) {
             createdAt: asset.created_at,
             data: Buffer.from(asset.bytes).toString("base64"),
           }));
-        const savedDocs=new Set([...s.purchases,...(s.purchaseReviews||[])].flatMap(x=>[x.invoiceId,...(x.documents||[]).map(f=>f.fileId)]).filter(Boolean));
+        const savedDocs=new Set([...s.purchases,...(s.purchaseReviews||[]).flatMap(q=>[q,...(q.previousSubmissions||[])])].flatMap(x=>[x.invoiceId,...(x.documents||[]).map(f=>f.fileId)]).filter(Boolean));
         const docQuery=db.prepare("SELECT * FROM purchase_files WHERE id=?");
         const purchaseFiles=[...savedDocs].map(id=>docQuery.get(id)).filter(Boolean).map(({bytes,...row})=>({...row,data:Buffer.from(bytes).toString("base64")}));
         const info = writeEncryptedBackup(
@@ -5510,6 +5634,18 @@ function create(file, draft = null) {
     }
     if(admin || (u.role==="Supervisor" && hasAction("fixedAsset")))
       out.fixedAssets=fixedAssets.project(s,admin,user);
+    if(admin || (u.role==="Supervisor" && hasAction("fixedAsset"))){
+      out.productDamage=require("./station-audit").productDamageCatalog(s,out.day,user);
+      out.materialCategories=s.materialCategories||[];
+    }
+    if(admin || (u.role==="Supervisor" && hasAction("fixedAsset")) || (u.role==="Main cashier" && hasAction("refund"))){
+      out.fixedCashRequests=(s.fixedAssets?.events||[]).filter(e=>e.kind==="Damage" && e.route==="cash" && e.state==="Pending")
+        .slice().reverse().map(e=>{
+          const unit=e.unit||fixedAssets.price(s,e.fixedId);
+          return {id:e.id,item:e.item,qty:e.qty,location:e.location,unit,amount:unit*e.qty,
+            paidBy:e.paidBy,person:e.person,employee:e.employee,date:e.date,actor:e.actor,note:e.note};
+        });
+    }
     if(u.role==="Supervisor"){
       out.settings={company:s.settings.company};
       delete out.template;
@@ -5648,12 +5784,13 @@ function create(file, draft = null) {
     }
     if(inv.stores.length||stationWorkspaceId||butcherInventory||hasView("stock","request","purchases","products","close")||hasAction("purchase","request","order","transfer","approveRequest")||hasPerm("inventory.materials.view","inventory.request.view")){
       const canSeeCost = admin || inv.access.cost || hasAction("materialPrice") || hasPerm("inventory.materials.cost.view");
-      out.materials = (s.materials||[]).filter(m=>!m.retired && (u.role==="F&B" || inv.stores.some(loc=>inv.access[loc]==="write")) && !stock.some(i=>i.materialId===m.materialId) && categoryVisibility.materialAllowed(s, visibilityTarget, m)).map(m=>{
+      out.materials = (s.materials||[]).filter(m=>!m.retired && (u.role==="Stock" || u.role==="F&B" || inv.stores.some(loc=>inv.access[loc]==="write")) && !stock.some(i=>i.materialId===m.materialId) && categoryVisibility.materialAllowed(s, visibilityTarget, m)).map(m=>{
         const {stockLimits,...visible}=m;
         const {buyingPrice,buyingPriceExact,buyingPriceFactor,buyingUnit,...basic}=visible;
-        return canSeeCost?visible:basic;
+        return canSeeCost || u.role==="Stock"?visible:basic;
       });
       if(u.role==="Stock"){
+        out.purchaseCatalog=out.materials;
         out.materials=[];
         out.storeDispatch=inventory.rights(u,s).Store!=="read" && hasAction("transfer");
       }
@@ -5763,7 +5900,7 @@ function create(file, draft = null) {
         .filter(t => u.role==="Stock" ? t.from==="Store" || t.to==="Store" : visibleStore(t.to) || visibleStore(t.from) || (t.actor === user && visibleStore(t.from)))
         .map(t => ({
           ...t,
-          lines: (t.lines || []).map(({ value, ...line }) => canSeeValue ? { ...line, value } : line),
+          lines: (t.lines || []).map(({ value, sourceLayers, ...line }) => canSeeValue ? { ...line, value } : line),
         }));
     }
     const ticketsAllowed = u.role!=="F&B" && !(u.role === "Bar" || (out.stationBoard && out.stationBoard.kind === "custom"));
@@ -5921,7 +6058,8 @@ function create(file, draft = null) {
       out.purchasePaymentAccount = s.purchasePaymentAccount || null;
       out.supplierCreditAccount = s.supplierCreditAccount || null;
     }
-    if(hasAction("purchase","purchaseDoc"))out.purchaseReviews=(s.purchaseReviews||[]).filter(q=>admin||q.actor===user);
+    if(u.role==="Stock")out.suppliers=s.suppliers.filter(x=>x.active).map(({id,name,active,materialIds})=>({id,name,active,materialIds}));
+    if(u.role==="Stock" || hasAction("purchase","purchaseDoc"))out.purchaseReviews=(s.purchaseReviews||[]).filter(q=>admin||q.actor===user||(u.role==="F&B" && q.workflow===1));
     out.agentModel=s.gemini?.agentModel||require("./purchase-reader").defaultAgent;
     out.geminiEnabled = !!s.gemini;
     out.geminiProvider = s.gemini?.provider || (s.gemini ? "gemini" : "");
@@ -5948,7 +6086,9 @@ function create(file, draft = null) {
       hasAction("supplier", "order", "receiveOrder") ||
       (hasView("purchases") || hasAction("purchase", "asset"))
     )
-      out.suppliers = s.suppliers;
+      out.suppliers = admin || u.role==="F&B" || hasAction("supplier") ? s.suppliers :
+        s.suppliers.map(({bankAccounts,...supplier})=>supplier);
+    if(out.suppliers)out.supplierCategories=supplierCategories.list(s);
     if (
       hasView("orders") ||
       hasAction("order", "approveOrder", "receiveOrder", "cancelOrder")
@@ -5988,7 +6128,7 @@ function create(file, draft = null) {
     if(admin||u.role==="F&B")out.categoryVisibility=structuredClone(s.categoryVisibility||{version:1,hidden:{}});
     out.units = s.units || [];
     out.packTrees = s.packTrees || [];
-    if(admin || u.role==="Finance & Accounting")out.miniMaterials=require("./mini-materials").list(s);
+    if(admin || u.role==="Stock" || hasAction("purchase","supplier") || u.role==="Finance & Accounting")out.miniMaterials=require("./mini-materials").list(s);
     if (admin || hasView("settings", "tables", "products"))
       out.menuSite = menu.publicSiteSettings(s.menuSite);
     if (

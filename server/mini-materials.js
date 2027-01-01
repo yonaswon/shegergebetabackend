@@ -18,12 +18,12 @@ function save(s,c,money) {
   }
   const name=String(c.name||"").trim(),unit=String(c.unit||"").trim();
   ensure(name && name.length<=120 && unit && unit.length<=40,"Enter name and unit");
-  ensure(!rows.some(m=>!m.deleted && m!==old && units.norm(m.name)===units.norm(name)),
+  ensure(!rows.some(m=>!m.deleted && m!==old && (m.supplierId||null)===(c.supplierId||old?.supplierId||null) && units.norm(m.name)===units.norm(name)),
     "Mini material name already used");
   const conversion=Number(c.conversion);
   ensure(conversion>0 && /^\d{1,7}(\.\d{1,6})?$/.test(String(c.conversion)),"Enter the conversion to "+parent.unit);
   const id=old?.id ?? -(1000000000+rows.length+1);
-  const m={id,materialId:-id,parentId:parent.materialId,parentUnit:parent.unit,
+  const m={id,supplierId:c.supplierId||old?.supplierId||null,materialId:-id,parentId:parent.materialId,parentUnit:parent.unit,
     name,unit,conversion,allowDecimal:c.allowDecimal===true,packs:[],
     aliases:String(c.aliases||"").split(",").map(x=>x.trim()).filter(Boolean).slice(0,30)};
   units.applyPackTree(s,m,+c.packTree||null);

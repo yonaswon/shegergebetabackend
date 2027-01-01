@@ -19,6 +19,8 @@ const ENRICHMENT_QUEUE_LIMIT = 5000;
 const ENRICHMENT_DELAY_MS = Number(process.env.SG_SMS_ENRICH_DELAY_MS || 250);
 const PARSED_SCHEMA_VERSION = 2;
 const READ_ROLES = new Set(["Admin", "Finance & Accounting"]);
+const TRACKED_BANKS = ["cbe", "telebirr"];
+const TRACKED_BANK_SET = new Set(TRACKED_BANKS);
 
 function resolveDbPath() {
   if (process.env.SG_SMS_DB) return process.env.SG_SMS_DB;
@@ -56,6 +58,11 @@ function openDb() {
     "create index if not exists idx_sms_tx_occurred on sms_transactions(occurred_at);",
     "create index if not exists idx_sms_tx_ref on sms_transactions(reference);",
     "create table if not exists sms_link_cache (url text primary key, status text not null, http_status integer, fetched_at text not null, details_json text);",
+    "create table if not exists sms_meta (key text primary key, value text);",
+    "create table if not exists sms_uploads (id text primary key, source_id text, received integer default 0, stored integer default 0, duplicates integer default 0, ignored integer default 0, invalid integer default 0, enrichment_queued integer default 0, status text not null, created_at text not null, completed_at text);",
+    "create table if not exists sms_links (message_id integer primary key, purchase_id integer, payment_id integer, state text not null default 'unlinked', category text, reason text, linked_by text, linked_at text, created_at text not null);",
+    "create index if not exists idx_sms_links_purchase on sms_links(purchase_id);",
+    "create unique index if not exists idx_sms_links_unique_purchase on sms_links(purchase_id, payment_id) where purchase_id is not null;",
   ].join("\n"));
   dbCache = db;
   dbFileCache = file;
@@ -69,6 +76,44 @@ function openDb() {
 }
 
 function nowIso() { return new Date().toISOString(); }
+function getMeta(db, key) {
+  const row = db.prepare("select value from sms_meta where key=?").get(key);
+  return row ? row.value : null;
+}
+function setMeta(db, key, value) {
+  if (value == null) db.prepare("delete from sms_meta where key=?").run(key);
+  else db.prepare("insert into sms_meta(key,value) values(?,?) on conflict(key) do update set value=excluded.value").run(key, String(value));
+}
+function trackingStartMs(db = openDb()) {
+  const raw = getMeta(db, "tracking_start");
+  const ms = raw ? Date.parse(raw) : NaN;
+  return Number.isFinite(ms) ? ms : null;
+}
+function trackingSettings({ db = openDb() } = {}) {
+  const start = getMeta(db, "tracking_start");
+  return {
+    ok: true,
+    trackingStart: start || null,
+    updatedBy: getMeta(db, "tracking_start_by") || null,
+    updatedAt: getMeta(db, "tracking_start_at") || null,
+    requiredBanks: [...TRACKED_BANKS],
+    bankNames: { cbe: "CBE", telebirr: "telebirr" },
+    history: (() => { try { return JSON.parse(getMeta(db, "tracking_start_history") || "[]"); } catch { return []; } })(),
+  };
+}
+function setTrackingStart({ user, role, command = {} }) {
+  if (role !== "Admin") return { error: "Administrator required" };
+  const db = openDb();
+  const now = nowIso();
+  const previous = getMeta(db, "tracking_start");
+  const history = (() => { try { return JSON.parse(getMeta(db, "tracking_start_history") || "[]"); } catch { return []; } })();
+  history.push({ previous: previous || null, trackingStart: now, actor: user, at: now });
+  setMeta(db, "tracking_start", now);
+  setMeta(db, "tracking_start_by", user);
+  setMeta(db, "tracking_start_at", now);
+  setMeta(db, "tracking_start_history", JSON.stringify(history.slice(-20)));
+  return trackingSettings({ db });
+}
 function sha256(value) { return crypto.createHash("sha256").update(String(value)).digest("hex"); }
 function cleanText(value, max) { return String(value == null ? "" : value).trim().slice(0, max || 65535); }
 
@@ -133,6 +178,8 @@ function sourceStatus({ user, role, command = {} }) {
     ok: true,
     sources,
     enrichmentQueue: { pending: enrichmentQueue.length, active: enrichmentActive },
+    tracking: trackingSettings({ db }),
+    uploads: db.prepare("select * from sms_uploads order by created_at desc limit 10").all().map(u => ({ id: u.id, sourceId: u.source_id, received: u.received, stored: u.stored, duplicates: u.duplicates, ignored: u.ignored, invalid: u.invalid, enrichmentQueued: u.enrichment_queued, status: u.status, createdAt: u.created_at, completedAt: u.completed_at })),
     readRoles: [...READ_ROLES],
   };
 }
@@ -489,9 +536,14 @@ function ingest(token, payload) {
   if (messages.length > 500) return { error: "Too many SMS messages in one batch (max 500)" };
   const allowEnrich = input.enrich !== false;
   const now = nowIso();
+  const startMs = trackingStartMs(db);
+  const batchId = cleanText(input.batchId || input.batch_id || crypto.randomUUID(), 120) || crypto.randomUUID();
+  db.prepare("insert into sms_uploads(id,source_id,status,created_at) values(?,?,?,?) on conflict(id) do update set source_id=excluded.source_id, status='uploading', created_at=excluded.created_at")
+    .run(batchId, source.id, "uploading", now);
   const results = [];
-  const counts = { received: messages.length, stored: 0, duplicates: 0, ignored: 0, invalid: 0, transactions: 0, notices: 0, enrichmentQueued: 0 };
+  const counts = { received: messages.length, stored: 0, duplicates: 0, ignored: 0, invalid: 0, transactions: 0, notices: 0, enrichmentQueued: 0, beforeTrackingStart: 0 };
   const selectDedupe = db.prepare("select id, kind, enrichment_status from sms_messages where dedupe_key=?");
+  const queueCandidates = [];
   for (let index = 0; index < messages.length; index++) {
     const raw = messages[index] || {};
     const sender = cleanText(raw.sender || raw.address || "", 120);
@@ -526,7 +578,17 @@ function ingest(token, payload) {
       : null;
     const link = parsed.link || null;
     const canEnrich = allowEnrich && link && links.isAllowedHost(link) && parsed.enrichmentNeeded !== false;
-    const enrichmentStatus = canEnrich ? "queued" : "none";
+    const eventMs = timestampMs != null ? timestampMs : Date.parse(parsed.occurredAt || now);
+    const tracked = startMs == null || (Number.isFinite(eventMs) ? eventMs >= startMs : true);
+    if (!tracked) {
+      parsed.tracked = false;
+      parsed.trackingStatus = "before_tracking_start";
+      counts.beforeTrackingStart++;
+    } else {
+      parsed.tracked = true;
+      parsed.trackingStatus = "tracked";
+    }
+    const enrichmentStatus = !tracked ? "before_tracking_start" : canEnrich ? "pending" : "none";
     const insertSql = "insert into sms_messages(dedupe_key,external_id,source_id,sender,body,body_hash,sms_timestamp_ms,received_at,bank_key,bank_id,kind,status,category,direction,amount,balance,fee,vat,total_amount,account_number,reference,counterparty,link,pattern_id,parsed_json,enrichment_status,created_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
     const messageId = Number(db.prepare(insertSql).run(
       dedupeKey, externalId, source.id, sender, body, sha256(body), timestampMs, parsed.occurredAt || now,
@@ -543,17 +605,31 @@ function ingest(token, payload) {
     } else {
       counts.notices++;
     }
-    let queued = false;
-    if (canEnrich && enqueueEnrichment(messageId)) {
-      queued = true;
-      counts.enrichmentQueued++;
-    } else if (canEnrich) {
-      db.prepare("update sms_messages set enrichment_status=? where id=?").run("skipped_backlog", messageId);
+    if (canEnrich && tracked && parsed.kind === "transaction" && ["credit", "debit"].includes(parsed.direction)) {
+      queueCandidates.push({ messageId, timestampMs: Number.isFinite(eventMs) ? eventMs : 0, bankKey: parsed.bankKey || "", resultIndex: results.length });
     }
     counts.stored++;
-    results.push({ index, status: "stored", messageId, enrichmentQueued: queued, parsed: { ...resultSummary(parsed), matched: undefined } });
+    results.push({ index, status: "stored", messageId, enrichmentQueued: false, trackingStatus: parsed.trackingStatus, parsed: { ...resultSummary(parsed), matched: undefined } });
   }
-  return { ok: true, source: { id: source.id, label: source.label, role: source.role }, results, counts };
+  // Bulk upload is fully stored before any bank receipt link is fetched.
+  // Fetch tracked credits/money-out messages in bank timestamp order.
+  queueCandidates.sort((a, b) => (a.timestampMs - b.timestampMs) || (a.messageId - b.messageId));
+  for (const candidate of queueCandidates) {
+    if (!TRACKED_BANK_SET.has(candidate.bankKey)) {
+      db.prepare("update sms_messages set enrichment_status=? where id=?").run("skipped_bank", candidate.messageId);
+      continue;
+    }
+    if (enqueueEnrichment(candidate.messageId)) {
+      db.prepare("update sms_messages set enrichment_status='queued' where id=?").run(candidate.messageId);
+      counts.enrichmentQueued++;
+      if (results[candidate.resultIndex]) results[candidate.resultIndex].enrichmentQueued = true;
+    } else {
+      db.prepare("update sms_messages set enrichment_status='skipped_backlog' where id=?").run(candidate.messageId);
+    }
+  }
+  db.prepare("update sms_uploads set received=?,stored=?,duplicates=?,ignored=?,invalid=?,enrichment_queued=?,status='completed',completed_at=? where id=?")
+    .run(counts.received, counts.stored, counts.duplicates, counts.ignored, counts.invalid, counts.enrichmentQueued, nowIso(), batchId);
+  return { ok: true, batchId, source: { id: source.id, label: source.label, role: source.role }, results, counts, trackingStart: startMs == null ? null : new Date(startMs).toISOString() };
 }
 function permissionAllowed({ role, permissionKeys }, key) {
   if (role === "Admin") return true;
@@ -627,7 +703,7 @@ function redactSensitiveText(text) {
     )
     .replace(/\b\d{4,8}\b/g, "••••");
 }
-function messageSummary(row, { bodyAllowed = false, sensitiveAllowed = false, light = false } = {}) {
+function messageSummary(row, { bodyAllowed = false, sensitiveAllowed = false, light = false, trackingStart = null, purchaseLink = null } = {}) {
   const parsed = JSON.parse(row.parsed_json || "{}");
   const sensitive = isSensitiveCategory(row.category);
   const ts = row.sms_timestamp_ms ?? null;
@@ -678,6 +754,11 @@ function messageSummary(row, { bodyAllowed = false, sensitiveAllowed = false, li
     hasLink: !!row.link,
     enrichmentStatus: row.enrichment_status,
     enrichedAt: row.enriched_at,
+    uploadStatus: row.source_id ? "uploaded" : "local",
+    trackingStatus: parsed.trackingStatus || (trackingStart != null && ts != null && ts < trackingStart ? "before_tracking_start" : "tracked"),
+    linkReferenceHint: parsed.linkReferenceHint || null,
+    connectionStatus: purchaseLink ? purchaseLink.state : "unlinked",
+    purchaseLink: purchaseLink ? { state: purchaseLink.state, purchaseId: purchaseLink.purchase_id, paymentId: purchaseLink.payment_id, category: purchaseLink.category || null, reason: purchaseLink.reason || null, linkedBy: purchaseLink.linked_by || null, linkedAt: purchaseLink.linked_at || null } : null,
     isSensitive: sensitive,
     rawBodyAvailable: bodyAllowed,
   };
@@ -704,6 +785,12 @@ function listMessages({ user, role, command = {}, permissionKeys = null }) {
   const args = [];
   const hasFilters = ["direction", "kind", "bankKey", "category", "from", "to"].some((k) => command[k] && command[k] !== "all") || !!command.search;
   if (hasFilters && !canFilter && !canSearch) return { error: "Permission denied" };
+  if (!command.includeAllBanks) where.push("bank_key in ('cbe','telebirr')");
+  if (command.unlinked === true) where.push("id not in (select message_id from sms_links where state='linked')");
+  if (command.trackedOnly === true) {
+    const start = trackingStartMs(db);
+    if (start != null) { where.push(smsTimestampExpr() + " >= ?"); args.push(start); }
+  }
   if (command.bankKey && command.bankKey !== "all") { where.push("bank_key=?"); args.push(String(command.bankKey)); }
   if (command.kind && command.kind !== "all") { where.push("kind=?"); args.push(String(command.kind)); }
   if (command.direction && command.direction !== "all") {
@@ -745,12 +832,21 @@ function listMessages({ user, role, command = {}, permissionKeys = null }) {
   const hasMore = rows.length > limit;
   if (hasMore) rows.length = limit;
   const light = command.light === true;
+  const tracking = trackingSettings({ db });
+  const startMs = trackingStartMs(db);
+  const linkMap = new Map();
+  if (rows.length) {
+    const placeholders = rows.map(() => "?").join(",");
+    for (const link of db.prepare("select * from sms_links where message_id in (" + placeholders + ")").all(...rows.map(r => r.id))) linkMap.set(link.message_id, link);
+  }
   const messages = rows.map((row) => messageSummary(row, {
     bodyAllowed: canBody && !!command.includeBody,
     sensitiveAllowed: canSensitive,
     light,
+    trackingStart: startMs,
+    purchaseLink: linkMap.get(row.id) || null,
   }));
-  const result = { ok: true, messages, page: { limit, hasMore, nextBeforeId: hasMore ? rows.at(-1).id : null } };
+  const result = { ok: true, messages, page: { limit, hasMore, nextBeforeId: hasMore ? rows.at(-1).id : null }, tracking };
   if (command.includeBody) result.includesBody = canBody;
   if (canSummary) {
     const today = addisDayString();
@@ -796,12 +892,14 @@ function getMessage({ user, role, command = {}, permissionKeys = null }) {
   if (!row) return { error: "SMS message not found" };
   const canBody = permissionAllowed(ctx, "bank_sms.messages.body.view");
   const canSensitive = permissionAllowed(ctx, "bank_sms.messages.sensitive.view");
-  const out = messageSummary(row, { bodyAllowed: canBody, sensitiveAllowed: canSensitive, light: false });
+  const tracking = trackingSettings({ db });
+  const purchaseLink = db.prepare("select * from sms_links where message_id=?").get(id) || null;
+  const out = messageSummary(row, { bodyAllowed: canBody, sensitiveAllowed: canSensitive, light: false, trackingStart: trackingStartMs(db), purchaseLink });
   out.body = canBody ? (out.isSensitive && !canSensitive ? redactSensitiveText(row.body) : row.body) : undefined;
   if (!canBody) out.bodyRestricted = true;
   out.sensitiveRedacted = out.isSensitive && !canSensitive;
   out.enrichment = (() => { try { return JSON.parse(row.enrichment_json || "null"); } catch { return null; } })();
-  return { ok: true, message: out };
+  return { ok: true, message: out, tracking };
 }
 
 async function requestEnrich({ user, role, command = {}, permissionKeys = null }) {
@@ -818,6 +916,146 @@ async function requestEnrich({ user, role, command = {}, permissionKeys = null }
   return { ok: true, results: out };
 }
 
+function linkRow(db, messageId) {
+  return db.prepare("select * from sms_links where message_id=?").get(messageId) || null;
+}
+function linkTransaction({ user, role, command = {}, permissionKeys = null, state = null }) {
+  const allowed = role === "Admin" || role === "Finance & Accounting";
+  if (!allowed) return { error: "Permission denied" };
+  const db = openDb();
+  const messageId = Number(command.messageId ?? command.id);
+  const purchaseId = Number(command.purchaseId);
+  if (!Number.isFinite(messageId) || !Number.isFinite(purchaseId)) return { error: "Provide an SMS message and purchase" };
+  const message = db.prepare("select * from sms_messages where id=?").get(messageId);
+  if (!message) return { error: "SMS message not found" };
+  if (message.kind !== "transaction") return { error: "Only transaction messages can connect to a purchase" };
+  if (message.direction !== "credit") return { error: "Only credited payments can connect to a purchase" };
+  const existing = linkRow(db, messageId);
+  if (existing && existing.state === "linked") return { error: "This SMS transaction is already connected" };
+  if (existing && existing.state === "classified") return { error: "This SMS transaction has already been classified" };
+  const purchase = state && Array.isArray(state.purchases) ? state.purchases.find(p => p.id === purchaseId) : null;
+  if (state && !purchase) return { error: "Purchase not found" };
+  if (purchase && purchase.state === "Reversed") return { error: "Reversed purchases cannot connect to an SMS transaction" };
+  let paymentId = command.paymentId != null ? Number(command.paymentId) : null;
+  if (paymentId == null && purchase) {
+    const payments = Array.isArray(purchase.payments) ? purchase.payments : purchase.payment ? [purchase.payment] : [];
+    paymentId = payments.length ? (payments.at(-1).id || payments.length) : null;
+  }
+  if (purchase) {
+    const duplicate = db.prepare("select * from sms_links where state='linked' and purchase_id=? and message_id<>? and (payment_id is ? or payment_id=?)")
+      .get(purchaseId, messageId, paymentId, paymentId);
+    if (duplicate) return { error: "This purchase payment is already connected to another SMS transaction" };
+  }
+  const messageRef = canonicalReference(message.reference);
+  if (messageRef && state && Array.isArray(state.purchases)) {
+    for (const other of state.purchases) {
+      if (!other || other.id === purchaseId || other.state === "Reversed") continue;
+      const payments = Array.isArray(other.payments) && other.payments.length ? other.payments : other.payment ? [other.payment] : [];
+      if (payments.some(p => canonicalReference(p.reference) === messageRef)) {
+        return { error: "Transaction ID already recorded ? Open purchase #" + other.id };
+      }
+    }
+  }
+  const now = nowIso();
+  db.prepare("insert into sms_links(message_id,purchase_id,payment_id,state,category,reason,linked_by,linked_at,created_at) values(?,?,?,'linked',null,?,?,?,?) on conflict(message_id) do update set purchase_id=excluded.purchase_id,payment_id=excluded.payment_id,state='linked',category=null,reason=excluded.reason,linked_by=excluded.linked_by,linked_at=excluded.linked_at")
+    .run(messageId, purchaseId, paymentId, cleanText(command.reason || "", 300) || null, user, now, now);
+  return { ok: true, link: { messageId, purchaseId, paymentId, state: "linked", linkedBy: user, linkedAt: now } };
+}
+function classifyTransaction({ user, role, command = {} }) {
+  if (role !== "Admin") return { error: "Administrator required" };
+  const db = openDb();
+  const messageId = Number(command.messageId ?? command.id);
+  if (!Number.isFinite(messageId)) return { error: "Provide an SMS message id" };
+  const message = db.prepare("select * from sms_messages where id=?").get(messageId);
+  if (!message) return { error: "SMS message not found" };
+  if (message.kind !== "transaction") return { error: "Only transaction messages can be classified" };
+  const existing = linkRow(db, messageId);
+  if (existing && existing.state === "linked") return { error: "Connected transactions cannot be classified" };
+  const category = cleanText(command.category || "Other", 80) || "Other";
+  const reason = cleanText(command.reason || "", 300);
+  if (!reason) return { error: "Give a reason for classifying this transaction" };
+  const now = nowIso();
+  db.prepare("insert into sms_links(message_id,purchase_id,payment_id,state,category,reason,linked_by,linked_at,created_at) values(?,null,null,'classified',?,?,?,?,?) on conflict(message_id) do update set state='classified',category=excluded.category,reason=excluded.reason,linked_by=excluded.linked_by,linked_at=excluded.linked_at")
+    .run(messageId, category, reason, user, now, now);
+  return { ok: true, classification: { messageId, category, reason, state: "classified", classifiedBy: user, classifiedAt: now } };
+}
+function canonicalReference(value) {
+  return String(value ?? "").normalize("NFKC").toUpperCase().replace(/[^A-Z0-9]+/g, "");
+}
+function matchPurchases({ user, role, command = {}, permissionKeys = null, state = null }) {
+  const allowed = role === "Admin" || role === "Finance & Accounting" || role === "F&B"
+    || (Array.isArray(permissionKeys) && permissionKeys.includes("bank_sms.messages.view"));
+  if (!allowed) return { error: "Permission denied" };
+  if (!state) return { error: "Workspace state is unavailable" };
+  const db = openDb();
+  const messageId = command.messageId != null ? Number(command.messageId) : null;
+  let target = null;
+  if (messageId != null) {
+    const row = db.prepare("select * from sms_messages where id=?").get(messageId);
+    if (!row) return { error: "SMS message not found" };
+    target = { id: row.id, reference: row.reference, amount: row.amount, direction: row.direction, bankKey: row.bank_key, counterparty: row.counterparty, occurredAt: row.occurred_at };
+  } else {
+    target = { reference: command.reference || null, amount: command.amount ?? null, bankKey: command.bankKey || null, direction: command.direction || "credit" };
+  }
+  const targetRef = canonicalReference(target.reference);
+  const linkedElsewhere = new Set();
+  for (const link of db.prepare("select * from sms_links where state='linked'").all()) if (link.message_id !== messageId) linkedElsewhere.add(link.purchase_id);
+  const candidates = [];
+  for (const b of state.purchases || []) {
+    if (!b || b.state === "Reversed" || linkedElsewhere.has(b.id)) continue;
+    const payments = Array.isArray(b.payments) ? b.payments : b.payment ? [b.payment] : [];
+    let score = 0;
+    const reasons = [];
+    const refs = [b.ref, b.invoiceReference, ...payments.map(p => p.reference)].filter(Boolean);
+    if (targetRef && refs.some(r => canonicalReference(r) === targetRef)) { score += 100; reasons.push("Reference matches"); }
+    const total = Number(b.net || 0) + Number(b.vat || 0);
+    const amount = Number(target.amount || 0) * 100;
+    if (amount > 0 && (Math.abs(total - amount) < 1 || payments.some(p => Math.abs(Number(p.amount || 0) - amount) < 1))) { score += 40; reasons.push("Amount matches"); }
+    const targetName = canonicalReference(target.counterparty);
+    const supplier = (state.suppliers || []).find(x => x.id === +b.supplierId);
+    const names = [supplier?.name, ...(supplier?.bankAccounts || []).map(a => a.holderName)].filter(Boolean).map(canonicalReference);
+    if (targetName && names.some(n => n && (n === targetName || n.includes(targetName) || targetName.includes(n)))) { score += 20; reasons.push("Receiver name matches"); }
+    if (score > 0) candidates.push({ purchaseId: b.id, supplier: b.supplier, ref: b.ref, amount: total, paid: Number(b.paidAmount || 0), balanceDue: Math.max(0, total - Number(b.paidAmount || b.payment?.amount || 0)), purchaseType: b.purchaseType, score, reasons });
+  }
+  candidates.sort((a, b) => b.score - a.score || b.purchaseId - a.purchaseId);
+  return { ok: true, target, candidates: candidates.slice(0, 20) };
+}
+function autoLinkReference({ reference, purchaseId, paymentId = null, user = "system", purchase = null }) {
+  const ref = canonicalReference(reference);
+  if (!ref || !purchaseId) return { ok: true, linked: false };
+  const db = openDb();
+  const startMs = trackingStartMs(db);
+  const rows = db.prepare("select id, reference, direction, parsed_json, sms_timestamp_ms from sms_messages where kind='transaction' and direction='credit' and reference is not null order by id desc limit 500").all();
+  const match = rows.find(row => canonicalReference(row.reference) === ref && !linkRow(db, row.id) && (startMs == null || row.sms_timestamp_ms == null || row.sms_timestamp_ms >= startMs));
+  if (!match) return { ok: true, linked: false };
+  const existing = db.prepare("select * from sms_links where state='linked' and purchase_id=? and payment_id is ? and message_id<>?").get(Number(purchaseId), paymentId, match.id);
+  if (existing) return { ok: true, linked: false, reason: "already connected" };
+  const now = nowIso();
+  db.prepare("insert into sms_links(message_id,purchase_id,payment_id,state,category,reason,linked_by,linked_at,created_at) values(?,?,?,'linked',null,?,?,?,?) on conflict(message_id) do nothing")
+    .run(match.id, Number(purchaseId), paymentId, "Auto-connected by transaction reference", user, now, now);
+  return { ok: true, linked: true, messageId: match.id, purchaseId: Number(purchaseId), paymentId };
+}
+function findUnlinkedMatches({ user, role, command = {}, permissionKeys = null }) {
+  const allowed = role === "Admin" || role === "Finance & Accounting" || role === "F&B"
+    || (Array.isArray(permissionKeys) && permissionKeys.includes("bank_sms.messages.view"));
+  if (!allowed) return { error: "Permission denied" };
+  const db = openDb();
+  const ref = canonicalReference(command.reference);
+  const amount = command.amount != null && Number.isFinite(Number(command.amount)) ? Number(command.amount) : null;
+  const rows = db.prepare("select m.* from sms_messages m left join sms_links l on l.message_id=m.id where m.kind='transaction' and m.direction='credit' and (l.message_id is null or l.state='unlinked') order by m.id desc limit 200").all();
+  const matches = [];
+  for (const row of rows) {
+    let score = 0;
+    const reasons = [];
+    if (ref && canonicalReference(row.reference) === ref) { score += 100; reasons.push("Reference matches"); }
+    const rowAmount = Number(row.amount || 0) * 100;
+    if (amount != null && rowAmount > 0 && Math.abs(rowAmount - amount * 100) < 1) { score += 50; reasons.push("Amount matches"); }
+    if (!ref && amount == null) continue;
+    if (score > 0) matches.push({ messageId: row.id, bankKey: row.bank_key, amount: row.amount, reference: row.reference, counterparty: row.counterparty, direction: row.direction, score, reasons, tracked: trackingStartMs(db) == null || (row.sms_timestamp_ms == null || row.sms_timestamp_ms >= trackingStartMs(db)) });
+  }
+  matches.sort((a, b) => b.score - a.score || b.messageId - a.messageId);
+  return { ok: true, matches: matches.slice(0, 20) };
+}
 module.exports = {
   registerSource,
   sourceStatus,
@@ -837,5 +1075,13 @@ module.exports = {
   enqueuePendingEnrichment,
   _resolveDbPath: resolveDbPath,
   _openDb: openDb,
+  trackingSettings,
+  setTrackingStart,
+  trackingStartMs,
+  linkTransaction,
+  classifyTransaction,
+  matchPurchases,
+  autoLinkReference,
+  findUnlinkedMatches,
 };
 

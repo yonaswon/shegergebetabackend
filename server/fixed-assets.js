@@ -51,7 +51,10 @@ function damagePicker(s,user) {
     const available=locations.reduce((n,loc)=>n+counts[loc].count-counts[loc].held,0);
     return {id:item.id,name:item.name,category:item.category,sub:item.sub,counts,available,price:price(s,item.id)};
   });
-  return {items,employees:s.people.filter(p=>p.active).map(({id,name})=>({id,name}))};
+  const history=(s.damageRecoveries||[]).map(({id,date,time,actor,amount,route,items,employee,paidBy})=>({
+    id,date,time,actor,amount,route,items,paidBy,...(actor===user && employee ? {employee} : {})
+  }));
+  return {items,history,employees:s.people.filter(p=>p.active).map(({id,name})=>({id,name}))};
 }
 function apply({s,c,admin,add,check,find,journal,money,u,d,purchase}) {
   const f=s.fixedAssets??={items:[],events:[]};
@@ -101,6 +104,14 @@ function apply({s,c,admin,add,check,find,journal,money,u,d,purchase}) {
   if(c.op==="cashierDamage"){
     check(u.role==="Main cashier" && ["cash","penalty"].includes(c.route),"Main cashier required");
     check(Array.isArray(c.items) && c.items.length && c.items.length<=100,"Choose up to 100 damaged items");
+    let payer;
+    if(c.route==="cash"){
+      check(["employee","customer"].includes(c.paidBy),"Choose who paid for the damage");
+      if(c.paidBy==="employee"){
+        payer=find(s.people,c.person);
+        check(payer.active,"Employee is inactive");
+      }
+    }
     const seen=new Set(), entries=[];
     let total=0;
     for(const row of c.items){
@@ -119,6 +130,8 @@ function apply({s,c,admin,add,check,find,journal,money,u,d,purchase}) {
       items:entries.map(e=>({id:e.id,name:e.item,qty:e.qty,unit:e.unit}))});
     const reason="Asset damage #"+rec.id+" · "+entries.map(e=>e.item+" × "+e.qty).join(", ").slice(0,140);
     if(c.route==="cash"){
+      rec.paidBy=c.paidBy;
+      if(payer) Object.assign(rec,{person:payer.id,employee:payer.name});
       s.accounts[4190]??="Asset damage recovery";
       check(s.accounts[4190]==="Asset damage recovery","Check recovery account");
       rec.journal=journal(reason,[[1010,total],[4190,-total]]).id;
@@ -126,8 +139,26 @@ function apply({s,c,admin,add,check,find,journal,money,u,d,purchase}) {
       penalty(entries[0],total,reason);
       Object.assign(rec,{employee:entries[0].employee,person:entries[0].person,penalty:entries[0].penalty});
     }
-    for(const e of entries)Object.assign(e,{recoveryId:rec.id,employee:rec.employee,person:rec.person,penalty:rec.penalty,amount:e.recovery});
+    for(const e of entries)Object.assign(e,{recoveryId:rec.id,paidBy:rec.paidBy,employee:rec.employee,person:rec.person,penalty:rec.penalty,amount:e.recovery});
     return reason;
+  }
+  if(c.op==="confirmCash"){
+    check(u.role==="Main cashier","Main cashier required");
+    const e=find(f.events,c.id);
+    check(e.kind==="Damage" && e.route==="cash" && e.state==="Pending","Choose a pending cash damage report");
+    const unit=e.unit||price(s,e.fixedId);
+    const total=unit*e.qty;
+    check(unit>0 && Number.isSafeInteger(total) && total>0,"Check the damage total");
+    retire(e);
+    Object.assign(e,{amount:total,recovery:total});
+    s.accounts[4190]??="Asset damage recovery";
+    check(s.accounts[4190]==="Asset damage recovery","Check recovery account");
+    const rec=add(s.damageRecoveries ||= [],{time,amount:total,route:"cash",paidBy:e.paidBy,
+      ...(e.person?{person:e.person,employee:e.employee}:{}),
+      items:[{id:e.id,name:e.item,qty:e.qty,unit}]});
+    rec.journal=journal("Asset damage #"+rec.id+" · "+e.item,[[1010,total],[4190,-total]]).id;
+    Object.assign(e,{recoveryId:rec.id,paidBy:e.paidBy,employee:e.employee,person:e.person});
+    return "Asset damage #"+rec.id;
   }
   if(c.op==="category"){
     check(admin,"Admin required");
@@ -150,6 +181,7 @@ function apply({s,c,admin,add,check,find,journal,money,u,d,purchase}) {
     check(admin,"Admin approval required");
     const e=find(f.events,c.id);
     check(e.state==="Pending" && e.kind==="Damage" && e.actor!==u.user,"Another Admin must review a pending report");
+    check(e.route!=="cash","Cash damage is confirmed by the Main cashier");
     if(c.decision==="Approved")retire(e);
     else {
       check(c.decision==="Rejected","Choose a decision");
@@ -226,7 +258,18 @@ function apply({s,c,admin,add,check,find,journal,money,u,d,purchase}) {
     return "Moved "+qty+" to "+target;
   }
   const e=event({...base,kind:"Damage",estimate,state:"Pending",note:String(c.note||"").trim().slice(0,200)});
-  if(c.route==="penalty"){
+  if(c.route==="cash"){
+    check(["employee","customer"].includes(c.paidBy),"Choose who paid for the damage");
+    let person=null;
+    if(c.paidBy==="employee"){
+      person=find(s.people,c.person);
+      check(person.active,"Employee is inactive");
+    }
+    const unit=price(s,item.id);
+    check(unit>0 && (!c.unit || unit===+c.unit) && Number.isSafeInteger(unit*qty),
+      "Price changed. Refresh and review the cash damage");
+    Object.assign(e,{route:"cash",paidBy:c.paidBy,unit,amount:unit*qty,...(person?{person:person.id,employee:person.name}:{})});
+  }else if(c.route==="penalty"){
     const unit=price(s,item.id);
     check(unit && unit===+c.unit && Number.isSafeInteger(unit*qty),"Price changed. Refresh and review the penalty");
     e.unit=unit;

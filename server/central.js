@@ -106,6 +106,9 @@ if (!process.env.SG_TEST_ROOT && !process.env.SG_DB && (!process.env.SG_PORT || 
 }
 let pending = Buffer.alloc(0);
 let smsPendingEnqueued = false;
+function workstationName() {
+  return String(process.env.SG_WORKSTATION || "").trim().slice(0, 24);
+}
 function officeReplicaFor(user, role, r = store.load()) {
   if(role==="Supervisor")throw Error("Office replica unavailable");
   if(role!=="Admin")delete r.fixedAssets;
@@ -150,10 +153,10 @@ function officeReplicaFor(user, role, r = store.load()) {
 }
 function cashierAssets(r, role, user){
   delete r.miniMaterials;
-  delete r.damageRecoveries;
   if(role==="Main cashier" && accessOf(r,role).actions.includes("refund")){
     r.damagePicker=require("./fixed-assets").damagePicker(r,user);
   }
+  delete r.damageRecoveries;
 }
 function replicaFor(user, role) {
   const r = store.load();
@@ -302,7 +305,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   }
   if (op === "publicMenu") return store.publicMenu(c.table || "");
   if (op === "publicMedia") return store.publicMedia(c.hash || "");
-  if (op === "configured") return { setup: !state };
+  if (op === "configured") return { setup: !state, workstation: workstationName() };
   if (op === "attendanceAgent") return store.agent(c);
   if (op === "setup") {
     store.setup(user, c.password, !!process.env.SG_TEST_ROOT&&c.demo);
@@ -346,23 +349,60 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
     return result;
   }
   const accessKeys=()=>accessOf(state,role).permissions||[];
+  const assignedRoles=()=>{ const row=state.users?.find(x=>x.user===user); return [...new Set([...(row?.roles||[]),row?.role||role,role].filter(Boolean))]; };
+  const smsAccessKeys=()=>[...new Set(assignedRoles().flatMap(r=>accessOf(state,r).permissions||[]))];
   if (op === "smsSourceRegister") {
-    if (!smsStore().permissionAllowed({ role, permissionKeys: accessKeys() }, "bank_sms.source.manage")) throw Error("Permission denied");
+    if (role !== "Admin" && !smsAccessKeys().includes("bank_sms.source.manage")) throw Error("Permission denied");
     return smsStore().registerSource({ user, role, platform, command: c });
   }
   if (op === "smsSourceStatus") return smsStore().sourceStatus({ user, role, command: c });
   if (op === "smsSourceRevoke") {
-    if (c.id !== undefined && !smsStore().permissionAllowed({ role, permissionKeys: accessKeys() }, "bank_sms.source.manage") && !smsStore().permissionAllowed({ role, permissionKeys: accessKeys() }, "bank_sms.sources.revoke_any")) throw Error("Permission denied");
+    if (c.id !== undefined && role !== "Admin" && !smsAccessKeys().includes("bank_sms.source.manage") && !smsAccessKeys().includes("bank_sms.sources.revoke_any")) throw Error("Permission denied");
     return smsStore().revokeSource({ user, role, command: c });
   }
-  if (op === "smsList") return smsStore().listMessages({ user, role, command: c, permissionKeys: accessKeys() });
-  if (op === "smsMessage") return smsStore().getMessage({ user, role, command: c, permissionKeys: accessKeys() });
-  if (op === "smsEnrich") return smsStore().requestEnrich({ user, role, command: c, permissionKeys: accessKeys() });
+  if (op === "smsList") return smsStore().listMessages({ user, role, command: c, permissionKeys: smsAccessKeys() });
+  if (op === "smsMessage") return smsStore().getMessage({ user, role, command: c, permissionKeys: smsAccessKeys() });
+  if (op === "smsEnrich") return smsStore().requestEnrich({ user, role, command: c, permissionKeys: smsAccessKeys() });
+  if (op === "morLookup") {
+    const access = accessOf(state, role);
+    if (!(role === "Admin" || access.actions.some(a => ["purchase","supplier","extractReceipt"].includes(a)))) throw Error("Permission denied");
+    return require("./mor").lookupTin(c.tin, { fresh: c.fresh === true });
+  }
+  if (op === "smsSettings") {
+    const sms = smsStore();
+    const denied = sms.permissionAllowed({ role, permissionKeys: smsAccessKeys() }, "bank_sms.settings.view")
+      && sms.permissionAllowed({ role, permissionKeys: smsAccessKeys() }, "bank_sms.messages.view");
+    if (!denied) throw Error("Permission denied");
+    return sms.trackingSettings();
+  }
+  if (op === "smsTrackStart") {
+    if (role !== "Admin") throw Error("Administrator required");
+    return smsStore().setTrackingStart({ user, role, command: c });
+  }
+  if (op === "smsLink") {
+    const out = smsStore().linkTransaction({ user, role, command: c, permissionKeys: smsAccessKeys(), state });
+    if (out.ok && store.notifyChange) store.notifyChange();
+    return out;
+  }
+  if (op === "smsClassify") {
+    if (role !== "Admin") throw Error("Administrator required");
+    return smsStore().classifyTransaction({ user, role, command: c });
+  }
+  if (op === "smsMatches") return smsStore().findUnlinkedMatches({ user, role, command: c, permissionKeys: smsAccessKeys() });
+  if (op === "smsCandidates") {
+    const sms = smsStore();
+    return sms.matchPurchases({ user, role, command: c, permissionKeys: smsAccessKeys(), state });
+  }
   if (op==="purchaseFile"){
     const access=accessOf(state,role);
     const admin=role==="Admin";
     if(!admin&&!access.actions.some(a=>["purchase","purchaseDoc"].includes(a)))throw Error("Permission denied");
-    return store.purchaseFile(user,admin,c);
+    const reviewImage=role==="F&B" && c.op==="read" && !!c.id && state.purchaseReviews?.some(q=>
+      q.workflow===1 && (q.invoiceId===c.id || q.documents?.some(d=>d.kind==="Purchase document" && d.fileId===c.id)));
+    const completedReceipt=["F&B","Finance & Accounting"].includes(role) && c.op==="read" && !!c.id &&
+      state.purchases.some(b=>b.documentsCompletedAt && b.documents?.some(d=>
+        ["Invoice","Purchase document"].includes(d.kind) && d.fileId===c.id));
+    return store.purchaseFile(user,admin || !!reviewImage || completedReceipt,c);
   }
   if (op === "menuAssetPut") return store.menuAssetPut(user, role, c);
   if (op === "menuAssetGet") return store.menuAssetGet(user, role, c);
@@ -395,6 +435,68 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
     await feed.refreshDays(store,state,[...dates,...failed.slice(-2)],{force:true});
     const latest=store.view(user,role);
     return {daily:latest.dailySales,day:today,version:latest.version};
+  }
+  if(["command","push"].includes(op) && c.action==="purchase"){
+    if(c.purchaseVersion!==3 || (c.op==="record" && c.evidenceVersion!==2))
+      throw Error("Update the app and use Request purchase to submit for payment.");
+    if(c.op==="request")throw Error("Use Request purchase to submit for payment.");
+    if ((c.op==="record" && !["Pending documents","Purchase voucher","Undocumented purchase"].includes(c.invoice) ||
+        c.op==="review" && c.decision==="approve" ||
+        c.op==="completeDocuments" && ["Invoice","Without invoice"].includes(c.purchaseType))) {
+      const mor = require("./mor");
+      let draft = c;
+      let review = null;
+      if (c.op === "review" && c.reviewId) {
+        review = (state.purchaseReviews || []).find(q => q.id === +c.reviewId);
+        draft = review?.draft || c;
+      }
+      if(c.op==="completeDocuments"){
+        const bill=state.purchases.find(b=>b.id===+c.purchaseId);
+        if(!bill || !["F&B","Finance & Accounting"].includes(role))throw Error("Select a purchase as F&B or Finance & Accounting");
+        draft={supplierId:bill.supplierId,tin:bill.tin||c.tin};
+      }
+      const voucher = review && (draft.documentsPending || draft.voucher || draft.undocumented || ["Purchase voucher","Undocumented purchase"].includes(draft.invoice));
+      if (!voucher) {
+        let tin = mor.digits(draft.tin);
+        const supplier = (state.suppliers || []).find(x => x.id === +draft.supplierId);
+        if (!tin && supplier) tin = mor.digits(supplier.tin);
+        if (!mor.validTin(tin)) throw Error("Seller TIN is required for Invoice and Without invoice purchases");
+        const result = await mor.lookupTin(tin);
+        if (!result.found) throw Error(result.status === "not_found" ? "MOR TIN not found. Check the seller TIN." : (result.error || "MOR TIN verification is unavailable"));
+        const verification = mor.verificationFromLookup(result, user);
+        if (c.op === "record") {
+          if (!c.supplierPrinted) c.supplierPrinted = c.supplier;
+          c.mor = verification;
+          c.supplier = verification.name;
+          c.tin = tin;
+        } else if (review || c.op==="completeDocuments") {
+          c.mor = verification;
+        }
+      }
+    }
+    if (c.action === "purchase" && ["payment","edit"].includes(c.op)) {
+      // Transaction reference checks against stored SMS and payments are enforced again in the ledger transaction.
+    }
+  }
+  if (["command","push"].includes(op) && c.action === "supplier" && !["categoryCreate","categoryRename","categoryDelete"].includes(c.op)) {
+    const mor = require("./mor");
+    const tin = mor.digits(c.tin);
+    if (mor.validTin(tin)) {
+      const existing = c.id ? (state.suppliers || []).find(x => x.id === +c.id) : null;
+      const tinChanged = !existing || mor.digits(existing.tin) !== tin;
+      const result = await mor.lookupTin(tin);
+      if (result.found) {
+        c.mor = mor.verificationFromLookup(result, user);
+        if (c.supplierPrinted == null) c.supplierPrinted = c.name || result.name;
+        c.name = result.name;
+        c.tin = tin;
+      } else if (result.status === "not_found") {
+        if (tinChanged) throw Error("MOR TIN not found. Check the supplier TIN.");
+        if (existing?.mor) c.mor = existing.mor;
+      } else if (tinChanged || !c.id) {
+        throw Error(result.error || "MOR TIN verification is unavailable");
+      } else if (existing?.mor) c.mor = existing.mor;
+    }
   }
   if(["command","push"].includes(op)&&(c.action==="proof"||c.action==="settle"&&state.proofs?.some(p=>p.id===+c.proof&&p.state==="Simulated")))throw Error("Use a verified transfer");
   if(op==="ptEvidence"){
@@ -432,9 +534,6 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
     // Legacy interactive clients must pass the same rate and amount checks.
     // Reviewed receipt imports have their own totals and a validated extraction.
     if(c.action==="purchase"){
-      if(c.op==="record" && c.evidenceVersion!==1)
-        throw Error("Update the app to attach required purchase documents");
-      if(c.purchaseVersion!==3 && (role!=="Admin"||c.extractionId))throw Error("Update the app and use Record purchase for receipt review.");
       if(c.invoice==="Invoice"&&c.allocations?.some(x=>x.overridePrice!=null))throw Error("Invoice amounts come from the verified receipt");
       c.pricingVersion=1;
     }
@@ -467,6 +566,23 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       const extracted = await require("./ocr").extract(state.gemini, c.image, c.mime || "image/jpeg");
       store.run(user, c, false, null, role, extracted);
     } else store.run(user,c,false,null,role);
+    if (c.action === "purchase" && ["review","payment"].includes(c.op)) {
+      try {
+        const fresh = store.load();
+        const review = c.reviewId ? (fresh.purchaseReviews || []).find(q => q.id === +c.reviewId) : null;
+        const purchaseId = c.purchaseId || review?.purchaseId || fresh.purchases?.at(-1)?.id;
+        const purchase = (fresh.purchases || []).find(b => b.id === +purchaseId);
+        if (purchase) {
+          financeNormalize: {
+            const payments = Array.isArray(purchase.payments) && purchase.payments.length ? purchase.payments : purchase.payment ? [purchase.payment] : [];
+            const lastPayment = payments.at(-1);
+            if (lastPayment?.reference) {
+              smsStore().autoLinkReference({ reference: lastPayment.reference, purchaseId: purchase.id, paymentId: lastPayment.id ?? null, user });
+            }
+          }
+        }
+      } catch {}
+    }
   }
   // Only acknowledge after normal authorization, validation and commit.
   // A replica refresh reconciles the queue after all outstanding saves.
@@ -477,7 +593,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       if (
         ["fetchProof", "extractReceipt"].includes(c.action) ||
         (role!=="Admin" && (c.action==="fixedAsset" || (c.action==="asset" && c.op==="buy"))) ||
-        (role!=="Admin" && c.action === "dailySales" && ["acceptCounter","depositWallet","reviewDeposit","fundMain","sendAdmin","approveStation","recordLoss","decideLoss","closeCounter"].includes(c.op)) ||
+        (role!=="Admin" && c.action === "dailySales" && ["acceptCounter","depositWallet","reviewDeposit","fundMain","sendAdmin","approveStation","recordLoss","decideLoss","closeCounter","confirmCashLoss"].includes(c.op)) ||
         (c.action === "operations" && c.op === "invoiceUpload") ||
         (c.action === "collect" && c.grouped && (role!=="Admin" || c.provider || !Array.isArray(c.transfers) || c.transfers.length)) ||
         (c.action === "settle" && c.proof)

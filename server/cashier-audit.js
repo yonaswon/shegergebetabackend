@@ -49,6 +49,12 @@ function positions(s, today) {
     row.damageCash=(row.damageCash||0)+recovery.amount;
     (row.damageLines ||= []).push(recovery);
   }
+  for(const recovery of s.shortageRecoveries||[]){
+    if(recovery.route!=="cash" || recovery.date<cfg.since)continue;
+    const row=get(recovery.date,"Main");
+    row.shortageCash=(row.shortageCash||0)+recovery.amount;
+    (row.shortageLines ||= []).push(recovery);
+  }
   for (const r of s.returns || []) {
     const x = byId.get(r.sale);
     if (!r.refundedAt || !x || x.deliveryAppId || x.state === "Cancelled") continue;
@@ -77,9 +83,10 @@ function positions(s, today) {
     for (const terminal of counters) get(date,terminal);
   for (const r of ops.auditLosses || []) {
     const row=get(r.businessDay,r.kind==="cash"?r.location:"Main");
-    if (["Pending","Penalty required"].includes(r.status)) {
+    if (["Pending","Penalty required","Cash pending"].includes(r.status)) {
       if (r.kind==="cash") row.lossPending=true;
       else for (const terminal of counters) get(r.businessDay,terminal).stockPending=true;
+      if (r.status==="Cash pending") row.cashPending=true;
     } else if (r.kind==="cash") row.shortage=(row.shortage||0)+r.amount;
   }
   const days = new Map(ops.days.map(day=>[day.date,day]));
@@ -103,13 +110,13 @@ function positions(s, today) {
     row.mapped = !!mapped;
     row.synced = verified ? feed.synced : null;
     row.net = row.transfers == null ? null :
-      row.sales + (row.damageCash||0) - row.pending - row.unpaid - row.recordedBank - row.adjusted - row.refunds - (row.shortage||0);
+      row.sales + (row.damageCash||0) + (row.shortageCash||0) - row.pending - row.unpaid - row.recordedBank - row.adjusted - row.refunds - (row.shortage||0);
     row.remaining = row.net == null ? null : row.net - row.received;
     if(terminal==="Butcher" && row.remaining<0){
       row.difference=-row.remaining;
       row.remaining=0;
     }
-    row.deficit=terminal==="Main" && row.remaining<0 && !row.received && !!row.working;
+    row.deficit=terminal==="Main" && row.remaining<0 && !row.received;
     row.audited = !!legacy || (!row.difference && !!row.lastId && (row.remaining===0 ||
       (row.deficit && row.confirmedDeficit===row.remaining)) && !row.pending && !row.unsettled);
     if(movement?.pending || row.pending)row.audited=false;
@@ -125,8 +132,7 @@ function positions(s, today) {
       day?.assignment || ops.differences.some(x=>x.date===date && x.counter===terminal && !x.resolved) ? "Resolve custody review" :
       ops.late.some(x=>x.original?.date===date && x.original?.terminal===terminal && !x.resolved) ? "Review late vouchers" :
       movement?.pending ? "Resolve cash transfer" :
-      !row.count && !row.damageCash && !row.refunds && !row.transfers && !row.sent && !row.incoming && !row.lastId ? "No sales" :
-      row.lossPending ? "Awaiting shortage decision" :
+      row.lossPending ? row.cashPending ? "Awaiting cash payment" : "Awaiting shortage decision" :
       row.pending ? "Awaiting discount approval" :
       row.unsettled ? "Awaiting cashier payment" :
       row.deliveryReview ? "Awaiting delivery review" :
@@ -204,8 +210,6 @@ function apply({s,c,d,u,admin,check,find,add,journal,balance,money,canAct}) {
     const account = row.terminal==="Main" ? 1010 : 1020;
     const drawer = account===1010 ? business.mainMoney(s,d) : null;
     const working = Math.max(0,drawer?.working || 0);
-    const reserved = sum(o.transfers.filter(t=>t.from===row.terminal && t.status==="Pending"),"amount");
-    check(!amount || balance(account)-working-reserved >= amount,"Not enough drawer cash after retaining working money");
     const memo = "Cashier audit · "+row.date+" · "+row.terminal;
     const entry = amount ? journal(memo,[[account,-amount],[1140,amount]]) : null;
     add(receipts,{businessDay:row.date,terminal:row.terminal,amount,time,staff:row.staff,

@@ -120,10 +120,34 @@ function restore(s, item, layers, source, date) {
   refreshItem(s, item);
 }
 
+// Keep the original purchase on every FIFO layer, including in-transit stock.
+function receiveLayers(s,item,qty,value,source,date,layers) {
+  if(!layers?.length)return receive(s,item,qty,value,source,date);
+  const total=layers.reduce((n,l)=>n+l.qty,0);
+  let consumed=0,allocated=0;
+  const byId=new Map(s.batches.map(b=>[b.id,b]));
+  const parts=layers.map(l=>{
+    consumed+=l.qty;
+    const end=Math.round(qty*consumed/total);
+    const part={qty:end-allocated,value:l.value,origin:byId.get(l.batchId)?.origin,inputs:byId.get(l.batchId)?.inputs};
+    allocated=end;
+    return part;
+  });
+  // A conversion can yield fewer thousandths than there are input layers.
+  if(parts.some(p=>!p.qty)){
+    const batch=receive(s,item,qty,value,source,date);
+    batch.inputs=layers.map(l=>({batchId:l.batchId,qty:l.qty}));
+    return batch;
+  }
+  for(const part of parts){
+    const batch=receive(s,item,part.qty,part.value,source,date);
+    if(part.origin)batch.origin=part.origin;
+    if(part.inputs)batch.inputs=part.inputs;
+  }
+}
 function transfer(s, from, to, qty, date) {
   const taken = consume(s, from, qty);
-  for (const layer of taken.layers)
-    receive(s, to, layer.qty, layer.value, "Transfer from " + from.store, date);
+  receiveLayers(s,to,qty,taken.value,"Transfer from "+from.store,date,taken.layers);
   return taken;
 }
 
@@ -174,6 +198,7 @@ function project(s, item, canCost) {
     batches: open.map((b) => ({
       id: b.id,
       remaining: b.remaining,
+      qty:b.qty,origin:b.origin,inputs:b.inputs,
       unitCost: b.unitCost,
       source: b.source,
       date: b.date,
@@ -188,6 +213,7 @@ module.exports = {
   estimate,
   restore,
   transfer,
+  receiveLayers,
   reverseBatch,
   refreshItem,
   refreshAll,

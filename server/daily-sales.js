@@ -874,8 +874,20 @@ function project(s, u, out, report, receipts, balance) {
           ),
       );
   }
+  const damageByDay = new Map();
+  if (admin) for (const record of s.damageRecoveries || []) {
+    if (!damageByDay.has(record.date)) damageByDay.set(record.date, []);
+    damageByDay.get(record.date).push(record);
+  }
+  const shortageByDay = new Map();
+  if (admin) for (const record of s.shortageRecoveries || []) {
+    if (!shortageByDay.has(record.date)) shortageByDay.set(record.date, []);
+    shortageByDay.get(record.date).push(record);
+  }
   const dates = new Set([
     day,
+    ...damageByDay.keys(),
+    ...shortageByDay.keys(),
     ...rows.map((x) => x.date),
     ...Object.keys(s.transferFeed || {}),
     ...(s.returns || []).map((x) => x.businessDate).filter(Boolean),
@@ -898,6 +910,8 @@ function project(s, u, out, report, receipts, balance) {
     const total = sum(sales, (x) => x.due) + unapprovedCash;
     const summary = {
       date,
+      ...(damageByDay.has(date) ? {damageRecords:damageByDay.get(date)} : {}),
+      ...(shortageByDay.has(date) ? {shortageRecords:shortageByDay.get(date)} : {}),
       total,
       ...(admin ? { unapprovedCash } : {}),
       vouchers: sales.length,

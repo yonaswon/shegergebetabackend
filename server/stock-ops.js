@@ -348,7 +348,7 @@ function stationBoard(s, u, day, stationId) {
     .sort((a, b) => String(a.name).localeCompare(String(b.name)));
   const pending = (s.stockTransfers || []).filter((t) =>
     ["In transit", "Awaiting approval"].includes(t.state),
-  );
+  ).map(t=>({...t,lines:(t.lines||[]).map(({sourceLayers,...line})=>line)}));
   return {
     station: stationId,
     name: station.name || stationId,
@@ -541,7 +541,7 @@ function applyTransfer(ctx) {
             "Enter a whole number for " + dest.name,
           );
           const taken = fifo.consume(s, src, line.sourceQty);
-          fifo.receive(s, dest, line.qty, taken.value, "Transfer from " + t.from, d);
+          fifo.receiveLayers(s, dest, line.qty, taken.value, "Transfer from " + t.from, d,taken.layers);
           value += taken.value || 0;
           stockMove(
             ctx,
@@ -604,7 +604,7 @@ function applyTransfer(ctx) {
           "ST-" + t.id,
           t.from,
         );
-        fifo.receive(s, dest, line.qty, line.value || 0, "Transfer from " + t.from, d);
+        fifo.receiveLayers(s, dest, line.qty, line.value || 0, "Transfer from " + t.from, d,line.sourceLayers);
         value += line.value || 0;
       }
       if (value) {
@@ -675,7 +675,7 @@ function applyTransfer(ctx) {
         "ST-" + t.id,
         t.to,
       );
-      fifo.receive(s, source, line.sourceQty, line.value || 0, "Transfer " + verb, d);
+      fifo.receiveLayers(s, source, line.sourceQty, line.value || 0, "Transfer " + verb, d,line.sourceLayers);
       value += line.value || 0;
     }
     if (value) {
@@ -897,6 +897,7 @@ function applyTransfer(ctx) {
           sourceQty: q,
           sourceStockId: a.id,
           value: taken.value,
+          sourceLayers:taken.layers.map(({batchId,qty,value})=>({batchId,qty,value})),
         },
       ],
     });
@@ -938,7 +939,7 @@ function applyTransfer(ctx) {
   let transferValue = 0;
   if (conv) {
     const taken = fifo.consume(s, a, q);
-    fifo.receive(s, b, outQ, taken.value, "Transfer from " + a.store, d);
+    fifo.receiveLayers(s, b, outQ, taken.value, "Transfer from " + a.store, d,taken.layers);
     transferValue = taken.value;
     stockMove(ctx, a, -q, "Transfer out", "To " + b.store + " as " + b.name, c.key, b.store);
     stockMove(ctx, b, outQ, "Transfer in", "From " + a.store + " as " + a.name, c.key, a.store);

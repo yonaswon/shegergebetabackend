@@ -230,13 +230,15 @@ defmodule Gebeta do
 
           revoked =
             if op == "command" and c["action"] == "user" and !result["error"] do
+              target = if c["op"] == "update", do: c["originalUser"], else: c["user"]
+              target = String.trim(target)
               tokens =
-                case query(s.adapter, %{op: "sessionUserTokens", command: %{"user" => c["user"]}}) do
+                case query(s.adapter, %{op: "sessionUserTokens", command: %{"user" => target}}) do
                   %{"tokens" => list} when is_list(list) -> list
                   _ -> []
                 end
 
-              query(s.adapter, %{op: "sessionDeleteUser", command: %{"user" => c["user"]}})
+              query(s.adapter, %{op: "sessionDeleteUser", command: %{"user" => target}})
               tokens
             else
               []

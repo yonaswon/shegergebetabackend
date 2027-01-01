@@ -424,6 +424,7 @@ for (const def of list) {
 
 const SMS_SOURCE_KEYS = new Set(["bank_sms.settings.view", "bank_sms.source.manage"]);
 const STOCK_ROLE_KEYS = new Set([
+  "buy_requests.view",
   "inventory.view",
   "inventory.transfer.create",
   "inventory.transfer.confirm",

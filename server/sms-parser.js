@@ -296,6 +296,21 @@ function extractLinkReference(link) {
   return null;
 }
 
+function linkReferenceHint(link) {
+  if (!link) return null;
+  try {
+    const uri = new URL(link);
+    const host = uri.hostname.toLowerCase();
+    if (!CBE_RECEIPT_HOSTS.has(host)) return null;
+    const segments = uri.pathname.split("/").filter(Boolean).map((s) => decodeURIComponent(s));
+    const raw = uri.searchParams.get("id") || uri.searchParams.get("TID") || uri.searchParams.get("tid") || segments.at(-1) || "";
+    const compact = String(raw).replace(/[^A-Za-z0-9]/g, "");
+    if (compact.length < 8) return null;
+    return compact.slice(-8).toUpperCase();
+  } catch {
+    return null;
+  }
+}
 function chooseTransactionLink(body, urls, bank, reference) {
   if (!urls.length) return null;
   const normalizedRef = String(reference || "").toLowerCase();
@@ -557,6 +572,7 @@ function buildTransaction(bank, pattern, match, message, context) {
     ftReference: /^(?:FT|TT|CFT|DTT)/i.test(reference || "") ? reference : (firstValidReference(fields, ["ftReference"]) || null),
     receiptToken,
     receiptHash,
+    linkReferenceHint: linkReferenceHint(link),
     referenceSource,
     counterparty,
     sender: senderName,
@@ -759,6 +775,7 @@ function classifyNotice(bank, body, message, catalog = getCatalog(), context = {
     transactionId: resolvedReference == null ? null : String(resolvedReference),
     receiptToken,
     receiptHash,
+    linkReferenceHint: linkReferenceHint(link),
     referenceSource: resolvedReference ? (reference ? "pattern" : (link ? "link" : null)) : null,
     direction: category === "cashback_notice" || category === "reversal_notice" ? "credit" : null,
     ledgerAffecting: false,
@@ -884,6 +901,7 @@ module.exports = {
   parseMessage,
   extractUrls,
   extractLinkReference,
+  linkReferenceHint,
   extractReferenceFromBody,
   extractGenericDetails,
   inferTransactionLink,

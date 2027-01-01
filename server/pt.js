@@ -374,8 +374,8 @@ function approveOne(ctx, kind, rec, decision) {
   ck(role === "Admin", "Admin final approval is required");
   recordDay(s, d, today);
   const entry = { stage: "Admin", decision: decision === "approve" ? "Approved" : "Rejected", actor: user, at: new Date().toISOString(), ...(reason ? { note: reason } : {}) };
-  rec.approvals = [...(rec.approvals || []), entry];
   if (decision === "reject") {
+    rec.approvals = [...(rec.approvals || []), entry];
     rec.status = "Rejected";
     rec.rejectReason = reason;
     rec.reviewedBy = user;
@@ -391,6 +391,8 @@ function approveOne(ctx, kind, rec, decision) {
     ? "PT purchase · " + (rec.materialName || "") + " · " + (rec.vendor || "")
     : "PT cost · " + (rec.categoryName || category.name) + " · " + (rec.payee || "");
   const j = journal(memo, [[account, rec.amount], [ACCOUNT, -rec.amount]]);
+  // Bulk approval can skip an unfunded record. Only log a successful posting.
+  rec.approvals = [...(rec.approvals || []), entry];
   rec.journal = j.id;
   rec.account = account;
   rec.status = APPROVED;
@@ -413,13 +415,24 @@ function approveAll(ctx) {
   const { s, role, check: ck } = ctx;
   ck(role === "F&B" || role === "Admin", "F&B or Admin approval is required");
   const status = role === "F&B" ? PENDING_FB : PENDING_ADMIN;
-  const list = [...s.pt.costs, ...s.pt.purchases].filter((x) => x.status === status);
+  // Older clients send no selection. New clients identify the displayed records
+  // by kind and id because a cost and a purchase can share a numeric id.
+  const keys = ctx.c.recordKeys;
+  ck(keys === undefined || (Array.isArray(keys) && keys.length > 0), "Choose pending PT records");
+  const selected = keys === undefined ? null : new Set(keys);
+  const list = [];
+  for (const [kind, records] of [["cost", s.pt.costs], ["purchase", s.pt.purchases]]) {
+    for (const rec of records) {
+      if (rec.status === status && (!selected || selected.has(kind + ":" + rec.id))) list.push({ kind, rec });
+    }
+  }
+  ck(!selected || list.length === keys.length, "PT approvals changed. Refresh and review the pending records.");
   ck(list.length, "No pending PT costs for your approval");
   let approved = 0;
   const failed = [];
-  for (const rec of list) {
+  for (const { kind, rec } of list) {
     try {
-      approveOne(ctx, s.pt.purchases.includes(rec) ? "purchase" : "cost", rec, "approve");
+      approveOne(ctx, kind, rec, "approve");
       approved++;
     } catch (e) {
       failed.push(rec.no + ": " + e.message);

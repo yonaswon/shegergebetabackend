@@ -85,20 +85,26 @@ function project(s, u, access, today) {
   if(admin)for(const e of s.fixedAssets?.events||[]){
     if(e.kind!=="Damage" || e.penalty)continue;
     const pending=e.state==="Pending";
-    put("assetDamage",e,"Fixed asset damage · "+e.item,"Stock",pending?"fixedAsset":null,{
-      amount:e.loss??e.estimate,done:!pending,reviewer:e.reviewer,note:e.rejection,
-      details:e.qty+" pcs · "+e.location+" · "+(pending?"Estimated loss":"Reported damage")+(e.note?" · "+e.note:"")
+    const cashPending=pending && e.route==="cash";
+    put("assetDamage",e,"Fixed asset damage · "+e.item,"Stock",pending && !cashPending ? "fixedAsset" : null,{
+      amount:e.loss??e.amount??e.estimate,done:!pending,reviewer:e.reviewer,note:e.rejection,
+      route:e.route,paidBy:e.paidBy,employee:e.employee,
+      details:e.qty+" pcs · "+e.location+" · "+(cashPending?"Paid by "+(e.paidBy==="employee"?(e.employee||"Employee"):"Customer")+" · awaiting Main cashier":
+        pending?"Estimated loss":"Reported damage")+(e.note?" · "+e.note:"")
     });
   }
   for (const q of o.auditLosses || []) {
     if (!admin && !(role === "F&B" || (role === "Finance & Accounting" && q.actor === user))) continue;
-    const pending=["Pending","Penalty required"].includes(q.status);
-    put("auditLoss",q,(q.kind==="cash"?"Cash":"Stock")+" shortage · "+q.location,
-      q.kind==="cash"?"Cash":"Stock",admin && pending ? "decideLoss" : null,{
+    const pending=["Pending","Penalty required","Cash pending"].includes(q.status);
+    const cashPending=q.status==="Cash pending";
+    put("auditLoss",q,(cashPending?"Cash payment · ":q.kind==="cash"?"Cash shortage · ":"Stock shortage · ")+q.location,
+      cashPending?"Cash":q.kind==="cash"?"Cash":"Stock",admin && pending && !cashPending ? "decideLoss" : null,{
         date:q.businessDay,amount:q.amount,mine:q.actor===user,done:!pending,
         location:q.location,
         state:q.status,
-        details:q.reason+" · "+(q.lines||[]).map(l=>l.name+" × "+l.qty/1000+" "+l.unit).join(", ")+(q.rejection?" · "+q.rejection:"")+(q.employee?" · "+q.employee:""),
+        details:[q.reason,(q.lines||[]).map(l=>l.name+" × "+l.qty/1000+" "+l.unit).join(", "),
+          cashPending?"Paid by "+(q.paidBy==="employee"?(q.employee||"Employee"):"Customer")+" · awaiting Main cashier":""]
+          .filter(Boolean).join(" · ")+(q.rejection?" · "+q.rejection:"")+(q.employee&&!cashPending?" · "+q.employee:""),
         reviewer:q.reviewer,note:q.rejection || q.employee
       });
   }
@@ -118,11 +124,18 @@ function project(s, u, access, today) {
      {amount:q.amount,mine:q.actor===user,done:!pending,details:q.paidDate+" · "+q.ref+" · Expected "+q.due/100+" · Difference "+(q.due-q.amount)/100,reviewer:q.reviewer,note:q.reason});
   }
   for(const q of s.purchaseReviews||[]){
-    if(!admin&&q.actor!==user)continue;
+    const reviewer=admin || (role==="F&B" && q.workflow===1 && can("purchase"));
+    const returned=q.state==="Returned" && q.actor===user;
+    if(!reviewer&&q.actor!==user)continue;
     const pending=q.state==="Pending";
-    const supplier=s.suppliers.find(x=>x.id===+q.draft?.supplierId)?.name||q.draft?.supplier||q.analysis?.supplier?.name;
-    put("purchaseReview",q,q.kind==="Bank slip"?"Verify bank slip · purchase #"+q.purchaseId:q.kind==="Attachment"?"Review invoice · purchase #"+q.purchaseId:q.kind==="Request"?"Purchase request #"+q.id:"Review purchase #"+q.id,"Stock",admin&&pending?"purchaseReview":null,
-      {amount:q.draft?.requested??q.amount,mine:!admin&&q.actor===user,done:!pending,details:[supplier,q.conflict?"Duplicate · "+q.conflict:q.reason].filter(Boolean).join(" · "),reviewer:q.reviewedBy});
+    const supplier=s.suppliers.find(x=>x.id===+q.draft?.supplierId)?.name||q.draft?.supplier||q.analysis?.supplier?.name||"Supplier";
+    const purchaseType=q.draft?.documentsPending?"Not attached yet":q.workflow?(q.draft?.voucher?"Purchase voucher":q.draft?.undocumented?"Undocumented purchase":(q.draft?.invoice==="Invoice"?"Invoice":"Without invoice")):"";
+    const ref=q.draft?.ref||q.analysis?.fs||q.analysis?.reference||"";
+    const invoiceLines=(q.analysis?.lines||[]).slice(0,8).map(l=>({name:l.description||l.printedDescription||"Item",qty:l.qty??l.quantity,unit:l.unit||l.printedUnit||"",total:l.total??l.receiptCents??null}));
+    const title=q.kind==="Bank slip"?"Verify bank slip · purchase #"+q.purchaseId:q.kind==="Attachment"?"Review invoice · purchase #"+q.purchaseId:q.kind==="Request"?"Purchase request #"+q.id:q.workflow===1&&pending?"Send payment · Purchase #"+q.id:"Review purchase #"+q.id;
+    put("purchaseReview",q,title,"Purchase",(reviewer&&pending)||returned?"purchaseReview":null,
+      {amount:q.draft?.requested??q.amount,mine:q.actor===user,role:q.requestRole||q.actorRole||"",supplier,purchaseType,ref,invoiceLines,done:!pending&&!returned,
+       details:[supplier,purchaseType,ref?"FS / Ref "+ref:"",q.classification?"TIN approved · "+(q.classification==="Invoice"?"Invoice":"Without invoice"):q.draft?.tinMismatch?"Buyer TIN mismatch":"",q.conflict?"Duplicate · "+q.conflict:q.reason].filter(Boolean).join(" · "),reviewer:q.reviewedBy});
   }
   if (role === "F&B" || role === "Admin") {
     const ptRecords = [
@@ -158,7 +171,7 @@ function project(s, u, access, today) {
         });
     }
   }
-  for(const x of s.sales.filter(x=>x.special&&x.state!=="Cancelled"&&(admin||x.actor===user&&(role===x.terminal+" cashier"||customRole||can("reviewSpecial"))))){
+  for(const x of s.sales.filter(x=>x.special&&x.state!=="Cancelled"&&(admin||role==="F&B"||x.actor===user&&(role===x.terminal+" cashier"||customRole||can("reviewSpecial"))))){
     const r=x.special
     put("special",x,"Special discount #"+x.id+" · "+x.terminal,"Discounts",admin&&r.status==="Pending"?"reviewSpecial":null,{
       date:require("./business").saleDate(s.dailyConfig,x),terminal:x.terminal,amount:r.amount,state:r.status,mine:x.actor===user,done:r.status!=="Pending",reviewer:r.reviewedBy,note:r.response,
