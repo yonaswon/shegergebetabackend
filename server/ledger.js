@@ -5367,7 +5367,7 @@ function create(file, draft = null) {
         case "return": {
           const result = require("./refunds").request({
             s, c, d, user, u, admin, check, find, add,
-            canAct, name, dateLocked,
+            canAct, name, dateLocked, late: c.late === true, today: day(),
             productRulesAt: productsV2.at,
             movement, fifo, journal, balance, stockLinesByStore, cashEvent,
           });
@@ -5375,7 +5375,8 @@ function create(file, draft = null) {
           if (c.direct === true && u.role === "Butcher cashier" && result.ret) {
             detail += " - " + require("./refunds").decide({
               s, c: { ...c, id: result.ret.id, decision: "Approve" }, d, user, u, admin,
-              check, find, add, canAct, dateLocked, productRulesAt: productsV2.at,
+              check, find, add, canAct, dateLocked, late: c.late === true, today: day(),
+              productRulesAt: productsV2.at,
               movement, fifo, journal, balance, stockLinesByStore, cashEvent,
             });
           }
@@ -5384,7 +5385,7 @@ function create(file, draft = null) {
         case "refund": {
           detail = require("./refunds").decide({
             s, c, d, user, u, admin, check, find, add,
-            canAct, dateLocked,
+            canAct, dateLocked, late: c.late === true, today: day(),
             productRulesAt: productsV2.at,
             movement, fifo, journal, balance, stockLinesByStore, cashEvent,
           });

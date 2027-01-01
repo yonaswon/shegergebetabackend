@@ -60,6 +60,11 @@ function resolveWaiter(s, c, x, check) {
 
 function request(ctx) {
   const { s, c, d, u, admin, check, find, add } = ctx;
+  const late = ctx.late === true;
+  if (late) {
+    check(admin, "Only Admin can record a late refund");
+    check(text(c.reason), "Enter a reason for the late refund");
+  }
   const x = find(s.sales, c.id);
   const stationId = stations.stationForRole(s, u.role);
   const prepStation = stationId && stationId !== "StaffKitchen" ? stationId : null;
@@ -268,22 +273,32 @@ function request(ctx) {
     restockDeferred: true,
     requestedAt: new Date().toISOString(),
     ...(text(c.note) ? { note: text(c.note).slice(0, 160) } : {}),
+    ...(late
+      ? {
+          lateEntry: true,
+          enteredBy: u.user,
+          enteredOn: ctx.today || d,
+          enteredAt: new Date().toISOString(),
+        }
+      : {}),
   });
-  if (x.mealInfo)
-    operations.notify(
-      s.ops,
-      ["Admin", "F&B", "Finance & Accounting"],
-      "Review employee meal return #" + ret.id,
-      d,
-    );
-  else
-    operations.notify(
-      s.ops,
-      [x.terminal + " cashier", "Admin"],
-      "Refund awaiting approval \u00b7 sale #" + x.id + " \u00b7 ETB " + ret.amount / 100,
-      d,
-      "refund:" + ret.id,
-    );
+  if (!late) {
+    if (x.mealInfo)
+      operations.notify(
+        s.ops,
+        ["Admin", "F&B", "Finance & Accounting"],
+        "Review employee meal return #" + ret.id,
+        d,
+      );
+    else
+      operations.notify(
+        s.ops,
+        [x.terminal + " cashier", "Admin"],
+        "Refund awaiting approval \u00b7 sale #" + x.id + " \u00b7 ETB " + ret.amount / 100,
+        d,
+        "refund:" + ret.id,
+      );
+  }
   return { detail: "Sale #" + x.id + " \u00b7 ETB " + ret.amount / 100, ret };
 }
 
@@ -301,7 +316,10 @@ function decide(ctx) {
     movement,
     stockLinesByStore,
   } = ctx;
+  const late = ctx.late === true;
+  if (late) check(admin, "Only Admin can record a late refund");
   const r = find(s.returns, c.id);
+  if (r.lateEntry) check(late && admin, "Late refunds are recorded by Admin only");
   const x = find(s.sales, r.sale);
   const isCashier = String(u.role || "").endsWith("cashier");
   check(
@@ -394,8 +412,13 @@ function decide(ctx) {
     r.gross = saleGross(x);
     r.restockDeferred = false;
   }
+  // A late entry records cash that already left the drawer on the sale day, so
+  // the daily Main cashier position is the meaningful availability check.
+  const lateCash =
+    late && x.terminal === "Main" ? business.mainMoney(s, saleDay) : null;
   check(
-    x.tender === "delivery" || balance(x.drawer) >= amount,
+    x.tender === "delivery" ||
+      (lateCash ? lateCash.available >= amount : balance(x.drawer) >= amount),
     "Insufficient cash in drawer for this refund",
   );
   if (s.dailyConfig && s.ops && x.terminal === "Butcher" && x.tender !== "delivery")
@@ -434,7 +457,7 @@ function decide(ctx) {
   if (x.mealInfo)
     x.restored = (x.restored || 0) + r.lines.reduce((a, l) => a + (l.restored || 0), 0);
   if (amount || cost)
-    journal("Cash refund \u00b7 sale #" + x.id + " \u00b7 return #" + r.id, [
+    journal((r.lateEntry ? "Late cash refund (late entry)" : "Cash refund") + " \u00b7 sale #" + x.id + " \u00b7 return #" + r.id, [
       [x.tender === "delivery" ? 1070 : x.drawer, -amount],
       [4010, beverageNet],
       [4000, amount - tax - beverageNet],
