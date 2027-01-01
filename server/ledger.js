@@ -939,7 +939,10 @@ function create(file, draft = null) {
     if(db.prepare("select 1 from sqlite_master where type='table' and name='outbox'").get()&&db.prepare("select 1 from outbox limit 1").get())throw Error("Synchronize outstanding receipts before migrating allowances");
     db.prepare("VACUUM INTO ?").run(file+".before-inventory-"+Date.now()+".sqlite");
   }
-  const receipts=draft ? {summary:date=>draft.state.invoiceTotals?.[date]||{amount:0,count:0,pending:true}} : require("./receipts")(db);
+  const receipts=draft ? {
+    summary:date=>draft.state.invoiceTotals?.[date]||{amount:0,count:0,pending:true},
+    totals:()=>Object.keys(draft.state.invoiceTotals||{}).map(day=>({day}))
+  } : require("./receipts")(db);
   function load() {
     if(draft)return draft.cloneState ? draft.cloneState() : structuredClone(draft.state);
     const state = JSON.parse(

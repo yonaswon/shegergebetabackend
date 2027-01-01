@@ -98,7 +98,7 @@ function replicaStock(r, grants) {
     });
 }
 
-const REPLICA_SCHEMA = 2;
+const REPLICA_SCHEMA = 3;
 
 if (!process.env.SG_TEST_ROOT && !process.env.SG_DB && (!process.env.SG_PORT || process.env.SG_PORT === "4488")) {
   if(require("node:fs").existsSync("data/wifi-server.json")) require("./wifi")();
