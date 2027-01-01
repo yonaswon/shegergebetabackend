@@ -324,7 +324,11 @@ function checkSlip(s, file, invoiceHash) {
 }
 function slipIssues(slip, amount) {
   const issues=[];
-  if(!slip?.amount || slip.error || slip.warnings?.length)issues.push("Verify bank transfer slip");
+  // Receiver/account-holder name differences (for example English bank name vs
+  // Amharic receipt name) are recorded as payment warnings only. Admin and F&B
+  // must still be able to confirm the purchase payment.
+  const blocking=(slip?.warnings||[]).filter(w=>!/receiver|beneficiary|account\s*holder|payee|\bname\b/i.test(String(w||"")));
+  if(!slip?.amount || slip.error || blocking.length)issues.push("Verify bank transfer slip");
   if(slip?.amount && slip.amount!==amount)issues.push("Transfer amount differs");
   return issues;
 }

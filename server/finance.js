@@ -136,14 +136,29 @@ function maskedAccountMatch(a, b) {
   return (!pa.prefix || !pb.prefix || pa.prefix.endsWith(pb.prefix) || pb.prefix.endsWith(pa.prefix))
     && (!pa.suffix || !pb.suffix || pa.suffix.endsWith(pb.suffix) || pb.suffix.endsWith(pa.suffix));
 }
+function nameTokens(value) {
+  return normText(value).split(" ").filter(Boolean);
+}
+// Bank slips often print a shorter or slightly extended English name while the
+// fiscal receipt or supplier record is in Amharic. A two-word name contained in
+// the other is treated as the same person; other differences stay a warning.
+function sameAccountName(a, b) {
+  const left = normText(a), right = normText(b);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const l = nameTokens(left), r = nameTokens(right);
+  const short = l.length <= r.length ? l : r;
+  const long = l.length <= r.length ? r : l;
+  return short.length >= 2 && short.every((part) => long.includes(part));
+}
 function bankAccountWarnings({ supplier, account, payment }) {
   const warnings = [];
   const receiver = text(payment?.receiverName || payment?.reading?.receiverName || payment?.reading?.receiver, 160);
   const holder = text(account?.holderName, 160);
   const supplierName = text(supplier?.name, 160);
-  const names = [holder, supplierName].filter(Boolean);
-  if (receiver && names.length && !names.some((name) => normText(name) === normText(receiver))) {
-    warnings.push({ code: "receiver_name_mismatch", message: "Transaction receiver " + receiver + " differs from " + (holder ? "account holder " + holder : "supplier " + supplierName) });
+  const names = [holder, supplierName, supplier?.nameEnglish, supplier?.morName].filter(Boolean);
+  if (receiver && names.length && !names.some((name) => sameAccountName(name, receiver))) {
+    warnings.push({ code: "receiver_name_mismatch", message: "Transaction receiver " + receiver + " differs from " + (holder ? "account holder " + holder : "supplier " + supplierName) + " (warning only)" });
   }
   if (holder && supplierName && normText(holder) !== normText(supplierName)) {
     warnings.push({ code: "account_holder_differs", message: "Account holder " + holder + " differs from supplier " + supplierName });
@@ -200,6 +215,7 @@ module.exports = {
   assertUniqueTransaction,
   bankAccountLabel,
   maskedAccountMatch,
+  sameAccountName,
   bankAccountWarnings,
   requiredDocuments,
   documentSummary,
