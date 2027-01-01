@@ -153,9 +153,12 @@ function guard(s, c, d, today, u) {
   const o = s.opsReplica || s.ops,
     day = o.days.find((x) => x.date === d);
   if (c.action === "operations") return;
+  const lateAdminRefund =
+    u?.role === "Admin" && c.late === true && ["return", "refund"].includes(c.action);
   if (
     day &&
     day.status !== "Open" &&
+    !lateAdminRefund &&
     ![
       "ticket",
       "punch",
@@ -233,7 +236,8 @@ function guard(s, c, d, today, u) {
       "closeVisit",
       "moveVisit",
       "assignVisit",
-    ].includes(c.action)
+    ].includes(c.action) &&
+    !(lateAdminRefund && c.action === "refund")
   ) {
     if (day?.status !== "Open" || d !== today)
       throw Error("Open the current business day first");
