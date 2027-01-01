@@ -312,7 +312,6 @@ function decide(ctx) {
     check,
     find,
     journal,
-    balance,
     movement,
     stockLinesByStore,
   } = ctx;
@@ -412,20 +411,8 @@ function decide(ctx) {
     r.gross = saleGross(x);
     r.restockDeferred = false;
   }
-  // A late entry records cash that already left the drawer on the sale day, so
-  // the daily Main cashier position is the meaningful availability check.
-  const lateCash =
-    late && x.terminal === "Main" ? business.mainMoney(s, saleDay) : null;
-  check(
-    x.tender === "delivery" ||
-      (lateCash ? lateCash.available >= amount : balance(x.drawer) >= amount),
-    "Insufficient cash in drawer for this refund",
-  );
-  if (s.dailyConfig && s.ops && x.terminal === "Butcher" && x.tender !== "delivery")
-    check(
-      amount <= require("./cashier-audit").butcherAvailable(s, d),
-      "Insufficient unreserved Butcher cash for this refund",
-    );
+  // Refunds are recorded even when the drawer does not currently hold enough
+  // cash; the cash refund journal reduces the drawer and reports show it negative.
   const costRows = [];
   for (const z of restoreRows) {
     if (!z.qty) continue;
