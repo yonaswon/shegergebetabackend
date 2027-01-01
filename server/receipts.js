@@ -1,4 +1,4 @@
-const { dateAt, start } = require("./business");
+const { dateAt, start, businessDate } = require("./business");
 const { timingSafeEqual } = require("node:crypto");
 function receipts(db) {
   db.exec(
@@ -35,21 +35,22 @@ function receipts(db) {
         typeof voided !== "boolean"
       )
         throw Error("Invalid receipt");
-      if (issued >= since) {
-        const old = db
-          .prepare("SELECT * FROM cenet_receipts WHERE code=?")
-          .get(code);
-        if (old && !voided && (old.amount !== amount || old.issued !== issued))
-          throw Error("Conflicting receipt");
+      // Historical receipts are backfilled into their own business day, so the
+      // first connection date no longer discards older invoices from the export.
+      const day = businessDate(s.dailyConfig, issued);
+      const old = db
+        .prepare("SELECT * FROM cenet_receipts WHERE code=?")
+        .get(code);
+      if (old && !voided && (old.amount !== amount || old.issued !== issued)) {
+        if (!old.void) throw Error("Conflicting receipt");
+        // A void record arrived before its original: keep the receipt's own values.
+        db.prepare(
+          "UPDATE cenet_receipts SET issued=?,day=?,amount=? WHERE code=?",
+        ).run(issued, day, amount, code);
+      } else {
         db.prepare(
           "INSERT INTO cenet_receipts VALUES(?,?,?,?,?) ON CONFLICT(code) DO UPDATE SET void=max(void,excluded.void)",
-        ).run(
-          code,
-          issued,
-          require("./business").businessDate(s.dailyConfig, issued),
-          amount,
-          +voided,
-        );
+        ).run(code, issued, day, amount, +voided);
       }
     } else if (c.type !== "hello") throw Error("Unknown message");
     return { ok: true, since };

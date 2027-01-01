@@ -892,6 +892,9 @@ function project(s, u, out, report, receipts, balance) {
     ...Object.keys(s.transferFeed || {}),
     ...(s.returns || []).map((x) => x.businessDate).filter(Boolean),
   ]);
+  // Include older Cenet receipt days so backfilled invoices stay visible.
+  for (const row of (receipts.totals ? receipts.totals() : []))
+    if (row?.day) dates.add(row.day);
   const salesByDay = new Map();
   for (const row of rows) {
     if (!salesByDay.has(row.date)) salesByDay.set(row.date, []);
