@@ -461,16 +461,16 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
         const supplier = (state.suppliers || []).find(x => x.id === +draft.supplierId);
         if (!tin && supplier) tin = mor.digits(supplier.tin);
         if (!mor.validTin(tin)) throw Error("Seller TIN is required for Invoice and Without invoice purchases");
-        const result = await mor.lookupTin(tin);
-        if (!result.found) throw Error(result.status === "not_found" ? "MOR TIN not found. Check the seller TIN." : (result.error || "MOR TIN verification is unavailable"));
-        const verification = mor.verificationFromLookup(result, user);
-        if (c.op === "record") {
-          if (!c.supplierPrinted) c.supplierPrinted = c.supplier;
-          c.mor = verification;
-          c.supplier = verification.name;
-          c.tin = tin;
-        } else if (review || c.op==="completeDocuments") {
-          c.mor = verification;
+        // Use server-verified data when available. Never wait for MOR on submission.
+        delete c.mor;
+        const result = await mor.lookupTin(tin, { cacheOnly: true });
+        if (c.op === "record") c.tin = tin;
+        if (result?.found) {
+          c.mor = mor.verificationFromLookup(result, user);
+          if (c.op === "record") {
+            if (!c.supplierPrinted) c.supplierPrinted = c.supplier;
+            c.supplier = c.mor.name;
+          }
         }
       }
     }

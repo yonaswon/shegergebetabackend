@@ -83,6 +83,7 @@ async function lookupTin(rawTin, options = {}) {
   if (!options.fresh && cached && now - cached.at < LOOKUP_TTL_MS) {
     return { ...cached.value, cached: true };
   }
+  if (options.cacheOnly) return null;
   const timeoutMs = Math.max(1000, Math.min(30000, Number(options.timeoutMs) || 12000));
   const injected = options.fetchImpl || (globalThis.fetch !== nativeFetch ? globalThis.fetch : null);
   let responseStatus = null, payload = null, failure = null;

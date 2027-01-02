@@ -342,14 +342,8 @@ function validateMor(s, draft, receipt) {
   if (draft.voucher || draft.undocumented) return;
   const seller = s.suppliers.find((x) => x.id === +draft.supplierId);
   const info = draft.mor || seller?.mor || null;
-  if (seller && ["not_found", "mismatch"].includes(seller.morStatus)) {
-    throw Error("MOR did not verify this supplier TIN. Update the supplier from the MOR TIN lookup.");
-  }
-  if (!info) return;
-  if (["not_found", "mismatch", "invalid", "unavailable"].includes(info.status)) {
-    throw Error(info.status === "mismatch" ? "MOR business name does not match the supplier" : "MOR TIN verification failed: " + info.status.replace("_", " "));
-  }
-  if (info.status !== "verified") return;
+  // A failed or missing MOR lookup never blocks a purchase.
+  if (info?.status !== "verified") return;
   const tin = mor.digits(draft.tin);
   check(mor.validTin(tin), "Seller TIN must be exactly 10 digits");
   if (info.tin) check(mor.digits(info.tin) === tin, "MOR response TIN differs from the seller TIN on the receipt");
