@@ -1379,12 +1379,21 @@ function create(file, draft = null) {
         typeof c.key === "string" && c.key.length >= 12,
         "Missing request ID",
       );
+      const paymentReview = options.androidPayment && !enqueue && !draft &&
+        c.action==="purchase" && c.purchaseVersion===3 && c.op==="review" &&
+        c.decision==="approve" && c.slipId && (s.purchaseReviews||[]).find(q=>q.id===+c.reviewId);
+      if(options.androidPayment){
+        check(paymentReview?.workflow===1 && paymentReview.kind==="Purchase" &&
+          paymentReview.revision===c.revision && paymentReview.amount===c.expectedAmount,
+          "Purchase changed. Refresh the inbox.");
+      }
       let prev = db?.prepare("select * from commands where id=?").get(c.key);
       if (prev) {
         check(prev.actor === user);
+        if(paymentReview)check(paymentReview.paymentCommandKey===c.key,"Duplicate payment identifier");
         if(c.action==="employeeSale")check(s.sales.some(x=>x.eventKey===c.key&&x.mealInfo&&x.employee===+c.employee&&x.terminal===c.terminal),"Duplicate checkout identifier");
         db.exec("COMMIT");
-        return;
+        return paymentReview ? s : undefined;
       }
       // Add and edit share the user command. Only a still-unused name can
       // proceed from an older form. BEGIN IMMEDIATE keeps that check atomic.
@@ -1401,7 +1410,8 @@ function create(file, draft = null) {
         ["Invoice","Non-invoice","Without invoice"].includes(c.invoice) &&
         Number.isSafeInteger(c.version) && c.version > 0 && c.version < s.version;
       check(
-        s.version === c.version || freshAccount || newReceipt,
+        s.version === c.version || freshAccount || newReceipt ||
+          (paymentReview && Number.isSafeInteger(c.version) && c.version>0 && c.version<s.version),
         "Another user changed the records. Refresh and review before saving.",
       );
       const admin = u.role === "Admin",
@@ -5534,6 +5544,11 @@ function create(file, draft = null) {
         operations.notify(s.ops,[],(ACTION_DEFS[c.action]||c.action)+" #"+row.id+" · "+row.state,d)
         Object.assign(s.ops.alerts.at(-1),{person:row.actor,forRole:row.requestRole})
       }
+      if(paymentReview){
+        check(paymentReview.state==="Approved" && paymentReview.paymentId && paymentReview.purchaseId,
+          "Payment was not recorded");
+        paymentReview.paymentCommandKey=originalCommand.key;
+      }
       if(["product","category","mergeCategory","productV2"].includes(c.action))dailySales.validateConfig(s);
       s.version++;
       add(s.audit, {
@@ -5585,6 +5600,7 @@ function create(file, draft = null) {
       );
       notifyChange();
       db.exec("COMMIT");
+      if(paymentReview)return s;
     } catch (e) {
       db?.exec("ROLLBACK");
       if(c?.action==="employeeSale"&&!enqueue){

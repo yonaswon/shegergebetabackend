@@ -535,6 +535,9 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
     if(String(proof.receiverId||"")!==String(c.receiverId||"")||proof.ref!==c.transferReference||proof.bank!==c.transferBank)throw Error("Transfer details changed. Refresh PayProof.");
     store.run(user,c,false,proof,role);
   }else if (op === "command") {
+    const fastPayment=platform==="android" && c.action==="purchase" && c.op==="review" &&
+      c.decision==="approve" && c.purchaseAck===1 && c.slipId && Number.isSafeInteger(c.expectedAmount);
+    let committed;
     if(c.catalog) throw Error("Use terminal sync for queued receipts");
     if(c.action==="product" && c.catalogVersion!==2) throw Error("Update Sheger Gebeta before editing products.");
     // Legacy interactive clients must pass the same rate and amount checks.
@@ -571,20 +574,22 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       if (!state.gemini) throw Error("Configure the receipt reader in Settings first");
       const extracted = await require("./ocr").extract(state.gemini, c.image, c.mime || "image/jpeg");
       store.run(user, c, false, null, role, extracted);
+    } else if (fastPayment) {
+      committed=store.run(user,c,false,null,role,null,{androidPayment:true});
     } else if (platform==="android" && c.action==="purchase" && c.op==="record" &&
                c.purchaseAck===1 && c.invoiceId && !c.returnId) {
       store.run(user,c,false,null,role,null,{androidReceipt:true});
     } else store.run(user,c,false,null,role);
     if (c.action === "purchase" && ["review","payment"].includes(c.op)) {
       try {
-        const fresh = store.load();
+        const fresh = committed || store.load();
         const review = c.reviewId ? (fresh.purchaseReviews || []).find(q => q.id === +c.reviewId) : null;
-        const purchaseId = c.purchaseId || review?.purchaseId || fresh.purchases?.at(-1)?.id;
+        const purchaseId = fastPayment ? review.purchaseId : c.purchaseId || review?.purchaseId || fresh.purchases?.at(-1)?.id;
         const purchase = (fresh.purchases || []).find(b => b.id === +purchaseId);
         if (purchase) {
           financeNormalize: {
             const payments = Array.isArray(purchase.payments) && purchase.payments.length ? purchase.payments : purchase.payment ? [purchase.payment] : [];
-            const lastPayment = payments.at(-1);
+            const lastPayment = fastPayment ? payments.find(p=>p.id===review.paymentId) : payments.at(-1);
             if (lastPayment?.reference) {
               smsStore().autoLinkReference({ reference: lastPayment.reference, purchaseId: purchase.id, paymentId: lastPayment.id ?? null, user });
             }
@@ -592,6 +597,7 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
         }
       } catch {}
     }
+    if(fastPayment && committed)return {saved:true,key:c.key,reviewId:c.reviewId};
   }
   // Only acknowledge after normal authorization, validation and commit.
   // A replica refresh reconciles the queue after all outstanding saves.
