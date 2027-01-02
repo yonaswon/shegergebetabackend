@@ -1366,7 +1366,7 @@ function create(file, draft = null) {
   function queue() {
     return db.prepare("select * from outbox order by sequence").all();
   }
-  function run(user, c, enqueue = false, verified = null, role = null, extracted = null) {
+  function run(user, c, enqueue = false, verified = null, role = null, extracted = null, options = {}) {
     const originalCommand=c;
     if(c.action==="collect" && c.grouped && !c.provider && Array.isArray(c.transfers) && !c.transfers.length && verified==null)verified=[];
     db?.exec("BEGIN IMMEDIATE");
@@ -1392,8 +1392,16 @@ function create(file, draft = null) {
         Number.isSafeInteger(c.version) && c.version > 0 && c.version < s.version &&
         typeof c.newPassword === "string" && c.newPassword.length > 0 &&
         !s.users.some(x => x.user === name(c.user));
+      // A new receipt appends a pending review, never an approval or edit.
+      // Validate its evidence, supplier, prices and duplicates against the
+      // snapshot loaded inside BEGIN IMMEDIATE, even after unrelated writes.
+      const newReceipt = options.androidReceipt === true && !enqueue && !draft &&
+        c.action === "purchase" && c.op === "record" && c.purchaseVersion === 3 &&
+        c.evidenceVersion === 2 && c.invoiceId && !c.returnId && !c.reviewId &&
+        ["Invoice","Non-invoice","Without invoice"].includes(c.invoice) &&
+        Number.isSafeInteger(c.version) && c.version > 0 && c.version < s.version;
       check(
-        s.version === c.version || freshAccount,
+        s.version === c.version || freshAccount || newReceipt,
         "Another user changed the records. Refresh and review before saving.",
       );
       const admin = u.role === "Admin",

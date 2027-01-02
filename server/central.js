@@ -571,6 +571,9 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
       if (!state.gemini) throw Error("Configure the receipt reader in Settings first");
       const extracted = await require("./ocr").extract(state.gemini, c.image, c.mime || "image/jpeg");
       store.run(user, c, false, null, role, extracted);
+    } else if (platform==="android" && c.action==="purchase" && c.op==="record" &&
+               c.purchaseAck===1 && c.invoiceId && !c.returnId) {
+      store.run(user,c,false,null,role,null,{androidReceipt:true});
     } else store.run(user,c,false,null,role);
     if (c.action === "purchase" && ["review","payment"].includes(c.op)) {
       try {
