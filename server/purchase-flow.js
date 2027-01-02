@@ -317,9 +317,9 @@ function adjust(ctx, b, c) {
   }
   check(changed, "Choose Keep quantity if there is no adjustment");
 }
-function checkSlip(s, file, invoiceHash) {
+function checkSlip(s, file, invoiceHash, approval = false) {
   check(file.kind==="Transfer slip" && file.status!=="Reading","Finish reading the bank slip");
-  check(file.result?.documentKind!=="Check payment receipt","Use the bank confirmation in the transfer slip slot");
+  if(!approval)check(file.result?.documentKind!=="Check payment receipt","Use the bank confirmation in the transfer slip slot");
   check(file.hash!==invoiceHash,"Upload the bank transfer slip separately");
   const used=x=>x.documents?.some(d=>d.kind==="Transfer slip" && d.hash===file.hash);
   check(!s.purchases.some(b=>b.state!=="Reversed" && used(b)) &&
@@ -692,6 +692,7 @@ function prepare(ctx) {
   const undocumented=modern && (review ? review.draft.undocumented===true : c.invoice==="Undocumented purchase");
   const manual=undocumented || deferred;
   const proof = {};
+  let confirmedReference;
   if(kind==="Purchase" && !review && (modern || c.evidenceVersion===1)){
     const loadProof=(id,kind)=>{
       check(id,"Upload "+kind);
@@ -728,9 +729,9 @@ function prepare(ctx) {
     check(c.slipId,"Attach the payment screenshot");
     const slip=files.read(c.slipId,user,admin);
     check(slip.owner===user && !review.documents.some(x=>x.hash===slip.hash),"Upload separate payment evidence");
-    checkSlip(s,slip,f?.hash);
-    const reference=text(slip.result?.reference || c.paymentReference,100);
-    if(slip.result?.reference && c.paymentReference)check(key(c.paymentReference)===key(slip.result.reference),"Transfer reference differs from screenshot");
+    checkSlip(s,slip,f?.hash,true);
+    const reference=text(c.paymentReference,100) || text(slip.result?.reference || c.payment?.reference,100);
+    confirmedReference=reference;
     if(reference)check(!s.purchases.some(b=>b.state!=="Reversed" &&
       key(b.payment?.reference)===key(reference)),"Payment reference already recorded");
     proof.slip=slip;
@@ -1018,10 +1019,8 @@ function prepare(ctx) {
       partialAmount=requested;
     }else if(explicitAmount!==null&&Math.abs(explicitAmount-amount)>PAYMENT_TOLERANCE){
       check(false,"Payment amount differs from purchase");
-    }else{
-      check(!slipAmount||Math.abs(slipAmount-amount)<=PAYMENT_TOLERANCE,"Payment amount differs from purchase");
     }
-    const recordedSlipAmount=partialAmount??slipAmount;
+    const recordedSlipAmount=partialAmount??(slipAmount && Math.abs(slipAmount-amount)<=PAYMENT_TOLERANCE ? slipAmount : amount);
     checks={...checks,actual:recordedSlipAmount,purchase:amount,remaining:partialAmount?amount-partialAmount:0,slipPending:false};
   }
   if(kind==="Purchase" && !review && (modern || c.evidenceVersion===1)){
@@ -1089,8 +1088,9 @@ function prepare(ctx) {
     const paidAmount=partialAmount??amount;
     const slip=proof.slip.result||{};
     const slipAmount=Number(slip.amount||0);
-    const bankAmount=partialAmount!==null?paidAmount:(slipAmount||paidAmount);
-    const reference=text(slip.reference || c.paymentReference || c.payment?.reference,100);
+    // Keep the reader's original result as evidence, separate from the confirmed payment.
+    const bankAmount=checks.actual;
+    const reference=confirmedReference;
     if(reference)financeRules.assertUniqueTransaction(s,reference,{purchaseId:review.purchaseId,reviewId:review.id});
     const candidate={reference,bank:text(slip.bank||c.payment?.bank,60),amount:paidAmount,actual:bankAmount,
       difference:partialAmount===null&&bankAmount!==paidAmount&&Math.abs(bankAmount-paidAmount)<=PAYMENT_TOLERANCE?bankAmount-paidAmount:0,
@@ -1101,6 +1101,15 @@ function prepare(ctx) {
     const supplier=s.suppliers.find(x=>x.id===+draft.supplierId) || (draft.supplierChoice==="new"?{name:draft.supplier,bankAccounts:draft.bankAccounts}:null);
     const account=c.accountId?s.suppliers.flatMap(x=>x.bankAccounts||[]).find(a=>+a.id===+c.accountId):paymentAccount(supplier,candidate);
     candidate.warnings=financeRules.bankAccountWarnings({supplier,account,payment:candidate});
+    const warn=(code,message)=>candidate.warnings.push({code,message});
+    if(slip.error)warn("receipt_error",slip.error);
+    for(const message of slip.warnings||[])warn("receipt_warning",message);
+    if(slip.documentKind && slip.documentKind!=="Transfer slip")warn("receipt_kind","Detected: "+slip.documentKind);
+    if(slip.status && !/^completed$/i.test(slip.status))warn("receipt_status","Payment status on image: "+slip.status);
+    if(!slipAmount)warn("receipt_amount","Amount unreadable");
+    else if(slipAmount!==paidAmount)warn("receipt_amount","Image shows ETB "+(slipAmount/100).toFixed(2)+". Confirmed ETB "+(paidAmount/100).toFixed(2)+".");
+    if(!slip.reference)warn("receipt_reference","Transfer reference unreadable");
+    else if(key(reference)!==key(slip.reference))warn("receipt_reference","Reference on image: "+slip.reference);
     return candidate;
   })() : null;
   if(shared)reviewEvent(review,user,"Payment confirmed");
