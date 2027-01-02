@@ -586,6 +586,9 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   }
   // Only acknowledge after normal authorization, validation and commit.
   // A replica refresh reconciles the queue after all outstanding saves.
+  if (platform==="android" && op==="command" && c.action==="purchase" &&
+      c.op==="record" && c.purchaseAck===1)
+    return {saved:true,key:c.key};
   if (platform==="android" && role==="Admin" && op==="command" && c.androidAck===1)
     return {saved:true,key:c.key};
   if (op === "push") {
