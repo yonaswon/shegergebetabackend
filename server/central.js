@@ -481,14 +481,20 @@ async function dispatch({ op, user, command: c, version, platform, role }) {
   if (["command","push"].includes(op) && c.action === "supplier" && !["categoryCreate","categoryRename","categoryDelete"].includes(c.op)) {
     const mor = require("./mor");
     const tin = mor.digits(c.tin);
+    // A slow lookup on the first offline supplier edit stalls every later save.
+    const queued = platform === "android" && role === "Admin" && op === "command" && c.androidAck === 1;
+    if (queued) delete c.mor;
     if (mor.validTin(tin)) {
       const existing = c.id ? (state.suppliers || []).find(x => x.id === +c.id) : null;
       const tinChanged = !existing || mor.digits(existing.tin) !== tin;
-      const result = await mor.lookupTin(tin);
-      if (result.found) {
+      const result = await mor.lookupTin(tin, { cacheOnly: queued });
+      if (result?.found) {
         c.mor = mor.verificationFromLookup(result, user);
         if (c.supplierPrinted == null) c.supplierPrinted = c.name || result.name;
         c.name = result.name;
+        c.tin = tin;
+      } else if (queued) {
+        // Keep the entered name and let the ledger validate the supplier normally.
         c.tin = tin;
       } else if (result.status === "not_found") {
         if (tinChanged) throw Error("MOR TIN not found. Check the supplier TIN.");

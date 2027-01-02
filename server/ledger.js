@@ -2284,6 +2284,10 @@ function create(file, draft = null) {
             if (!!current.active !== !!fields.active)
               requirePerm(fields.active ? "suppliers.activate" : "suppliers.deactivate");
             detail = JSON.stringify(current);
+            if (!mor && (current.tin || "") !== tin) {
+              // Verification of the previous TIN cannot follow a supplier edit.
+              for (const k of ["mor","morName","morStatus","morVerifiedAt"]) delete current[k];
+            }
             Object.assign(current, fields);
           } else {
             requirePerm("suppliers.create");
